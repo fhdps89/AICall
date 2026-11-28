@@ -4,6 +4,14 @@
 
 ---
 
+### [2026-11-29 KST] 아침 복습강의: 긴 TTS 조각을 쪼개서 읽힌다 (11/29 `GENERATION_FAILED` 대응)
+- **증상**: 11/29 06:01:59 KST 생성이 시작돼 06:07:23 `failed`/`GENERATION_FAILED`(피드 `status=nothing`, `quizCount=10`, 오디오 없음). 읽기 전용 `today/diag.json`: `audioError` = `stage=tts`, `code=STEP_TIMEOUT`, `segIndex=2`(본문), `segChars=1395`, `attempts=3`, `completed=3/4`, `attemptMs=[91000, 92099, 90500]`, `elapsedMs=300100`, `errName=TimeoutError`, `dailyGenCount=1/3`, `audioRetryAfter` 06:37 KST.
+- **원인**: 항목이 1개라 2인 본문이 한 조각(1,395자, 약 140초 분량)이었고, Gemini TTS가 이 호출을 일반 등급으로 3번 시도해 모두 90초 제한(`LECTURE_STEP_TIMEOUT_MS`)을 넘겼다. 조각 소요 300.1초 = Flex 20초 + 90초 3번 + 재시도 대기 4.5초로 맞아떨어진다. Flex는 설계대로 20초 만에 포기하고 일반 등급으로 넘어갔으므로 원인이 아니다(Flex 코드는 11/27 `32ff932`, PR #69, 11/28 15:36 KST 배포). 같은 종류의 `STEP_TIMEOUT`은 11/26에도 있었다. 90초를 넘긴 이유가 Gemini 지연인지 서버 CPU 제한인지는 서버 로그가 없어 확인하지 못했다.
+- **수정**: `splitSpeechText`(`server/lectureMaterial.ts`)가 600자(`TTS_SEGMENT_MAX_CHARS`)를 넘는 음성 조각을 줄 경계에서 자른다(한 줄이 길면 문장 끝, 그다음 공백, 접두사 `Coach:`/`Partner:` 유지). `renderAndSaveAudio`의 `synthSegment`가 청크마다 TTS를 따로 부르고 0.2초 무음을 끼워 이어 붙인다. 캐시 키는 `{조각}.{청크}`라 실패해도 끝난 청크는 다시 부르지 않는다. 600자 이하 조각, 계획, 지문, 길이 맞추기는 그대로.
+- **테스트**: `tests/lectureTtsSplit.test.ts` 5개(자르기 규칙 4개, 본문 800자대(600자 초과) 강의가 청크로 합성돼 `ready`가 되는 회귀 1개). 옛 코드에서는 회귀 테스트가 실패한다.
+
+---
+
 ### [2026-11-28 KST] 교정 메모: 따옴표 없는 교정(다시 말하기)도 잡는다
 - **배경**: 찬식님 t594u 「고쳐야지 왜 넘어가려고」. QA봇이 라이브 aee7997(`?qa=1`, 직연결, 글 통화)에서 "I go to park with my friend yesterday."를 보냈고 튜터가 "I went to the park with my friend yesterday."로 고쳐 말했는데, `memoItems=0 memoInjects=0`이었다.
 - **원인**: 수확 훅(직연결 `turnComplete`·중계 `type=turnComplete`)과 글 입력(`appendUserText`)은 이미 동작했다. 추출기가 따옴표·정형 말투만 봐서, 실제 통화에서 흔한 따옴표 없는 다시 말하기를 놓쳤다.

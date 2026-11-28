@@ -35,6 +35,7 @@ import {
   sanitizeLectureInputs,
   applyModelScriptToInputs,
   buildLectureSpeechPlan,
+  splitSpeechText,
   trimItemsToBudget,
   type LectureMistakeInput,
   type LectureScriptItem,
@@ -2062,6 +2063,26 @@ async function renderAndSaveAudio(
     },
   });
   const cachedSynth = segSynth.synth;
+  // One TTS call per speech segment, except over-long ones: Gemini TTS time grows with the audio length and a single
+  // ~1,400-char two-speaker body timed out 3x at 90 s (2026-11-29), so such a segment is synthesized in chunks.
+  const synthSegment = async (i: number, text: string, two: boolean): Promise<Buffer> => {
+    const chunks = splitSpeechText(text);
+    if (chunks.length <= 1) return cachedSynth(i, text, two);
+    console.log(
+      '[Lecture] TTS segment split:',
+      JSON.stringify({ segIndex: i, segChars: text.length, chunks: chunks.map((c) => c.length) })
+    );
+    const gap = Buffer.alloc(Math.round(0.2 * RATE) * 2);
+    const bufs: Buffer[] = [];
+    for (let j = 0; j < chunks.length; j++) {
+      ensureCurrent();
+      if (j > 0) bufs.push(gap);
+      bufs.push(await cachedSynth(`${i}.${j}`, chunks[j], two));
+    }
+    return Buffer.concat(bufs);
+  };
+  const segCached = (i: number) =>
+    [...hitSegs].some((k) => k === i || String(k).startsWith(`${i}.`));
 
   const speechTotal = plan.filter((s) => s.kind === 'speech').length;
   let speechDone = 0;
@@ -2091,7 +2112,7 @@ async function renderAndSaveAudio(
       chars += seg.text.length;
       const segStart = Date.now();
       try {
-        pcmParts[i] = await cachedSynth(i, seg.text, seg.two);
+        pcmParts[i] = await synthSegment(i, seg.text, seg.two);
       } catch (err) {
         aborted = true;
         if (!firstErr) {
@@ -2115,7 +2136,7 @@ async function renderAndSaveAudio(
           segIndex: i,
           segChars: seg.text.length,
           elapsedMs,
-          cached: hitSegs.has(i),
+          cached: segCached(i),
         })
       );
       speechDone += 1;
