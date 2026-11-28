@@ -2076,6 +2076,8 @@ async function renderAndSaveAudio(
     const bufs: Buffer[] = [];
     for (let j = 0; j < chunks.length; j++) {
       ensureCurrent();
+      // Another worker already failed the job: do not bill the remaining chunks.
+      if (aborted) throw new Error('lecture job superseded');
       if (j > 0) bufs.push(gap);
       bufs.push(await cachedSynth(`${i}.${j}`, chunks[j], two));
     }

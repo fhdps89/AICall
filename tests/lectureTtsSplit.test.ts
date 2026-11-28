@@ -239,3 +239,55 @@ test('a failing chunk keeps the finished chunks in the segment cache ({index}.{n
     fs.rmSync(path.join(DATA_DIR, 'lectures', uid), { recursive: true, force: true });
   }
 });
+
+test('when another worker fails the job, the remaining chunks of a split segment are not synthesized', async () => {
+  const uid = `test_ttssplit_abort_${process.pid}`;
+  const date = '2026-11-29';
+  const items = [longItem()];
+  const title = '오늘의 표현 연습';
+  const coachNote = '잘 하셨어요. 꾸준히 연습해 보세요.';
+  const plan = buildLectureSpeechPlan(title, items, coachNote, date);
+  const opening = plan[0];
+  assert.ok(opening.kind === 'speech');
+  let openingFailed = false;
+  let bodyChunkCalls = 0;
+  startLectureJob(
+    ai,
+    uid,
+    date,
+    [],
+    [{ id: 'm1', myPhrase: 'I go to the park yesterday', naturalPhrase: 'I went to the park yesterday' }],
+    {
+      generateScriptFn: async () => ({ title, items, coachNote }),
+      synthesizeFn: async (_ai, _engine, text, two): Promise<LecturePcm> => {
+        if (text === opening.text) {
+          openingFailed = true;
+          throw Object.assign(new Error('opening boom'), { name: 'TimeoutError' });
+        }
+        if (two) {
+          bodyChunkCalls += 1;
+          // First body chunk finishes only after the opening has already failed the job.
+          while (!openingFailed) await new Promise((r) => setTimeout(r, 2));
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return { data: Buffer.alloc(24000 * 2), rate: 24000 };
+      },
+      encodeFn: wavEncode,
+    }
+  );
+  try {
+    const deadline = Date.now() + 5000;
+    let st: LectureState | null = null;
+    while (Date.now() < deadline) {
+      st = readLectureState(uid, date);
+      if (st && st.status !== 'generating') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(st?.status, 'failed');
+    assert.equal(st?.audioError?.segIndex, 0);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(bodyChunkCalls, 1, 'chunks after the first must not be synthesized once the job failed');
+  } finally {
+    fs.rmSync(path.join(DATA_DIR, 'lectures', uid), { recursive: true, force: true });
+  }
+});
