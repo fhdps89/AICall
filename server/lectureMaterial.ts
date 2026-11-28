@@ -300,7 +300,8 @@ export function trimItemsToBudget(
 export const TTS_SEGMENT_MAX_CHARS = 600;
 
 function splitLongLine(prefix: string, body: string, maxBody: number): string[] {
-  const sentences = body.match(/[^.!?。！？…]+(?:[.!?。！？…]+["'”’)\]]*)?\s*/g) || [body];
+  // Every character lands in exactly one match (sentence + its end marks + closing quotes, or a trailing remainder).
+  const sentences = body.match(/[^.!?。！？…]*[.!?。！？…]+["'”’)\]]*\s*|[^.!?。！？…]+/g) || [body];
   const pieces: string[] = [];
   let cur = '';
   const push = () => {
@@ -316,7 +317,7 @@ function splitLongLine(prefix: string, body: string, maxBody: number): string[] 
       if (cur.trim()) push();
       cur = sentence.slice(0, cut);
       push();
-      sentence = sentence.slice(cut);
+      sentence = sentence.slice(cut).trimStart();
     }
     if ((cur + sentence).trim().length > maxBody) push();
     cur += sentence;
@@ -331,6 +332,8 @@ function splitLongLine(prefix: string, body: string, maxBody: number): string[] 
  * sentence ends, then at spaces. Text within the limit is returned unchanged as one chunk.
  */
 export function splitSpeechText(text: string, maxChars = TTS_SEGMENT_MAX_CHARS): string[] {
+  // Room for a speaker prefix ("Partner: ") plus some text; a smaller limit could not be honoured.
+  maxChars = Math.max(maxChars, 40);
   if (text.length <= maxChars) return [text];
   const lines: string[] = [];
   for (const raw of text.split('\n')) {

@@ -11,6 +11,7 @@ import {
   type LectureScriptItem,
   type LectureState,
 } from '../server/lecture.ts';
+import { toSpeechParts } from '../server/lecture.ts';
 import {
   TTS_SEGMENT_MAX_CHARS,
   buildLectureSpeechPlan,
@@ -33,7 +34,7 @@ function longItem(): LectureScriptItem {
     kind: 'review',
     myPhrase: 'I go to the park yesterday',
     naturalPhrase: 'I went to the park yesterday',
-    explanation: Array.from({ length: 10 }, () => sentence).join(' '),
+    explanation: Array.from({ length: 21 }, () => sentence).join(' '),
     similarExample: 'I watched a movie last night, and it was really fun to see it with my friends.',
     extraExamples: ['She visited her grandmother last weekend.', 'We finished the report before the meeting.'],
     dialogue: [
@@ -95,6 +96,34 @@ test('splitSpeechText hard-cuts a line with no sentence end at spaces and never 
   for (const c of splitSpeechText(noSpace, 100)) assert.ok(c.length <= 100);
 });
 
+test('splitSpeechText keeps every non-space character, also with leading/consecutive punctuation and closing quotes', () => {
+  const text =
+    'Partner: ' +
+    Array.from({ length: 30 }, (_, i) => `He said "Wait." ... "Go!" (really?!) \u2026 ok${i}.`).join(' ');
+  const chunks = splitSpeechText(text, 100);
+  for (const c of chunks) assert.ok(c.length <= 100 && c.startsWith('Partner: '));
+  const squash = (s: string) => s.replace(/Partner: /g, '').replace(/\s+/g, '');
+  assert.equal(chunks.map(squash).join(''), squash(text));
+});
+
+test('splitSpeechText hard cuts do not start a chunk with a space and do not split words when a space is available', () => {
+  const text = `Coach: ${Array.from({ length: 150 }, () => 'abcdefghij').join(' ')}`;
+  const chunks = splitSpeechText(text, 90);
+  for (const c of chunks) {
+    assert.ok(c.length <= 90);
+    assert.ok(!/^Coach:\s{2,}/.test(c));
+    for (const w of c.replace(/^Coach: /, '').split(' ')) assert.equal(w, 'abcdefghij');
+  }
+});
+
+test('splitSpeechText never exceeds a tiny limit by more than the clamp (min 40) and loses no text', () => {
+  const text = `Partner: ${'ab '.repeat(60)}`.trim();
+  const chunks = splitSpeechText(text, 5);
+  for (const c of chunks) assert.ok(c.length <= 40);
+  const squash = (x: string) => x.replace(/Partner: /g, '').replace(/\s+/g, '');
+  assert.equal(chunks.map(squash).join(''), squash(text));
+});
+
 test('a lecture whose body segment is over the limit is synthesized in chunks (regression for 2026-11-29 STEP_TIMEOUT)', async () => {
   const uid = `test_ttssplit_${process.pid}`;
   const date = '2026-11-29';
@@ -104,7 +133,7 @@ test('a lecture whose body segment is over the limit is synthesized in chunks (r
   const plan = buildLectureSpeechPlan(title, items, coachNote, date);
   const body = plan.find((s) => s.kind === 'speech' && s.role === 'body');
   assert.ok(body && body.kind === 'speech');
-  assert.ok(body.text.length > TTS_SEGMENT_MAX_CHARS, `body ${body.text.length} must exceed max`);
+  assert.ok(body.text.length >= 1395, `body ${body.text.length} must reproduce the 1,395-char segment of 2026-11-29`);
 
   const calls: { text: string; two: boolean }[] = [];
   const origLog = console.log;
@@ -144,11 +173,69 @@ test('a lecture whose body segment is over the limit is synthesized in chunks (r
     assert.ok(calls.length > 4, 'body was split into several calls');
     for (const c of calls) assert.ok(c.text.length <= TTS_SEGMENT_MAX_CHARS);
     const bodyCalls = calls.filter((c) => c.two);
-    assert.ok(bodyCalls.length >= 2);
-    assert.deepEqual(bodyCalls.flatMap((c) => linesOf(c.text)), linesOf(body.text));
+    assert.ok(bodyCalls.length >= 3, `1,4k+ chars need 3+ chunks, got ${bodyCalls.length}`);
+    // The 1,4k-char explanation line itself is cut at sentence ends, so compare the text, not the lines.
+    const squash = (x: string) => x.replace(/(Coach|Partner): /g, '').replace(/\s+/g, '');
+    assert.equal(bodyCalls.map((c) => squash(c.text)).join(''), squash(body.text));
+    assert.ok(bodyCalls.every((c) => linesOf(c.text).every((l) => /^(Coach|Partner): /.test(l))));
     assert.equal(splitLogs.length, 1);
+    // Every body chunk keeps both speakers' metadata (two-speaker call per chunk).
+    for (const c of bodyCalls) {
+      const parts = toSpeechParts(c.text, true);
+      assert.ok(parts.length > 0);
+      for (const part of parts) assert.match(part.speechMetadata.speaker, /^(Coach|Partner)$/);
+    }
   } finally {
     console.log = origLog;
+    fs.rmSync(path.join(DATA_DIR, 'lectures', uid), { recursive: true, force: true });
+  }
+});
+
+test('a failing chunk keeps the finished chunks in the segment cache ({index}.{n}), unsplit segments keep the plain {index} key', async () => {
+  const uid = `test_ttssplit_cache_${process.pid}`;
+  const date = '2026-11-29';
+  const items = [longItem()];
+  const title = '오늘의 표현 연습';
+  const coachNote = '잘 하셨어요. 꾸준히 연습해 보세요.';
+  const plan = buildLectureSpeechPlan(title, items, coachNote, date);
+  const bodyIdx = plan.findIndex((s) => s.kind === 'speech' && s.role === 'body');
+  let bodyCalls = 0;
+  startLectureJob(
+    ai,
+    uid,
+    date,
+    [],
+    [{ id: 'm1', myPhrase: 'I go to the park yesterday', naturalPhrase: 'I went to the park yesterday' }],
+    {
+      generateScriptFn: async () => ({ title, items, coachNote }),
+      synthesizeFn: async (_ai, _engine, text, two): Promise<LecturePcm> => {
+        if (two && ++bodyCalls === 3) throw Object.assign(new Error('chunk 3 boom'), { name: 'TimeoutError' });
+        return { data: Buffer.alloc(24000 * 2), rate: 24000 };
+      },
+      encodeFn: wavEncode,
+    }
+  );
+  try {
+    const deadline = Date.now() + 5000;
+    let st: LectureState | null = null;
+    while (Date.now() < deadline) {
+      st = readLectureState(uid, date);
+      if (st && st.status !== 'generating') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(st?.status, 'failed');
+    assert.equal(st?.audioError?.stage, 'tts');
+    assert.equal(st?.audioError?.segIndex, bodyIdx);
+    assert.equal(st?.audioError?.segChars, (plan[bodyIdx] as { text: string }).text.length);
+    const segRoot = path.join(DATA_DIR, 'lectures', uid, 'segcache', date);
+    const files = fs.readdirSync(segRoot).flatMap((fp) => fs.readdirSync(path.join(segRoot, fp)));
+    const has = (re: RegExp) => files.some((f) => re.test(f));
+    assert.ok(has(new RegExp(`^${bodyIdx}\\.0-[0-9a-f]{16}\\.pcm$`)), files.join(','));
+    assert.ok(has(new RegExp(`^${bodyIdx}\\.1-[0-9a-f]{16}\\.pcm$`)), files.join(','));
+    assert.ok(!has(new RegExp(`^${bodyIdx}\\.2-`)), 'failed chunk is not cached');
+    assert.ok(!has(new RegExp(`^${bodyIdx}-`)), 'split body is not cached whole');
+    assert.ok(has(/^0-[0-9a-f]{16}\.pcm$/), 'opening (<=600 chars) keeps the plain key');
+  } finally {
     fs.rmSync(path.join(DATA_DIR, 'lectures', uid), { recursive: true, force: true });
   }
 });
