@@ -299,8 +299,11 @@ test('same server after INTERRUPTED: the script-only backup does not replace the
     assert.equal(readLectureState(uid, date)?.error, 'INTERRUPTED');
 
     let started = 0;
+    // Gate r1: a clock at/after 05:00 KST, so the feed is not "waiting" when the suite runs before dawn.
+    const kstHour = new Date(Date.now() + 9 * 3600_000).getUTCHours();
+    const feedNow = kstHour < 5 ? Date.now() + (5 - kstHour) * 3600_000 : Date.now();
     buildFeedToday(ai, st, 'https://example.test', {
-      date, genRemote: null,
+      date, genRemote: null, now: feedNow,
       startJob: ((..._a: any[]) => { started += 1; return readLectureState(uid, date)!; }) as any,
     });
     assert.equal(started, 1, 'INTERRUPTED is retried immediately from the local script');
