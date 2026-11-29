@@ -16,7 +16,11 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   const res = await fetch(input, { ...init, headers });
   if (res.status === 429) {
     const json = await res.clone().json().catch(() => ({} as any));
-    throw new Error(json?.error || "요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.");
+    // `code`/`status` let callers tell "rate limited" from other failures and stop retrying (QZ-17).
+    throw Object.assign(new Error(json?.error || "요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요."), {
+      code: "rate_limited",
+      status: 429,
+    });
   }
   return res;
 }

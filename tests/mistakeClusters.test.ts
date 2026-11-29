@@ -18,6 +18,7 @@ import {
   isClusterableMistake,
 } from '../server/clusterMath.ts';
 import { embedTexts } from '../server/sieEmbeddings.ts';
+import { buildClusterRequest, MAX_CLUSTER_ITEMS } from '../src/services/mistakes/clusterRequest.ts';
 import {
   clusterCachePath,
   computeMistakeClusters,
@@ -1054,4 +1055,253 @@ test('jaccard and findOverlappingNameEntry reuse a name when most members overla
   const hit = findOverlappingNameEntry(['t1', 't2', 't4'], names, 0.5);
   assert.equal(hit?.name, '과거시제 누락');
   assert.equal(findOverlappingNameEntry(['x'], names, 0.6), null);
+});
+
+// ---------------------------------------------------------------------------
+// PR-11 (QZ-15): precomputed similarity matrix, serial cache writes, naming limit
+// ---------------------------------------------------------------------------
+
+/** The pairwise-recomputing algorithm clusterBySimilarity used before PR-11, kept here as the reference. */
+function referenceClusterBySimilarity(vectors: ArrayLike<number>[], threshold = CLUSTER_SIM_THRESHOLD): number[][] {
+  const minPairwise = (a: number[], b: number[]) => {
+    let min = Infinity;
+    for (const i of a) for (const j of b) {
+      const s = cosine(vectors[i], vectors[j]);
+      if (s < min) min = s;
+    }
+    return min;
+  };
+  const n = vectors.length;
+  if (n === 0) return [];
+  const groups: number[][] = Array.from({ length: n }, (_, i) => [i]);
+  while (groups.length > 1) {
+    let bestI = -1, bestJ = -1, bestSim = -Infinity, bestFirst = Infinity, bestSecond = Infinity;
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = i + 1; j < groups.length; j++) {
+        const sim = minPairwise(groups[i], groups[j]);
+        if (sim < threshold) continue;
+        const first = Math.min(groups[i][0], groups[j][0]);
+        const second = Math.max(groups[i][0], groups[j][0]);
+        const better =
+          sim > bestSim + 1e-12 ||
+          (Math.abs(sim - bestSim) <= 1e-12 && (first < bestFirst || (first === bestFirst && second < bestSecond)));
+        if (better) { bestSim = sim; bestI = i; bestJ = j; bestFirst = first; bestSecond = second; }
+      }
+    }
+    if (bestI < 0) break;
+    const merged = [...groups[bestI], ...groups[bestJ]].sort((a, b) => a - b);
+    const next = groups.filter((_, idx) => idx !== bestI && idx !== bestJ);
+    next.push(merged);
+    groups.length = 0;
+    groups.push(...next);
+  }
+  return groups.map((g) => [...g].sort((a, b) => a - b)).sort((a, b) => (b.length !== a.length ? b.length - a.length : a[0] - b[0]));
+}
+
+/** Deterministic pseudo-random vectors in a few "topics" so that real merges and near-threshold pairs happen. */
+function topicVectors(n: number, dim: number, topics: number, seed: number, noise: number): Float32Array[] {
+  let x = seed >>> 0;
+  const rnd = () => {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    return x / 4294967296 - 0.5;
+  };
+  const centers = Array.from({ length: topics }, () => Float32Array.from({ length: dim }, () => rnd()));
+  return Array.from({ length: n }, (_, i) => {
+    const c = centers[i % topics];
+    return Float32Array.from(c, (v) => v + noise * rnd());
+  });
+}
+
+test('clusterBySimilarity (matrix) gives the same groups as the pairwise reference, incl. duplicates and ties', () => {
+  const cases: Array<[number, number, number, number, number]> = [
+    [1, 8, 1, 1, 0.1],
+    [2, 8, 1, 2, 0.1],
+    [12, 16, 3, 3, 0.4],
+    [40, 32, 4, 4, 0.6],
+    [60, 24, 5, 5, 0.9],
+    [120, 48, 6, 6, 0.8],
+    [120, 48, 2, 7, 1.5],
+  ];
+  for (const [n, dim, topics, seed, noise] of cases) {
+    const vecs = topicVectors(n, dim, topics, seed, noise);
+    assert.deepEqual(clusterBySimilarity(vecs), referenceClusterBySimilarity(vecs), `n=${n} seed=${seed}`);
+    assert.deepEqual(clusterBySimilarity(vecs, 0.5), referenceClusterBySimilarity(vecs, 0.5), `n=${n} seed=${seed} t=0.5`);
+  }
+  // exact duplicates: every cosine is 1 (ties everywhere)
+  const dup = Array.from({ length: 30 }, () => Float32Array.from([1, 2, 3, 4]));
+  assert.deepEqual(clusterBySimilarity(dup), referenceClusterBySimilarity(dup));
+  // orthogonal (no merges)
+  const orth = Array.from({ length: 10 }, (_, i) => Float32Array.from({ length: 10 }, (_, k) => (k === i ? 1 : 0)));
+  assert.deepEqual(clusterBySimilarity(orth), referenceClusterBySimilarity(orth));
+});
+
+test('clusterBySimilarity: 120 items x 768 dims clusters well under the event-loop budget', () => {
+  // two tight topics: ~118 merges, the worst case (the pairwise version needed ~1 s for this on a dev machine)
+  const vecs = topicVectors(120, 768, 2, 11, 0.15);
+  const t0 = performance.now();
+  const groups = clusterBySimilarity(vecs);
+  const ms = performance.now() - t0;
+  assert.equal(groups.length, 2);
+  // PR-11 target is < 50 ms of blocked loop; 200 ms leaves room for a slow CI box without hiding an O(n^3 * d) return.
+  assert.ok(ms < 200, `clustering took ${ms.toFixed(1)} ms`);
+});
+
+test('concurrent requests of one user write the cache one after another: file stays valid, nothing lost, no tmp files', async () => {
+  const tmp = makeTempDir();
+  const deps = {
+    apiKey: DUMMY_KEY,
+    dataDir: tmp,
+    logger: () => {},
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      await new Promise((r) => setTimeout(r, 5));
+      return makeJsonResponse(200, {
+        data: body.input.map((_: string, idx: number) => ({ index: idx, embedding: [1, 0] })),
+        usage: { prompt_tokens: 3 },
+      });
+    }) as typeof fetch,
+    generateClusterNames: async (clusters: Array<{ key: string }>) => ({
+      items: clusters.map((c) => ({ key: c.key, name: '패턴', description: '설명' })),
+      inputTokens: 1,
+      outputTokens: 1,
+    }),
+  };
+  const items = [
+    makeItem('m1', en('a'), en('b'), 'r'),
+    makeItem('m2', en('c'), en('d'), 'r'),
+    makeItem('m3', en('e'), en('f'), 'r'),
+  ];
+  try {
+    const results = await Promise.all([
+      computeMistakeClusters(deps, 'user-1', items),
+      computeMistakeClusters(deps, 'user-1', items),
+      computeMistakeClusters(deps, 'user-1', items),
+    ]);
+    for (const r of results) assert.equal(r.enabled, true);
+    const file = clusterCachePath('user-1', tmp);
+    const cache = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.deepEqual(Object.keys(cache.embeddings).sort(), ['m1', 'm2', 'm3']);
+    assert.ok(Object.keys(cache.names).length >= 1);
+    const leftovers = fs.readdirSync(path.dirname(file)).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a cache write from another request in between is merged, not overwritten (names kept)', async () => {
+  const tmp = makeTempDir();
+  const file = clusterCachePath('user-1', tmp);
+  const deps = {
+    apiKey: DUMMY_KEY,
+    dataDir: tmp,
+    logger: () => {},
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      // another tab saves a name for an unrelated cluster while this request waits for the embeddings
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ v: 1, embeddings: {}, names: { otherkey: { name: '다른 탭 이름', description: '설명', memberIds: ['x1', 'x2'] } } })
+      );
+      return makeJsonResponse(200, {
+        data: body.input.map((_: string, idx: number) => ({ index: idx, embedding: [1, 0] })),
+        usage: { prompt_tokens: 3 },
+      });
+    }) as typeof fetch,
+    generateClusterNames: async (clusters: Array<{ key: string }>) => ({
+      items: clusters.map((c) => ({ key: c.key, name: '내 이름', description: '설명' })),
+      inputTokens: 1,
+      outputTokens: 1,
+    }),
+  };
+  try {
+    await computeMistakeClusters(deps, 'user-1', [makeItem('m1', en('a'), en('b'), 'r'), makeItem('m2', en('c'), en('d'), 'r')]);
+    const cache = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    assert.equal(cache.names.otherkey?.name, '다른 탭 이름');
+    assert.ok(Object.values(cache.names as Record<string, { name: string }>).some((n) => n.name === '내 이름'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('naming counts against the Gemini call limit: refused -> no naming call and fallback titles; allowed -> one call', async () => {
+  const run = async (allow: boolean) => {
+    const tmp = makeTempDir();
+    let namingCalls = 0;
+    let asked = 0;
+    try {
+      const res = await computeMistakeClusters(
+        {
+          apiKey: DUMMY_KEY,
+          dataDir: tmp,
+          logger: () => {},
+          fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body));
+            return makeJsonResponse(200, {
+              data: body.input.map((_: string, idx: number) => ({ index: idx, embedding: [1, 0] })),
+              usage: { prompt_tokens: 3 },
+            });
+          }) as typeof fetch,
+          generateClusterNames: async (clusters: Array<{ key: string }>) => {
+            namingCalls += 1;
+            return { items: clusters.map((c) => ({ key: c.key, name: '이름', description: '' })), inputTokens: 1, outputTokens: 1 };
+          },
+          allowNamingCall: () => {
+            asked += 1;
+            return allow;
+          },
+        },
+        'user-1',
+        [makeItem('m1', en('a'), en('b'), 'r'), makeItem('m2', en('c'), en('d'), 'r')]
+      );
+      return { res, namingCalls, asked };
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+  const refused = await run(false);
+  assert.equal(refused.asked, 1);
+  assert.equal(refused.namingCalls, 0);
+  assert.equal(refused.res.enabled, true);
+  if (refused.res.enabled) assert.equal(refused.res.clusters[0].name, '반복 실수 1');
+  const allowed = await run(true);
+  assert.equal(allowed.asked, 1);
+  assert.equal(allowed.namingCalls, 1);
+  if (allowed.res.enabled) assert.equal(allowed.res.clusters[0].name, '이름');
+});
+
+test('server wiring: the cluster route passes checkGeminiCall as the naming limit', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  assert.match(src, /allowNamingCall: \(\) => checkGeminiCall\(res\.locals\.user\.uid as string\)\.ok/);
+});
+
+test('client request: over 120 mistakes the NEWEST 120 are sent; at or under 120 the order is untouched', () => {
+  const mk = (i: number, createdAt?: string) => ({
+    id: `m${i}`,
+    myPhrase: `I go ${i} today`,
+    naturalPhrase: `I went ${i} today`,
+    reason: 'r',
+    ...(createdAt ? { createdAt } : {}),
+  });
+  // 150 mistakes listed oldest first (id order = time order): the old code kept m0..m119 and dropped the newest 30
+  const oldestFirst = Array.from({ length: 150 }, (_, i) => mk(i, new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString()));
+  const req = buildClusterRequest(oldestFirst);
+  assert.equal(req.items.length, MAX_CLUSTER_ITEMS);
+  const ids = new Set(req.items.map((x) => x.id));
+  for (let i = 30; i < 150; i++) assert.ok(ids.has(`m${i}`), `m${i} (newer) kept`);
+  for (let i = 0; i < 30; i++) assert.equal(ids.has(`m${i}`), false, `m${i} (older) cut`);
+  assert.equal(req.items[0].id, 'm149', 'newest first');
+
+  // missing createdAt counts as oldest, ties keep list order
+  const mixed = [...Array.from({ length: 119 }, (_, i) => mk(i)), mk(500, '2026-06-01T00:00:00.000Z'), mk(501, '2026-06-02T00:00:00.000Z')];
+  const m = buildClusterRequest(mixed);
+  assert.equal(m.items.length, MAX_CLUSTER_ITEMS);
+  assert.equal(m.items[0].id, 'm501');
+  assert.equal(m.items[1].id, 'm500');
+  assert.equal(m.items.some((x) => x.id === 'm118'), false, 'the last undated one is the one cut');
+
+  // 120 or fewer: same order as the input (the cache signature of a normal user does not change)
+  const small = Array.from({ length: 5 }, (_, i) => mk(i, new Date(Date.UTC(2026, 0, 5 - i)).toISOString()));
+  assert.deepEqual(buildClusterRequest(small).items.map((x) => x.id), ['m0', 'm1', 'm2', 'm3', 'm4']);
 });

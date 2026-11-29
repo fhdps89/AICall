@@ -160,22 +160,16 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-function minPairwise(vectors: ArrayLike<number>[], a: number[], b: number[]): number {
-  let min = Infinity;
-  for (const i of a) {
-    for (const j of b) {
-      const s = cosine(vectors[i], vectors[j]);
-      if (s < min) min = s;
-    }
-  }
-  return min;
-}
-
 /**
  * Deterministic complete-linkage clustering: two groups merge only if every cross pair
  * has cosine >= threshold. This blocks single-linkage chains (A~B, B~C, A!~C).
  * Clusters are sorted by size desc, then by first member's input index asc.
  * Members inside a cluster stay in input-index order.
+ *
+ * The n x n cosine matrix is computed once (QZ-15). Complete linkage between two groups is the minimum cosine over
+ * their cross pairs, so a merge needs no recomputation: the merged group's linkage to every other group is the
+ * smaller of the two old ones (the same minimum, taken over the same stored values). Group order, tie-breaks and
+ * results are the same as the pairwise-recomputing version; only the repeated cosine work is gone.
  */
 export function clusterBySimilarity(
   vectors: ArrayLike<number>[],
@@ -183,6 +177,16 @@ export function clusterBySimilarity(
 ): number[][] {
   const n = vectors.length;
   if (n === 0) return [];
+
+  // link[a * n + b]: complete linkage between the groups whose smallest member indices are a and b.
+  const link = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const sim = cosine(vectors[i], vectors[j]);
+      link[i * n + j] = sim;
+      link[j * n + i] = sim;
+    }
+  }
 
   const groups: number[][] = Array.from({ length: n }, (_, i) => [i]);
 
@@ -194,11 +198,13 @@ export function clusterBySimilarity(
     let bestSecond = Infinity;
 
     for (let i = 0; i < groups.length; i++) {
+      const gi = groups[i][0];
       for (let j = i + 1; j < groups.length; j++) {
-        const sim = minPairwise(vectors, groups[i], groups[j]);
+        const gj = groups[j][0];
+        const sim = link[gi * n + gj];
         if (sim < threshold) continue;
-        const first = Math.min(groups[i][0], groups[j][0]);
-        const second = Math.max(groups[i][0], groups[j][0]);
+        const first = Math.min(gi, gj);
+        const second = Math.max(gi, gj);
         const better =
           sim > bestSim + 1e-12 ||
           (Math.abs(sim - bestSim) <= 1e-12 && (first < bestFirst || (first === bestFirst && second < bestSecond)));
@@ -213,7 +219,19 @@ export function clusterBySimilarity(
     }
 
     if (bestI < 0) break;
-    const merged = [...groups[bestI], ...groups[bestJ]].sort((a, b) => a - b);
+    const a = groups[bestI][0];
+    const b = groups[bestJ][0];
+    const merged = [...groups[bestI], ...groups[bestJ]].sort((x, y) => x - y);
+    const id = merged[0];
+    for (let k = 0; k < groups.length; k++) {
+      if (k === bestI || k === bestJ) continue;
+      const c = groups[k][0];
+      let m = link[a * n + c];
+      const o = link[b * n + c];
+      if (o < m) m = o;
+      link[id * n + c] = m;
+      link[c * n + id] = m;
+    }
     const next = groups.filter((_, idx) => idx !== bestI && idx !== bestJ);
     next.push(merged);
     groups.length = 0;

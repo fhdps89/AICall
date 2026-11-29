@@ -56,7 +56,7 @@ AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대�
 - 오류 응답은 `server/errors.ts`의 `apiError()`만 사용합니다: `{ ok: false, code, error }`에서 `error`는 사용자용 한국어 문장, `code`는 `NO_SERVER_KEY`·`REVIEW_FAILED`·`TRANSCRIBE_FAILED` 등 정해진 값입니다. `err.message`를 응답에 넣으면 `npm test`가 실패합니다.
 - 응답 헤더: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`. 다른 출처에는 CORS 허용 헤더를 보내지 않습니다(같은 출처 전용).
 - 모든 비용 발생 API와 Live 연결은 Firebase 로그인 토큰이 있어야 합니다(`server/auth.ts`). 서버는 자기 Gemini 키만 쓰고, 앱이 보낸 키는 받지 않습니다.
-- 1인당 한도: 1분 60회, 하루 1,500회 Gemini 호출, 하루 60번 통화 시작(`server/rateLimit.ts`, 서버 메모리 기준).
+- 1인당 한도: 1분 60회, 하루 1,500회 Gemini 호출, 하루 60번 통화 시작(`server/rateLimit.ts`, 서버 메모리 기준). 통화 시작은 직접 연결(토큰 발급)과 서버 중계 모두 센다(바로 이어진 폴백은 한 번으로). 공개 피드 주소(`/feed/…`)는 같은 IP에서 분당 30회까지이고, 없는 주소는 3분간 기억해 바로 404로 답합니다. 음성 미리듣기·복기 문구 읽기(`/api/gemini/tts`)는 500자까지입니다(2026-11-29).
 
 ## 알아 둘 한계
 - 아침 강의 음성, 그록봇 피드 설정, 서버 예비 녹음은 서버 안 `.data/` 폴더에 저장됩니다. AI Studio 배포(Cloud Run)에서는 서버가 다시 켜지면 지워질 수 있습니다. 피드 설정과 설정에 저장한 Gemini 키는 Firestore `feeds/{id}`에 암호화 백업되어, 새로 켜진 서버가 그록봇 요청만으로 복원합니다(v2.8.1). 아침 강의 음성은 mp3(48kbps; ffmpeg가 있으면 lame, 없으면 `@breezystack/lamejs`)로 생성·서빙·백업하고 피드 키로 암호화해 Firestore `feeds/{id}/days/{날짜}/audio/{n}` 청크 문서(청크 한도 8 유지, `firestore.rules` 변경 없음)에 함께 백업하며, 새로 켜진 서버가 TTS를 다시 돌리지 않고 내려받아 복원합니다(2026-11-25, Firebase 콘솔에서 `firestore.rules` 게시 필요). 오디오 재생성이 실패하면 원인 분류(`audioError`), 다음 재시도 시각(`audioRetryAfter`), 백업 업로드 결과(`audioBackup`)가 진단 `diag.json`에 남습니다. 대본을 쓴 뒤 실패한 생성(예: TTS 시간 초과)도 대본을 백업해, 재배포 뒤 새 서버가 새로 만들지 않고 같은 대본으로 음성만 다시 만듭니다(2026-11-27). 예비 녹음은 여전히 지워질 수 있습니다. `.data/`는 배포 이미지에 넣지 않습니다(`.dockerignore`·`.gcloudignore`). 개발 작업공간의 옛 데이터가 게시본에 섞이지 않게 하기 위해서입니다. 로컬 `feed.json`이 이미 있어도 서버는 5분에 한 번 Firestore 백업을 다시 확인합니다. 백업의 sync가 더 새로우면 그 상태와 키로 바꿉니다(2026-11-25).

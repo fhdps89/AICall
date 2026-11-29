@@ -76,7 +76,7 @@ test('1) isBeforeFeedStartKst checks 05:00 KST boundary', () => {
   assert.equal(isBeforeFeedStartKst(Date.parse('2026-11-24T14:59:59.000Z')), false); // 23:59:59 KST
 });
 
-test('2-3) buildFeedToday gates generation before 05:00 KST (none & TIMED_OUT) and starts at 05:01 KST', () => {
+test('2-3) buildFeedToday gates generation before 05:00 KST (none & INTERRUPTED) and starts at 05:01 KST', () => {
   const uid = uidFor('gate_5am');
   const date = '2026-11-24';
   const before5 = Date.parse('2026-11-23T19:30:00.000Z'); // 04:30 KST
@@ -100,9 +100,9 @@ test('2-3) buildFeedToday gates generation before 05:00 KST (none & TIMED_OUT) a
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(
       path.join(dir, `${date}.json`),
-      JSON.stringify(lectureState(uid, date, { status: 'failed', error: 'TIMED_OUT' }))
+      JSON.stringify(lectureState(uid, date, { status: 'failed', error: 'INTERRUPTED' })) // PR-11 (LG-12): only INTERRUPTED retries at once
     );
-    const timedOutBefore5 = buildFeedToday(ai, st, 'https://example.test', {
+    const interruptedBefore5 = buildFeedToday(ai, st, 'https://example.test', {
       date,
       now: before5,
       startJob: () => {
@@ -111,9 +111,9 @@ test('2-3) buildFeedToday gates generation before 05:00 KST (none & TIMED_OUT) a
       },
     });
     assert.equal(startCalls, 0);
-    assert.equal(timedOutBefore5.status, 'waiting');
-    assert.equal(timedOutBefore5.startsAt, `${date}T05:00:00+09:00`);
-    assert.equal(timedOutBefore5.error, undefined);
+    assert.equal(interruptedBefore5.status, 'waiting');
+    assert.equal(interruptedBefore5.startsAt, `${date}T05:00:00+09:00`);
+    assert.equal(interruptedBefore5.error, undefined);
 
     const started = buildFeedToday(ai, st, 'https://example.test', {
       date,

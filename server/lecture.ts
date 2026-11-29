@@ -202,6 +202,13 @@ export function previousLectureInputNewIds(uid: string, date: string): Set<strin
         if (typeof id === 'string' && id) ids.add(id);
       }
     }
+    // Cut for length, never taught: they stay candidates (LG-11). An id that was taught anyway is still excluded.
+    if (Array.isArray(st.droppedIds)) {
+      const taught = new Set(Array.isArray(st.newMistakeIds) ? st.newMistakeIds : []);
+      for (const id of st.droppedIds) {
+        if (typeof id === 'string' && !taught.has(id)) ids.delete(id);
+      }
+    }
     return ids;
   }
   return new Set();
@@ -313,6 +320,11 @@ export interface LectureState {
   newMistakeIds: string[];
   reviewMistakeIds: string[];
   inputNewIds?: string[];
+  /**
+   * New ids that were in the input but did not make the lecture (cut before TTS by the length budget, or by the
+   * duration fit after it). They were not taught, so the next day's "already used" filter must not exclude them (LG-11).
+   */
+  droppedIds?: string[];
   inputReviewIds?: string[];
   inputLatestCreatedAt?: string;
   ttsEngine: 'gemini' | 'elevenlabs';
@@ -408,7 +420,8 @@ export function readLectureState(uid: string, date: string, now = Date.now()): L
   // "generating" with no in-memory job (server restarted mid-job): INTERRUPTED, even
   // if the wall-clock cap has also passed — the home card should say the server restarted.
   // "generating" past the wall-clock cap while `running` is still set (CPU-throttled
-  // timers never fired): TIMED_OUT. The feed retries both immediately.
+  // timers never fired): TIMED_OUT. The feed retries only INTERRUPTED immediately; TIMED_OUT (JOB_TIMEOUT) follows
+  // the cooldown ladder (LG-12).
   const key = `${uid}:${date}`;
   if (state.status === 'generating') {
     if (!running.has(key)) {
@@ -1150,12 +1163,16 @@ export function startLectureAudioRebuild(
   ctx.useFlex = false;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
+  const budgetStop = createBudgetStop(ac);
   const stopBeat = startLeaseHeartbeat(
     () => slot,
     () => {
       if (isCurrentJob(key, epoch)) abortCurrentJob(key);
     },
-    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS
+    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS,
+    () => {
+      if (isCurrentJob(key, epoch)) budgetStop.trigger();
+    }
   );
   const work = !opts.genRemote
     ? (() => {
@@ -1198,7 +1215,7 @@ export function startLectureAudioRebuild(
           opts.encodeFn
         );
       })();
-  const done = withTimeout(work, cap, 'audio rebuild')
+  const done = withTimeout(Promise.race([work, budgetStop.promise]), cap, 'audio rebuild')
     .then(
       async () => {
         const currentFn = () => isCurrentJob(key, epoch);
@@ -1338,7 +1355,8 @@ function bumpJobEpoch(key: string): number {
 function startLeaseHeartbeat(
   getSlot: () => GenSlot | undefined,
   onLost: () => void,
-  intervalMs: number
+  intervalMs: number,
+  onOverBudget?: () => void
 ): () => void {
   let busy = false;
   const timer = setInterval(() => {
@@ -1349,6 +1367,7 @@ function startLeaseHeartbeat(
       .renew()
       .then((ok) => {
         if (!ok) onLost();
+        else if (sl.overBudget) onOverBudget?.();
       })
       .catch(() => {})
       .finally(() => {
@@ -1357,6 +1376,29 @@ function startLeaseHeartbeat(
   }, Math.max(10, intervalMs));
   timer.unref?.();
   return () => clearInterval(timer);
+}
+
+/**
+ * LG-14: stops a job whose day's billable calls reached the call budget while it was running. `promise` rejects
+ * with an error the failure handler classifies as CALL_BUDGET (the job's own abort alone could end the work
+ * quietly, with the lecture left "generating"); `trigger` also aborts the job's signal so no further unit starts.
+ */
+function createBudgetStop(ac: AbortController): { promise: Promise<never>; trigger: () => void } {
+  let reject!: (err: Error) => void;
+  const promise = new Promise<never>((_, rej) => {
+    reject = rej;
+  });
+  promise.catch(() => {});
+  let done = false;
+  return {
+    promise,
+    trigger: () => {
+      if (done) return;
+      done = true;
+      reject(new Error('lecture call budget exceeded'));
+      try { ac.abort(); } catch { /* ignore */ }
+    },
+  };
 }
 
 function abortCurrentJob(key: string): void {
@@ -1644,12 +1686,16 @@ export function startLectureJob(
   ctx.useFlex = true;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
+  const budgetStop = createBudgetStop(ac);
   const stopBeat = startLeaseHeartbeat(
     () => slot,
     () => {
       if (isCurrentJob(key, epoch)) abortCurrentJob(key);
     },
-    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS
+    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS,
+    () => {
+      if (isCurrentJob(key, epoch)) budgetStop.trigger();
+    }
   );
   const work = !opts.genRemote
     ? (() => {
@@ -1690,7 +1736,7 @@ export function startLectureJob(
               encodeFn: opts.encodeFn,
             }));
       })();
-  withTimeout(work, timeoutMs, 'lecture job')
+  withTimeout(Promise.race([work, budgetStop.promise]), timeoutMs, 'lecture job')
     .then(
       async () => {
         const currentFn = () => isCurrentJob(key, epoch);
@@ -1806,12 +1852,13 @@ function isSundayKst(date: string): boolean {
   return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
 }
 
-async function generateScript(
+export async function generateScript(
   ai: GoogleGenAI,
   date: string,
   newList: LectureMistakeInput[],
   reviewList: LectureMistakeInput[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts: { stepTimeoutMs?: number } = {}
 ): Promise<{
   title: string;
   items: LectureScriptItem[];
@@ -1855,12 +1902,17 @@ ${fmt(reviewList, 'review')}
 7. 시험·교재의 상표나 문제를 복제하지 마세요.
 8. 모든 문자열 값은 음성 합성기가 글자 그대로 소리 내어 읽습니다. 실제로 말할 문장만 쓰세요. 다음은 쓰지 마세요: ① 괄호나 대괄호로 된 연기·동작·효과 지시(예: (pause), (웃으며), [Coach smiles], (3초 무음)) ② "Narrator:", "내레이션:" 같은 해설자 줄 ③ "Say cheerfully:" 같은 말투 지시 ④ 마크다운 기호(**, *, \`, #, 목록 기호). dialogue.line에는 화자 이름을 붙이지 말고 대사만 쓰세요(화자는 speaker 필드에 씁니다). 뜻을 덧붙이는 괄호는 써도 됩니다(예: work for (소속)).`;
 
+  // LG-08: the step has its own abort (90 s). Before, the timeout only rejected the wait and the request kept
+  // running (and billing) in the background; now the timeout cancels it, like the TTS steps do.
+  const stepMs = opts.stepTimeoutMs ?? LECTURE_STEP_TIMEOUT_MS;
+  const stepAc = new AbortController();
+  const stepSig = signal ? AbortSignal.any([signal, stepAc.signal]) : stepAc.signal;
   const response = await withAbort(
     withTimeout(ai.models.generateContent({
       model: SCRIPT_MODEL,
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: {
-        abortSignal: signal,
+        abortSignal: stepSig,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -1903,9 +1955,12 @@ ${fmt(reviewList, 'review')}
           required: ['title', 'items', 'coachNote'],
         },
       },
-    }), LECTURE_STEP_TIMEOUT_MS, 'lecture script'),
+    }), stepMs, 'lecture script'),
     signal
-  );
+  ).catch((err) => {
+    try { stepAc.abort(); } catch { /* ignore */ }
+    throw err;
+  });
   const parsed = JSON.parse(response.text?.trim() || '{}');
   const applied = applyModelScriptToInputs(newList, reviewList, parsed.items);
   if (applied.matched === 0) throw new Error('대본 생성 결과가 비어 있습니다.');
@@ -1926,7 +1981,7 @@ ${fmt(reviewList, 'review')}
 interface Pcm {
   data: Buffer;
   rate: number;
-  /** Standard requests spent on this result (set only when more than one was needed): billing accounting. */
+  /** Requests spent on this result, failed Flex included (set only when more than one was needed): billing accounting. */
   requests?: number;
 }
 
@@ -2110,6 +2165,8 @@ export async function synthesizeGemini(
     opts.deadlineAt === undefined ||
     opts.deadlineAt - nowFn() - LECTURE_TTS_DEADLINE_RESERVE_MS >=
       LECTURE_TTS_MIN_ATTEMPT_MS + LECTURE_TTS_FLEX_TIMEOUT_MS;
+  // A Flex attempt that failed (LG-08) was still a request: it is added to the count of the standard one that follows.
+  let flexRequests = 0;
   if (flexEnabled && flexFitsBudget) {
     if (signal?.aborted) throw new Error('lecture job superseded');
     const flexStart = nowFn();
@@ -2128,6 +2185,7 @@ export async function synthesizeGemini(
         return pcm;
       } catch (err: any) {
         if (signal?.aborted) throw err;
+        flexRequests = 1;
         const failedAt = nowFn();
         const elapsedMs = Math.max(0, Math.round(failedAt - flexStart));
         lectureTtsFlexDisabledUntil = failedAt + LECTURE_TTS_FLEX_COOLDOWN_MS;
@@ -2169,7 +2227,9 @@ export async function synthesizeGemini(
         budgetErr.attempts = attempt;
         budgetErr.attemptMs = [...attemptMs];
         budgetErr.loopDelayMaxMs = maxLoopDelayMs;
-        throw lastErr ?? budgetErr;
+        const out = lastErr ?? budgetErr;
+        (out as any).flexRequests = flexRequests;
+        throw out;
       }
     }
     const timeoutSig = AbortSignal.timeout(attemptTimeoutMs);
@@ -2180,7 +2240,8 @@ export async function synthesizeGemini(
     try {
       try {
         const out = await callTts(stepSig, attemptTimeoutMs);
-        return attempt > 0 ? { ...out, requests: attempt + 1 } : out;
+        const requests = attempt + 1 + flexRequests;
+        return requests > 1 ? { ...out, requests } : out;
       } finally {
         loopDelayMaxMs = clampLoopDelayMs(loopMonitor.stop());
         maxLoopDelayMs =
@@ -2200,6 +2261,7 @@ export async function synthesizeGemini(
       (lastErr as any).attempts = attempt + 1;
       (lastErr as any).attemptMs = [...attemptMs];
       (lastErr as any).loopDelayMaxMs = maxLoopDelayMs;
+      (lastErr as any).flexRequests = flexRequests;
       if (signal?.aborted) throw lastErr;
       const classified = classifyLectureAudioError(lastErr, { stage: 'tts', attempts: attempt + 1 });
       const errName = safeErrName(lastErr);
@@ -2298,6 +2360,12 @@ function pruneSegmentCache(uid: string, keepDate: string, keepFp: string): void 
   }
 }
 
+/** A failed script request that still reached the model: timed out, or answered with nothing usable. */
+function scriptCallLikelyBilled(err: unknown): boolean {
+  if (/^대본 생성 결과가 비어/.test(String((err as any)?.message || ''))) return true;
+  return classifyLectureAudioError(err, { stage: 'script' }).code === 'STEP_TIMEOUT';
+}
+
 async function runJob(
   ai: GoogleGenAI,
   state: LectureState,
@@ -2328,6 +2396,9 @@ async function runJob(
       ctx?.signal
     );
   } catch (err) {
+    // LG-08: a script call that timed out or came back empty was sent (and may be billed): it counts as a call, so
+    // a day of those cannot look like "no calls", be refunded and run again with only the retry ladder to stop it.
+    if (ctx?.billable && scriptCallLikelyBilled(err)) ctx.billable.calls += 1;
     throw attachErrorMeta(err, { stage: 'script', attempts: 0, completed: 0, total: 0 });
   }
   if (ctx?.billable) ctx.billable.calls += 1;
@@ -2528,11 +2599,15 @@ async function renderAndSaveAudio(
       // look like "no calls" and be refunded.
       if (!ctx?.billable) return;
       const code = classifyLectureAudioError(err, { stage: 'tts' }).code;
+      // A failed Flex try before the standard attempts was a request too (LG-08), whatever the final code.
+      const flex = Number((err as any)?.flexRequests) === 1 ? 1 : 0;
+      let standard = 0;
       if (code === 'STEP_TIMEOUT' || code === 'NO_AUDIO') {
         const n = (err as any)?.attempts;
         // attempts === 0: the job budget ran out before any request was sent, nothing was billed.
-        ctx.billable.calls += typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(4, Math.trunc(n))) : 1;
+        standard = typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(4, Math.trunc(n))) : 1;
       }
+      ctx.billable.calls += standard + flex;
     },
     onHit: (segKey) => {
       hitSegs.add(segKey);
@@ -2824,6 +2899,12 @@ async function renderAndSaveAudio(
   state.itemCount = keptItems.length;
   state.newMistakeIds = keptItems.filter((it) => it.kind === 'new').map((it) => it.mistakeId);
   state.reviewMistakeIds = keptItems.filter((it) => it.kind === 'review').map((it) => it.mistakeId);
+  {
+    const taught = new Set(state.newMistakeIds);
+    const dropped = (state.inputNewIds ?? []).filter((id) => !taught.has(id));
+    if (dropped.length > 0) state.droppedIds = dropped;
+    else delete state.droppedIds;
+  }
   state.chars = chars;
   state.ttsAudioSec = Math.round((segSynth.billedSamples() / RATE) * 10) / 10;
   state.ttsAudioChars = segSynth.billedChars();

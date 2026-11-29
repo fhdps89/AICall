@@ -37,6 +37,8 @@ import {
 import {
   addDaysKst,
   previousLectureCutoffIso,
+  previousLectureDroppedIds,
+  carryDroppedCandidates,
   newCandidateCutoffMs,
   isQaMistake,
   sessionCallSeconds,
@@ -45,6 +47,7 @@ import {
   PREVIOUS_LECTURE_LOOKBACK_DAYS,
   MAX_REVIEW_PER_LECTURE,
   type LectureCandidate,
+  type PreviousLectureHint,
   type SessionTiming,
 } from "./lecturePick";
 export { resolveLectureMistakes };
@@ -85,6 +88,8 @@ export interface LectureDoc {
   reviewMistakeIds?: string[];
   inputNewIds?: string[];
   inputReviewIds?: string[];
+  /** New ids cut for length, never taught: the next lecture takes them as candidates again (LG-11). */
+  droppedIds?: string[];
   inputLatestCreatedAt?: string;
   ttsEngine?: string;
   chars?: number;
@@ -142,20 +147,23 @@ async function loadSessionsById(
 
 // 어제 강의가 있으면 1회 조회로 끝나고, 단일 쿼리로 바꾸면 큰 강의 문서 30개를 한 번에 읽어 오히려 무거워지므로 순차 조회를 유지한다.
 /** Walk back up to 30 KST days and stop at the latest ready lecture before `today`. */
-async function loadPreviousLectureCutoff(uid: string, today: string): Promise<string | undefined> {
-  const lectures: Array<{ date: string; status?: string; createdAt?: string }> = [];
+async function loadPreviousLectureCutoff(
+  uid: string,
+  today: string
+): Promise<{ cutoff: string | undefined; droppedIds: string[] }> {
+  const lectures: PreviousLectureHint[] = [];
   for (let i = 1; i <= PREVIOUS_LECTURE_LOOKBACK_DAYS; i++) {
     const date = addDaysKst(today, -i);
     try {
       const lec = await getLecture(uid, date);
-      if (lec) lectures.push({ date, status: lec.status, createdAt: lec.createdAt });
+      if (lec) lectures.push({ date, status: lec.status, createdAt: lec.createdAt, droppedIds: lec.droppedIds });
     } catch {
       // Skip a failed lookup and keep walking; missing cutoff falls back to 24h.
     }
     const cutoff = previousLectureCutoffIso(lectures, today);
-    if (cutoff) return cutoff;
+    if (cutoff) return { cutoff, droppedIds: previousLectureDroppedIds(lectures, today) };
   }
-  return undefined;
+  return { cutoff: undefined, droppedIds: [] };
 }
 
 async function backfillList(
@@ -273,11 +281,12 @@ export async function pickLectureMistakes(
   nowIso = new Date().toISOString(),
   pre?: { all: MistakeData[] }
 ) {
-  const [all, recent, previousLectureCreatedAt] = await Promise.all([
+  const [all, recent, previousLecture] = await Promise.all([
     resolveLectureMistakes(pre, () => getUserMistakes(uid)),
     listRecentSessions(uid, 30),
     loadPreviousLectureCutoff(uid, today),
   ]);
+  const previousLectureCreatedAt = previousLecture.cutoff;
   const due = selectDueMistakes(all, today);
   const cutoffMs = newCandidateCutoffMs({ nowIso, previousLectureCreatedAt });
   await ensureSessionSupplementalMistakes(uid, recent, cutoffMs);
@@ -293,6 +302,8 @@ export async function pickLectureMistakes(
     source: it.source,
     lessonTitle: it.lessonTitle,
   }));
+  // LG-11: what the previous lecture cut for length comes back as candidates, after the fresh ones.
+  newMistakes.push(...carryDroppedCandidates(all, previousLecture.droppedIds, new Set(newMistakes.map((m) => m.id))));
   const newIds = new Set(newMistakes.map((m) => m.id));
 
   const [sessionsById] = await Promise.all([
@@ -340,6 +351,7 @@ export async function startLecture(uid: string, date = getKSTToday(), force = fa
     reviewMistakeIds: lecture.reviewMistakeIds,
     ...(Array.isArray(lecture.inputNewIds) ? { inputNewIds: lecture.inputNewIds } : {}),
     ...(Array.isArray(lecture.inputReviewIds) ? { inputReviewIds: lecture.inputReviewIds } : {}),
+    ...(Array.isArray(lecture.droppedIds) ? { droppedIds: lecture.droppedIds } : {}),
     ...(typeof lecture.inputLatestCreatedAt === "string" ? { inputLatestCreatedAt: lecture.inputLatestCreatedAt } : {}),
     ttsEngine: lecture.ttsEngine,
     createdAt: lecture.createdAt,
@@ -416,6 +428,7 @@ export async function syncLectureStatus(
     reviewMistakeIds: lecture.reviewMistakeIds,
     ...(Array.isArray(lecture.inputNewIds) ? { inputNewIds: lecture.inputNewIds } : {}),
     ...(Array.isArray(lecture.inputReviewIds) ? { inputReviewIds: lecture.inputReviewIds } : {}),
+    ...(Array.isArray(lecture.droppedIds) ? { droppedIds: lecture.droppedIds } : {}),
     ...(typeof lecture.inputLatestCreatedAt === "string" ? { inputLatestCreatedAt: lecture.inputLatestCreatedAt } : {}),
     ttsEngine: lecture.ttsEngine,
     chars: lecture.chars,
@@ -522,8 +535,13 @@ export async function syncLectureFromServer(uid: string, date = getKSTToday()): 
   return docData;
 }
 
-export async function rebuildLectureAudio(lecture: LectureDoc): Promise<void> {
+export async function rebuildLectureAudio(
+  lecture: LectureDoc,
+  opts: { ignoreCooldown?: boolean } = {}
+): Promise<{ skipped: boolean; retryAfter: string | null }> {
   const body: Record<string, unknown> = { date: lecture.date };
+  // LG-13: only an explicit "rebuild" skips the failure cooldown; recovery while playing waits it out.
+  if (opts.ignoreCooldown) body.ignoreCooldown = true;
   if (lecture.script && lecture.script.length > 0) {
     body.script = lecture.script;
     body.title = lecture.title;
@@ -542,7 +560,15 @@ export async function rebuildLectureAudio(lecture: LectureDoc): Promise<void> {
     if (typeof lecture.ttsAudioChars === "number") body.ttsAudioChars = lecture.ttsAudioChars;
     body.itemCount = lecture.itemCount;
   }
-  await authJson<{ lecture: unknown }>("/api/lecture/audio/rebuild", body);
+  const res = await authJson<{ lecture?: { error?: string; audioRetryAfter?: string } | null }>(
+    "/api/lecture/audio/rebuild",
+    body
+  );
+  const st = res?.lecture;
+  return {
+    skipped: st?.error === "GEN_SKIPPED",
+    retryAfter: typeof st?.audioRetryAfter === "string" ? st.audioRetryAfter : null,
+  };
 }
 
 export async function fetchLectureStatus(date: string): Promise<LectureDoc | null> {
@@ -610,6 +636,8 @@ export async function resolveLectureAudio(
     onRebuilding?: () => void;
     onProgress?: (lecture: LectureDoc | null) => void;
     signal?: AbortSignal;
+    /** Explicit "rebuild now" only (LG-13); playback recovery keeps the failure cooldown. */
+    ignoreCooldown?: boolean;
   } = {}
 ): Promise<{ url: string; blob?: Blob; mime?: string }> {
   if (lecture.audioUrl) return { url: lecture.audioUrl };
@@ -617,7 +645,14 @@ export async function resolveLectureAudio(
   if (existing) return existing;
   if ((lecture.script?.length || 0) > 0) {
     opts.onRebuilding?.();
-    await rebuildLectureAudio(lecture);
+    const rebuild = await rebuildLectureAudio(lecture, { ignoreCooldown: opts.ignoreCooldown === true });
+    if (rebuild.skipped) {
+      const t = rebuild.retryAfter ? Date.parse(rebuild.retryAfter) : NaN;
+      const hint = Number.isFinite(t)
+        ? ` ${new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" })} 이후에 다시 시도해 주세요.`
+        : " 잠시 뒤에 다시 시도해 주세요.";
+      throw new Error(`강의 오디오를 만드는 중 문제가 있어 쉬고 있어요.${hint}`);
+    }
     const ready = await waitForLectureAudio(lecture.date, {
       signal: opts.signal,
       onProgress: opts.onProgress,

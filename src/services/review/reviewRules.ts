@@ -174,6 +174,21 @@ export async function runWithConcurrency<T, R>(
   return results;
 }
 
+export type TranscribeStopReason = "rate_limited" | "no_key";
+
+/**
+ * Why a transcription request failed in a way that retrying (or sending the next minutes) cannot fix: the user's
+ * request limit is used up (HTTP 429, `rate_limited`), or the server has no Gemini key (`NO_SERVER_KEY`). The
+ * transcription loop stops at once for these and the review falls back to the in-call transcript (QZ-17).
+ */
+export function transcribeStopReason(err: unknown): TranscribeStopReason | null {
+  const e = err as { code?: unknown; status?: unknown } | null | undefined;
+  if (!e || typeof e !== "object") return null;
+  if (e.code === "rate_limited" || e.status === 429) return "rate_limited";
+  if (e.code === "NO_SERVER_KEY" || e.code === "no_key") return "no_key";
+  return null;
+}
+
 /**
  * The transcript saved right after the final transcription of an earlier try of this call's
  * review, when it can be used as is: a complete final pass (every minute from the final model),

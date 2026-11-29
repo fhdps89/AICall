@@ -17,6 +17,7 @@ import {
   TRANSCRIBE_CONCURRENCY,
   REVIEW_REQUEST_TIMEOUT_MS,
   REVIEW_GENERATE_TIMEOUT_MS,
+  transcribeStopReason,
 } from '../src/services/review/reviewRules.ts';
 import { groupChunksByMinute } from '../src/services/recording/audioMerge.ts';
 import { buildSaveSessionReviewPayload } from '../src/services/firebase/db.ts';
@@ -307,4 +308,26 @@ test('server /api/review: model call has a 75 s abort and skipSupplement answers
   assert.match(src, /abortSignal: AbortSignal\.timeout\(REVIEW_GENERATE_TIMEOUT_MS\)/);
   assert.match(src, /skipSupplement === true\s*\? null/);
   assert.doesNotMatch(src, /status: 'skipped' as const \}\s*:\s*await runLectureSupplement/);
+});
+
+test('PR-11 (QZ-17): transcribeStopReason tells "limit used up / no key" from errors that deserve a retry', () => {
+  assert.equal(transcribeStopReason(Object.assign(new Error('요청이 너무 많아요'), { code: 'rate_limited', status: 429 })), 'rate_limited');
+  assert.equal(transcribeStopReason({ status: 429 }), 'rate_limited');
+  assert.equal(transcribeStopReason(Object.assign(new Error('transcribe-final 503'), { code: 'NO_SERVER_KEY', status: 503 })), 'no_key');
+  assert.equal(transcribeStopReason({ code: 'no_key' }), 'no_key');
+  assert.equal(transcribeStopReason(new Error('transcribe-final 500')), null);
+  assert.equal(transcribeStopReason(Object.assign(new Error('x'), { code: 'TRANSCRIBE_FAILED', status: 502 })), null);
+  assert.equal(transcribeStopReason(null), null);
+  assert.equal(transcribeStopReason('rate_limited'), null);
+});
+
+test('PR-11 wiring (QZ-16/17): the pipeline reads the session once, stops the minute loop on a stop reason, records stt minutes once', () => {
+  const src = fs.readFileSync(path.join('src', 'services', 'review', 'reviewPipeline.ts'), 'utf8');
+  assert.equal((src.match(/getSessionById\(/g) ?? []).length, 1, 'one read of the session document per run');
+  assert.match(src, /if \(stopReason\) \{[\s\S]*return null;/);
+  assert.match(src, /transcribeStopReason\(minuteErr\)/);
+  assert.match(src, /!sessionSnap\?\.sttUsageRecordedAt/);
+  assert.match(src, /markSessionSttUsageRecorded\(userId, sessionId\)/);
+  const auth = fs.readFileSync(path.join('src', 'services', 'api', 'authFetch.ts'), 'utf8');
+  assert.match(auth, /code: "rate_limited"/);
 });

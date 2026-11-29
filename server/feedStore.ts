@@ -171,6 +171,7 @@ export function sanitizeReadyLectureForBackup(
     reviewMistakeIds: Array.isArray(state.reviewMistakeIds) ? state.reviewMistakeIds : [],
     ...(Array.isArray(state.inputNewIds) ? { inputNewIds: state.inputNewIds } : {}),
     ...(Array.isArray(state.inputReviewIds) ? { inputReviewIds: state.inputReviewIds } : {}),
+    ...(Array.isArray(state.droppedIds) && state.droppedIds.length > 0 ? { droppedIds: state.droppedIds } : {}),
     ...(typeof state.inputLatestCreatedAt === 'string'
       ? { inputLatestCreatedAt: state.inputLatestCreatedAt }
       : {}),
@@ -468,8 +469,9 @@ export function failedJobScriptBackup(state: LectureState): LectureState | null 
   delete next.audioChunks;
   delete next.audioBackup;
   delete next.audioProgress;
-  // The feed retries TIMED_OUT / INTERRUPTED right away on the same server; keep that on a new one.
-  if (state.error === 'TIMED_OUT' || state.error === 'INTERRUPTED') delete next.audioRetryAfter;
+  // The feed retries INTERRUPTED right away on the same server (a restart is not a failure); keep that on a new one.
+  // TIMED_OUT keeps its cooldown (LG-12).
+  if (state.error === 'INTERRUPTED') delete next.audioRetryAfter;
   return next;
 }
 
@@ -784,19 +786,31 @@ export async function releaseLectureGenLease(
   }
 }
 
+export async function renewLectureGenLeaseWithCount(
+  secret: string,
+  date: string,
+  req: GenRenewReq
+): Promise<{ status: 'ok' | 'lost' | 'unavailable'; callCount?: number }> {
+  const cas = await casDaysDoc<{ ok: boolean; callCount?: number }>(secret, date, (_raw, gc) => {
+    const r = applyGenRenew(gc, req);
+    if (!r.ok) return { write: false, result: { ok: false } };
+    // callCount rides back so the slot can stop a job that went over the day's call budget (LG-14).
+    const callCount = r.next.callCount;
+    return r.write
+      ? { write: true, next: r.next, result: { ok: true, callCount } }
+      : { write: false, result: { ok: true, callCount } };
+  });
+  if (cas.ok === 'unavailable') return { status: 'unavailable' };
+  if (!cas.ok) return { status: 'unavailable' }; // CAS conflict after retries: do not fence on a guess
+  return cas.result.ok ? { status: 'ok', callCount: cas.result.callCount } : { status: 'lost' };
+}
+
 export async function renewLectureGenLease(
   secret: string,
   date: string,
   req: GenRenewReq
 ): Promise<'ok' | 'lost' | 'unavailable'> {
-  const cas = await casDaysDoc<boolean>(secret, date, (_raw, gc) => {
-    const r = applyGenRenew(gc, req);
-    if (!r.ok) return { write: false, result: false };
-    return r.write ? { write: true, next: r.next, result: true } : { write: false, result: true };
-  });
-  if (cas.ok === 'unavailable') return 'unavailable';
-  if (!cas.ok) return 'unavailable'; // CAS conflict after retries: do not fence on a guess
-  return cas.result ? 'ok' : 'lost';
+  return (await renewLectureGenLeaseWithCount(secret, date, req)).status;
 }
 
 export function createFeedGenRemote(secret: string): GenRemote | null {
@@ -805,7 +819,7 @@ export function createFeedGenRemote(secret: string): GenRemote | null {
   return {
     acquire: (date, req) => acquireLectureGenLease(secret, date, req),
     release: (date, rel) => releaseLectureGenLease(secret, date, rel),
-    renew: (date, req) => renewLectureGenLease(secret, date, req),
+    renew: (date, req) => renewLectureGenLeaseWithCount(secret, date, req),
   };
 }
 

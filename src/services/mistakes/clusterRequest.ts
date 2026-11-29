@@ -11,6 +11,7 @@ export interface ClusterInputMistake {
   reason?: string;
   status?: string;
   source?: string;
+  createdAt?: string;
 }
 
 export interface ClusterRequestItem {
@@ -56,7 +57,25 @@ export function buildClusterRequest(mistakes: ClusterInputMistake[]): {
   const items: ClusterRequestItem[] = [];
   const seenIds = new Set<string>();
 
-  for (const m of mistakes) {
+  // Over the cap the newest 120 are sent, not whichever came first in the list (QZ-15). At or under it the
+  // list keeps its order, so the request (and the cache signature) of a normal user does not change.
+  const list = (Array.isArray(mistakes) ? mistakes : []).filter((m) => m && typeof m.id === "string");
+  const ordered =
+    list.length > MAX_CLUSTER_ITEMS
+      ? list
+          .map((m, i) => ({ m, i }))
+          .sort((a, b) => {
+            const ta = Date.parse(a.m.createdAt || "");
+            const tb = Date.parse(b.m.createdAt || "");
+            const na = Number.isFinite(ta) ? ta : -Infinity;
+            const nb = Number.isFinite(tb) ? tb : -Infinity;
+            if (nb !== na) return nb > na ? 1 : -1;
+            return a.i - b.i;
+          })
+          .map((x) => x.m)
+      : list;
+
+  for (const m of ordered) {
     if (!m || typeof m.id !== "string") continue;
     const id = m.id.trim();
     if (!id || seenIds.has(id)) continue;

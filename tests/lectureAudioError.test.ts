@@ -139,7 +139,7 @@ test('7) classifyLectureAudioError maps all categories, matches exact allow-list
     {
       err: new Error(`lecture job timed out after 900000ms ${MARKER}`),
       ctx: { stage: 'script' },
-      expect: { code: 'REBUILD_TIMEOUT', stage: 'script' },
+      expect: { code: 'JOB_TIMEOUT', stage: 'script' }, // PR-11 (LG-12): was REBUILD_TIMEOUT
     },
     {
       err: new Error(`lecture TTS timed out after 90000ms ${MARKER}`),
@@ -730,7 +730,7 @@ test('14) startLectureJob calls onFailed on failure and skips abortCurrentJob wh
       console.error = origErr;
     }
     assert.equal(timedOutState?.error, 'TIMED_OUT');
-    assert.equal(timedOutState?.audioError?.code, 'REBUILD_TIMEOUT');
+    assert.equal(timedOutState?.audioError?.code, 'JOB_TIMEOUT'); // PR-11 (LG-12): was REBUILD_TIMEOUT
     assert.equal(timedOutState?.audioError?.stage, 'script');
     assert.equal(newJobSignal?.aborted, false);
     assert.equal(readLectureState(uidTimeout, date)?.status, 'ready');
