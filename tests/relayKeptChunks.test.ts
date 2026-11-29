@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { isServerRelayUrl, RELAY_KEPT_CHUNK_TTL_MS } from '../src/services/firebase/uploadPolicy.ts';
 import {
   deleteRelayKeptChunks,
@@ -98,4 +100,13 @@ test('relay-kept chunks are not pending uploads, and are removed only once their
     if (prevWindow === undefined) delete (globalThis as any).window;
     else (globalThis as any).window = prevWindow;
   }
+});
+
+test('PR-07 gate r1: the transcript draft is awaited, and an older mic init cannot clear a newer one\'s in-flight flag', () => {
+  const pipe = fs.readFileSync(path.join(process.cwd(), 'src/services/review/reviewPipeline.ts'), 'utf8');
+  assert.match(pipe, /await saveSessionSttFinalDraft\(/);
+  assert.doesNotMatch(pipe, /void saveSessionSttFinalDraft\(/);
+  const live = fs.readFileSync(path.join(process.cwd(), 'src/services/providers/geminiLiveProvider.ts'), 'utf8');
+  assert.match(live, /const micInitToken = \+\+this\.micInitToken;/);
+  assert.match(live, /if \(this\.micInitToken === micInitToken\) this\.micInitInFlight = false;/);
 });

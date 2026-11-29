@@ -344,7 +344,8 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
             // QZ-08: keep the finished transcript right away, so a failed review request does not
             // cost the transcription again. Only a complete final pass is kept (no fallback minute).
             if (sourceStt === "sttFinal" && mergedStt.missingMinutes.length === 0) {
-              void saveSessionSttFinalDraft(userId, sessionId, {
+              // Awaited so a quick 「다시 만들기」 after a failed review request finds the draft (no re-transcription).
+              await saveSessionSttFinalDraft(userId, sessionId, {
                 transcript: sttFinalText,
                 sourceStt: "sttFinal",
                 createdAt: new Date().toISOString(),

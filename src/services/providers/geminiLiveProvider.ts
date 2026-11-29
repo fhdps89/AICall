@@ -148,6 +148,8 @@ export class GeminiLiveProvider implements LiveProvider {
   private swappingMic = false;
   /** 마이크 캡처(getUserMedia~그래프 구성)가 진행 중인지. retryMic 중복 호출 방지. */
   private micInitInFlight = false;
+  /** Which initAudioCapture owns `micInitInFlight`: an older one finishing late must not clear a newer one's flag. */
+  private micInitToken = 0;
   private playbackScheduler: PlaybackSchedulerState = createScheduler();
   private interruptCount = 0;
   private activeSources: AudioBufferSourceNode[] = [];
@@ -1272,6 +1274,7 @@ export class GeminiLiveProvider implements LiveProvider {
       // ignore
     }
     this.micInitInFlight = true;
+    const micInitToken = ++this.micInitToken;
     try {
       let stream: MediaStream;
       try {
@@ -1312,7 +1315,7 @@ export class GeminiLiveProvider implements LiveProvider {
         throw err;
       }
     } finally {
-      this.micInitInFlight = false;
+      if (this.micInitToken === micInitToken) this.micInitInFlight = false;
     }
   }
 
