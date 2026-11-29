@@ -64,6 +64,7 @@ import {
   type GenSkip,
   type GenSlot,
 } from './lectureGenGuard.ts';
+import { SEG_SLOT_MAX, type LectureSegStore, type SegWant } from './lectureSegStore.ts';
 
 export type { LectureMistakeInput, LectureScriptItem } from './lectureMaterial.ts';
 export {
@@ -395,12 +396,20 @@ export const LECTURE_AUDIO_SCRIPT_MISSING = 'LECTURE_AUDIO_SCRIPT_MISSING';
 export const MAX_LECTURE_SCRIPT_ITEMS = MAX_NEW + 3;
 
 export type LecturePcm = { data: Buffer; rate: number };
+/** Per-call hints from the render loop: Flex only on a segment's first try, and the job's time budget. */
+export interface LectureSynthOpts {
+  flex?: boolean;
+  deadlineAt?: number;
+  /** Standard attempts for this call (default 3). The in-job retry pass uses 1 with the longest timeout. */
+  maxAttempts?: number;
+}
 export type LectureSynthesizeFn = (
   ai: GoogleGenAI,
   engine: 'gemini' | 'elevenlabs',
   text: string,
   twoSpeakers: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: LectureSynthOpts
 ) => Promise<LecturePcm>;
 
 export interface LectureAudioScriptPayload {
@@ -578,6 +587,7 @@ export interface StartLectureAudioRebuildOpts {
   ignoreCooldown?: boolean;
   clearAudioBackupPointers?: boolean;
   genRemote?: GenRemote | null;
+  segStore?: LectureSegStore | null;
   /** Test hook: shorten the audio rebuild cap. */
   rebuildTimeoutMs?: number;
 }
@@ -935,6 +945,10 @@ export function startLectureAudioRebuild(
   ctx.write(state);
   running.add(key);
   const cap = opts.rebuildTimeoutMs ?? LECTURE_AUDIO_REBUILD_TIMEOUT_MS;
+  ctx.segStore = opts.segStore ?? null;
+  ctx.deadlineAt = Date.now() + cap;
+  // A rebuild is a retry of a lecture whose TTS already failed or was lost: standard tier, no Flex queue.
+  ctx.useFlex = false;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
   const work = !opts.genRemote
@@ -1076,6 +1090,12 @@ export interface LectureJobContext {
   signal: AbortSignal;
   write: (state: LectureState) => boolean;
   billable?: { calls: number };
+  /** Finished TTS segments are mirrored here (Firestore) so a retry after a restart resumes. */
+  segStore?: LectureSegStore | null;
+  /** Wall-clock end of this job's time budget (ms epoch); TTS attempts are clipped to it. */
+  deadlineAt?: number;
+  /** Flex-tier TTS on a segment's first try. False for retry runs (rebuild of a failed lecture). */
+  useFlex?: boolean;
 }
 
 function bumpJobEpoch(key: string): number {
@@ -1144,6 +1164,7 @@ export interface StartLectureJobOpts {
   force?: boolean;
   ignoreCooldown?: boolean;
   genRemote?: GenRemote | null;
+  segStore?: LectureSegStore | null;
   now?: number;
   /** Test hook: shorten the whole-job cap. */
   jobTimeoutMs?: number;
@@ -1286,6 +1307,7 @@ export function startLectureJob(
       onReady: opts.onReady,
       onFailed: opts.onFailed,
       genRemote: opts.genRemote,
+      segStore: opts.segStore,
       ignoreCooldown: opts.ignoreCooldown,
       now: opts.now,
     });
@@ -1324,6 +1346,9 @@ export function startLectureJob(
   ctx.write(state);
   running.add(key);
   const timeoutMs = opts.jobTimeoutMs ?? LECTURE_JOB_TIMEOUT_MS;
+  ctx.segStore = opts.segStore ?? null;
+  ctx.deadlineAt = Date.now() + timeoutMs;
+  ctx.useFlex = true;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
   const work = !opts.genRemote
@@ -1583,6 +1608,8 @@ ${fmt(reviewList, 'review')}
 interface Pcm {
   data: Buffer;
   rate: number;
+  /** Standard requests spent on this result (set only when more than one was needed): billing accounting. */
+  requests?: number;
 }
 
 function parseAudio(base64: string, mimeType: string): Pcm {
@@ -1672,7 +1699,19 @@ export interface SynthesizeGeminiOpts {
   stepTimeoutMs?: number;
   loopDelayMonitor?: () => { stop(): number };
   flex?: boolean;
+  /** Wall-clock end of the job's time budget (ms epoch). Attempts are clipped to it; none starts with <30 s left. */
+  deadlineAt?: number;
+  /** Per-attempt timeouts. Default: the step timeout, then 5/3x, then 7/3x of it (90 s, 150 s, 210 s). */
+  attemptTimeoutsMs?: number[];
+  /** Standard attempts (1..3, default 3). */
+  maxAttempts?: number;
 }
+
+/** A TTS call that is merely slow gets longer on each retry; a stuck one is replaced by a fresh request. */
+export const LECTURE_TTS_ATTEMPT_GROWTH = [1, 5 / 3, 7 / 3] as const;
+/** Time kept free at the end of a job's budget for mixing, encoding and saving the audio. */
+export const LECTURE_TTS_DEADLINE_RESERVE_MS = 60_000;
+export const LECTURE_TTS_MIN_ATTEMPT_MS = 30_000;
 
 function clampLoopDelayMs(v: number): number {
   if (!Number.isFinite(v)) return 0;
@@ -1746,8 +1785,14 @@ export async function synthesizeGemini(
     return parseAudio(part.inlineData.data, part.inlineData.mimeType || '');
   };
 
-  const flexEnabled = opts.flex ?? process.env.LECTURE_TTS_FLEX !== 'off';
-  if (flexEnabled) {
+  // LECTURE_TTS_FLEX=off is a kill switch: it wins over a per-call `flex: true`.
+  const flexEnabled = (opts.flex ?? true) && process.env.LECTURE_TTS_FLEX !== 'off';
+  // Flex is a 20 s side trip: only take it when the job budget still fits it plus a real standard attempt.
+  const flexFitsBudget =
+    opts.deadlineAt === undefined ||
+    opts.deadlineAt - nowFn() - LECTURE_TTS_DEADLINE_RESERVE_MS >=
+      LECTURE_TTS_MIN_ATTEMPT_MS + LECTURE_TTS_FLEX_TIMEOUT_MS;
+  if (flexEnabled && flexFitsBudget) {
     if (signal?.aborted) throw new Error('lecture job superseded');
     const flexStart = nowFn();
     if (flexStart >= lectureTtsFlexDisabledUntil) {
@@ -1779,16 +1824,45 @@ export async function synthesizeGemini(
   const attemptMs: number[] = [];
   let maxLoopDelayMs: number | undefined;
   let lastErr: any;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const timeoutPlan =
+    opts.attemptTimeoutsMs && opts.attemptTimeoutsMs.length > 0
+      ? opts.attemptTimeoutsMs
+      : LECTURE_TTS_ATTEMPT_GROWTH.map((g) => Math.round(stepTimeoutMs * g));
+  const maxAttempts = Math.max(1, Math.min(3, Math.trunc(opts.maxAttempts ?? 3)));
+  // A single-attempt call (retry pass) takes the longest timeout of the plan.
+  const planOffset = maxAttempts === 1 ? timeoutPlan.length - 1 : 0;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw new Error('lecture job superseded');
-    const timeoutSig = AbortSignal.timeout(stepTimeoutMs);
+    let attemptTimeoutMs = timeoutPlan[Math.min(attempt + planOffset, timeoutPlan.length - 1)];
+    if (opts.deadlineAt !== undefined) {
+      attemptTimeoutMs = Math.min(
+        attemptTimeoutMs,
+        opts.deadlineAt - nowFn() - LECTURE_TTS_DEADLINE_RESERVE_MS
+      );
+      if (attemptTimeoutMs < LECTURE_TTS_MIN_ATTEMPT_MS) {
+        // Not enough of the job's time budget left for a call that could finish: stop here, the saved
+        // segments are kept and the next run continues from this one.
+        const budgetErr: any = attachErrorMeta(
+          Object.assign(new Error('lecture TTS timed out: no time left in the job budget'), {
+            name: 'TimeoutError',
+          }),
+          { stage: 'tts' }
+        );
+        budgetErr.attempts = attempt;
+        budgetErr.attemptMs = [...attemptMs];
+        budgetErr.loopDelayMaxMs = maxLoopDelayMs;
+        throw lastErr ?? budgetErr;
+      }
+    }
+    const timeoutSig = AbortSignal.timeout(attemptTimeoutMs);
     const stepSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
     const attemptStart = nowFn();
     const loopMonitor = loopDelayMonitorFn();
     let loopDelayMaxMs = 0;
     try {
       try {
-        return await callTts(stepSig, stepTimeoutMs);
+        const out = await callTts(stepSig, attemptTimeoutMs);
+        return attempt > 0 ? { ...out, requests: attempt + 1 } : out;
       } finally {
         loopDelayMaxMs = clampLoopDelayMs(loopMonitor.stop());
         maxLoopDelayMs =
@@ -1800,7 +1874,7 @@ export async function synthesizeGemini(
       const isAbortOrTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
       const normalized =
         timeoutSig.aborted && !signal?.aborted && isAbortOrTimeout
-          ? Object.assign(new Error(`lecture TTS timed out after ${stepTimeoutMs}ms`, { cause: err }), {
+          ? Object.assign(new Error(`lecture TTS timed out after ${attemptTimeoutMs}ms`, { cause: err }), {
               name: 'TimeoutError',
             })
           : err;
@@ -1821,7 +1895,7 @@ export async function synthesizeGemini(
           code: classified.code,
         })
       );
-      if (!retryableFor(classified.code) || attempt === 2) {
+      if (!retryableFor(classified.code) || attempt === maxAttempts - 1) {
         throw lastErr;
       }
       const delayMs = 1500 * (attempt + 1);
@@ -1836,7 +1910,8 @@ async function synthesize(
   engine: 'gemini' | 'elevenlabs',
   text: string,
   twoSpeakers: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  synthOpts?: LectureSynthOpts
 ): Promise<Pcm> {
   if (engine === 'elevenlabs') {
     try {
@@ -1845,7 +1920,11 @@ async function synthesize(
       console.warn('[Lecture] ElevenLabs unavailable, falling back to Gemini TTS:', err?.message);
     }
   }
-  return synthesizeGemini(ai, text, twoSpeakers, signal);
+  return synthesizeGemini(ai, text, twoSpeakers, signal, {
+    ...(synthOpts?.flex !== undefined ? { flex: synthOpts.flex } : {}),
+    ...(synthOpts?.deadlineAt !== undefined ? { deadlineAt: synthOpts.deadlineAt } : {}),
+    ...(synthOpts?.maxAttempts !== undefined ? { maxAttempts: synthOpts.maxAttempts } : {}),
+  });
 }
 
 function resample(p: Pcm, rate: number): Buffer {
@@ -1958,22 +2037,35 @@ export interface SegmentSynthTracker {
 /**
  * Wraps segment TTS synthesis with disk cache and counts only cache-miss samples/chars as billed TTS.
  */
+/** Cache identity of one TTS unit: speaker mode + text. */
+export function segHash(text: string, two: boolean): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${two ? 2 : 1}|${text}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+export function segCacheFileName(segKey: string | number, hash: string): string {
+  return `${segKey}-${hash}.pcm`;
+}
+
 export function createCachedSegmentSynth(opts: {
   segDir: string;
   rate: number;
   synthOne: (text: string, two: boolean) => Promise<LecturePcm>;
-  onMiss?: () => void;
+  onMiss?: (requests?: number) => void;
+  /** A synth call failed for good (after its own retries). */
+  onFail?: (err: unknown) => void;
   onHit?: (segKey: string | number) => void;
+  /** Called with the resampled PCM right after a new segment was written to the local cache. */
+  onStored?: (segKey: string | number, hash: string, pcm: Buffer) => void;
 }): SegmentSynthTracker {
   let samples = 0;
   let chars = 0;
   const synth = async (segKey: string | number, text: string, two: boolean): Promise<Buffer> => {
-    const hash = crypto
-      .createHash('sha256')
-      .update(`${two ? 2 : 1}|${text}`)
-      .digest('hex')
-      .slice(0, 16);
-    const filePath = path.join(opts.segDir, `${segKey}-${hash}.pcm`);
+    const hash = segHash(text, two);
+    const filePath = path.join(opts.segDir, segCacheFileName(segKey, hash));
     try {
       if (fs.existsSync(filePath)) {
         const cached = fs.readFileSync(filePath);
@@ -1985,8 +2077,15 @@ export function createCachedSegmentSynth(opts: {
     } catch {
       // ignore cache read failures and re-synthesize
     }
-    const pcm = resample(await opts.synthOne(text, two), opts.rate);
-    opts.onMiss?.();
+    let raw: LecturePcm;
+    try {
+      raw = await opts.synthOne(text, two);
+    } catch (err) {
+      try { opts.onFail?.(err); } catch { /* accounting is best-effort */ }
+      throw err;
+    }
+    const pcm = resample(raw, opts.rate);
+    opts.onMiss?.((raw as any).requests);
     samples += Math.floor(pcm.length / 2);
     chars += text.length;
     const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -1997,6 +2096,11 @@ export function createCachedSegmentSynth(opts: {
     } catch (err: any) {
       try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
       console.warn('[Lecture] segment cache write failed:', err?.name || 'error');
+    }
+    try {
+      opts.onStored?.(segKey, hash, pcm);
+    } catch {
+      // mirroring is best-effort
     }
     return pcm;
   };
@@ -2051,15 +2155,73 @@ async function renderAndSaveAudio(
   const segDir = path.join(userDir(state.uid), 'segcache', safeDate(state.date), fp);
 
   const hitSegs = new Set<string | number>();
+  const segStore = ctx?.segStore ?? null;
+  // Every TTS unit (a whole segment, or one chunk of an over-long one) gets a slot in the persistent store.
+  const wantsByKey = new Map<string, SegWant>();
+  let storeSlots = 0;
+  for (let i = 0; i < plan.length; i++) {
+    const seg = plan[i];
+    if (seg.kind !== 'speech') continue;
+    const chunks = splitSpeechText(seg.text);
+    chunks.forEach((text, j) => {
+      const segKey = chunks.length <= 1 ? String(i) : `${i}.${j}`;
+      wantsByKey.set(segKey, { slot: storeSlots++, segKey, textHash: segHash(text, seg.two) });
+    });
+  }
+  const storeUsable = segStore !== null && storeSlots > 0 && storeSlots <= SEG_SLOT_MAX;
+  if (storeUsable) {
+    try {
+      const restored = await segStore!.prefetch(
+        state.date,
+        fp,
+        [...wantsByKey.values()],
+        segDir,
+        (w) => segCacheFileName(w.segKey, w.textHash),
+        ctx?.signal
+      );
+      if (restored > 0) console.log('[Lecture] TTS segments restored from store:', JSON.stringify({ restored, total: storeSlots }));
+    } catch {
+      // the store only speeds up a retry; synthesis continues without it
+    }
+  }
+  ensureCurrent();
+  const seenSynth = new Set<string>();
+  let inRetryPass = false;
   const segSynth = createCachedSegmentSynth({
     segDir,
     rate: RATE,
-    synthOne: (text, two) => synth(ai, state.ttsEngine, text, two, ctx?.signal),
-    onMiss: () => {
-      if (ctx?.billable) ctx.billable.calls += 1;
+    synthOne: (text, two) => {
+      // Flex (cheaper, but queued) only on the very first try of a unit; any repeat goes straight to standard.
+      const unit = segHash(text, two);
+      const first = !seenSynth.has(unit);
+      seenSynth.add(unit);
+      return synth(ai, state.ttsEngine, text, two, ctx?.signal, {
+        flex: (ctx?.useFlex ?? true) && first && !inRetryPass,
+        ...(ctx?.deadlineAt !== undefined ? { deadlineAt: ctx.deadlineAt } : {}),
+        ...(inRetryPass ? { maxAttempts: 1 } : {}),
+      });
+    },
+    onMiss: (requests) => {
+      // Timed-out attempts before the successful one were requests too.
+      if (ctx?.billable) ctx.billable.calls += Math.max(1, Math.min(4, Number(requests) || 1));
+    },
+    onFail: (err) => {
+      // A timed-out or empty-audio response may well have been billed: it counts, so a day of those cannot
+      // look like "no calls" and be refunded.
+      if (!ctx?.billable) return;
+      const code = classifyLectureAudioError(err, { stage: 'tts' }).code;
+      if (code === 'STEP_TIMEOUT' || code === 'NO_AUDIO') {
+        const n = (err as any)?.attempts;
+        // attempts === 0: the job budget ran out before any request was sent, nothing was billed.
+        ctx.billable.calls += typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(4, Math.trunc(n))) : 1;
+      }
     },
     onHit: (segKey) => {
       hitSegs.add(segKey);
+    },
+    onStored: (segKey, hash, pcm) => {
+      const want = wantsByKey.get(String(segKey));
+      if (storeUsable && want && want.textHash === hash) segStore!.put(state.date, fp, want, pcm, RATE);
     },
   });
   const cachedSynth = segSynth.synth;
@@ -2076,7 +2238,7 @@ async function renderAndSaveAudio(
     const bufs: Buffer[] = [];
     for (let j = 0; j < chunks.length; j++) {
       ensureCurrent();
-      // Another worker already failed the job: do not bill the remaining chunks.
+      // The job was stopped (superseded, or a failure that retrying cannot fix): do not bill more chunks.
       if (aborted) throw new Error('lecture job superseded');
       if (j > 0) bufs.push(gap);
       bufs.push(await cachedSynth(`${i}.${j}`, chunks[j], two));
@@ -2096,6 +2258,49 @@ async function renderAndSaveAudio(
   let cursor = 0;
   let aborted = false;
   let firstErr: unknown = null;
+  // A slow or failed segment does not throw the others away: the other worker keeps going, every finished segment
+  // is cached (disk + store), and the failed ones get one more pass. Only a failure that retrying cannot fix
+  // (quota, auth, ...), a superseded job, or a second failed segment stops the job.
+  const failedSegs: number[] = [];
+  const MAX_FAILED_SEGS = 2;
+  const runSegment = async (i: number, seg: { text: string; two: boolean }): Promise<boolean> => {
+    const segStart = Date.now();
+    try {
+      pcmParts[i] = await synthSegment(i, seg.text, seg.two);
+    } catch (err) {
+      const segElapsedMs = Math.max(0, Math.round(Date.now() - segStart));
+      const meta = attachErrorMeta(err, {
+        stage: 'tts',
+        attempts: 1,
+        completed: speechDone,
+        total: speechTotal,
+        segIndex: i,
+        segChars: seg.text.length,
+        segElapsedMs,
+      });
+      if (!firstErr) firstErr = meta;
+      const superseded = Boolean(ctx && (ctx.signal.aborted || !isCurrentJob(ctx.key, ctx.epoch))) || aborted;
+      const retryable = retryableFor(classifyLectureAudioError(meta, { stage: 'tts' }).code);
+      if (!failedSegs.includes(i)) failedSegs.push(i);
+      if (superseded || !retryable || failedSegs.length >= MAX_FAILED_SEGS) aborted = true;
+      return false;
+    }
+    const elapsedMs = Math.max(0, Math.round(Date.now() - segStart));
+    console.log(
+      '[Lecture] TTS segment ok:',
+      JSON.stringify({
+        segIndex: i,
+        segChars: seg.text.length,
+        elapsedMs,
+        cached: segCached(i),
+      })
+    );
+    speechDone += 1;
+    state.audioProgress = { completed: speechDone, total: speechTotal };
+    state.updatedAt = new Date().toISOString();
+    write(state);
+    return true;
+  };
   const workers = Math.min(2, speechTotal || 1);
   const worker = async () => {
     while (!aborted) {
@@ -2112,43 +2317,41 @@ async function renderAndSaveAudio(
         continue;
       }
       chars += seg.text.length;
-      const segStart = Date.now();
-      try {
-        pcmParts[i] = await synthSegment(i, seg.text, seg.two);
-      } catch (err) {
-        aborted = true;
-        if (!firstErr) {
-          const segElapsedMs = Math.max(0, Math.round(Date.now() - segStart));
-          firstErr = attachErrorMeta(err, {
-            stage: 'tts',
-            attempts: 1,
-            completed: speechDone,
-            total: speechTotal,
-            segIndex: i,
-            segChars: seg.text.length,
-            segElapsedMs,
-          });
-        }
-        return;
-      }
-      const elapsedMs = Math.max(0, Math.round(Date.now() - segStart));
-      console.log(
-        '[Lecture] TTS segment ok:',
-        JSON.stringify({
-          segIndex: i,
-          segChars: seg.text.length,
-          elapsedMs,
-          cached: segCached(i),
-        })
-      );
-      speechDone += 1;
-      state.audioProgress = { completed: speechDone, total: speechTotal };
-      state.updatedAt = new Date().toISOString();
-      write(state);
+      await runSegment(i, seg);
     }
   };
   await Promise.all(Array.from({ length: workers }, () => worker()));
-  if (firstErr) throw firstErr;
+  // One more pass over the segments that failed, only while the job still has time for a call that can finish.
+  const retryRoom = () =>
+    ctx?.deadlineAt === undefined
+      ? true
+      : ctx.deadlineAt - Date.now() - LECTURE_TTS_DEADLINE_RESERVE_MS >= LECTURE_TTS_MIN_ATTEMPT_MS;
+  if (failedSegs.length > 0 && !aborted && retryRoom()) {
+    const again = failedSegs.splice(0, failedSegs.length);
+    inRetryPass = true; // one standard attempt per failed segment (3 + 1 in total), longest timeout
+    console.log('[Lecture] TTS retry pass:', JSON.stringify({ segs: again }));
+    let next = 0;
+    const retryWorker = async () => {
+      while (next < again.length && !aborted && retryRoom()) {
+        const i = again[next++];
+        const seg = plan[i];
+        if (seg.kind === 'speech') await runSegment(i, seg); // a failure re-lists the segment in failedSegs
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(workers, again.length) }, () => retryWorker()));
+    // Segments the pass never reached stay failed.
+    for (const i of again) {
+      if (pcmParts[i] === undefined && !failedSegs.includes(i)) failedSegs.push(i);
+    }
+  }
+  // Every failed segment was recovered by the retry pass: the earlier error is history, not the job's outcome.
+  if (failedSegs.length === 0 && !aborted) firstErr = null;
+  if (failedSegs.length > 0 && !firstErr) firstErr = new Error('lecture TTS segment failed');
+  if (failedSegs.length > 0 || firstErr) {
+    // Persist whatever finished before reporting the failure, so the next run starts from the failed segment.
+    if (storeUsable) await segStore!.flush(30_000).catch(() => {});
+    throw firstErr;
+  }
   ensureCurrent();
 
   // Map synthesized speech segments into MeasuredLecture for N1 duration fitting
@@ -2324,4 +2527,6 @@ async function renderAndSaveAudio(
   } catch {
     // best-effort: the ready audio file is the source of truth
   }
+  // The finished audio is the source of truth now; stop mirroring segments.
+  ctx?.segStore?.cancel();
 }

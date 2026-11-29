@@ -141,11 +141,14 @@ test('1) mid-segment failure followed by non-force retry delegates to rebuild an
   const secondTexts: string[] = [];
   let speechCallNum = 0;
   let failOnce = true;
+  let failText: string | null = null;
 
   const synthFn: LectureSynthesizeFn = async (_ai, _engine, text) => {
     if (failOnce) {
       speechCallNum += 1;
-      if (speechCallNum === 4) {
+      // 4번째 호출의 조각은 이 작업 안에서 계속 실패한다(재시도 패스도 실패 → 작업 실패).
+      if (speechCallNum === 4) failText = text;
+      if (text === failText) {
         throw Object.assign(new Error('UNAVAILABLE'), { status: 503 });
       }
       firstOkTexts.push(text);
@@ -493,6 +496,7 @@ test('3b) INTERRUPTED with local script delegates to rebuild with 0 generateScri
   try {
     let scriptCalls = 0;
     let firstSpeech = true;
+    let failText: string | null = null;
     const firstTexts: string[] = [];
 
     // 1st run writes script checkpoint then fails on 3rd speech segment
@@ -505,7 +509,8 @@ test('3b) INTERRUPTED with local script delegates to rebuild with 0 generateScri
       },
       synthesizeFn: async (_ai, _e, text) => {
         calls1 += 1;
-        if (firstSpeech && calls1 === 3) {
+        if (firstSpeech && calls1 === 3) failText = text;
+        if (firstSpeech && text === failText) {
           throw Object.assign(new Error('UNAVAILABLE'), { status: 503 });
         }
         firstTexts.push(text);
@@ -896,6 +901,34 @@ test('6) 0-billable-call failure (first call 429) refunds dailyGenCount back to 
     };
     const diag = buildFeedDiag(st, { date });
     assert.equal(diag.dailyGenCount, 0);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('6b) every TTS call times out (possibly billed) -> the generation is NOT refunded, the daily count stays 1', async () => {
+  const uid = uidFor('refund_timeouts');
+  const date = '2026-11-25';
+  const inputs = twoInputs();
+  try {
+    startLectureJob(ai, uid, date, inputs, [], {
+      generateScriptFn: async () => ({ title: 't', items: [], coachNote: '첫 문장. 둘째 문장.' } as any),
+      synthesizeFn: async () => {
+        throw Object.assign(new Error('lecture TTS timed out after 90000ms'), { name: 'TimeoutError', attempts: 3 });
+      },
+      encodeFn: wavEncode,
+    });
+    const failed = await waitForJobSettled(uid, date);
+    assert.equal(failed?.status, 'failed');
+    const st: FeedSyncState = {
+      uid,
+      secret: 'z'.repeat(48),
+      quizCount: 0,
+      newMistakes: inputs,
+      reviewMistakes: [],
+      syncedAt: new Date().toISOString(),
+    };
+    assert.equal(buildFeedDiag(st, { date }).dailyGenCount, 1, 'timed-out calls may have been billed: no refund');
   } finally {
     cleanup(uid);
   }
