@@ -7,6 +7,12 @@ import {
   type PersistReviewInput,
 } from '../src/services/review/persistReview.ts';
 
+// PR-05: the server now returns usedCorrectly as { id, evidence }[]; the transcript of makeStt()
+// ('hello world') contains the evidence, so the claim is accepted.
+function usedClaims(...claims: Array<{ id: string; evidence: string }>): string[] {
+  return claims as unknown as string[];
+}
+
 function makeReview(overrides: Partial<SessionReviewData> = {}): SessionReviewData {
   return {
     overallEvaluation: 'Good job',
@@ -19,7 +25,7 @@ function makeReview(overrides: Partial<SessionReviewData> = {}): SessionReviewDa
       { myPhrase: 'Extra phrase', naturalPhrase: 'Better extra', reason: 'naturalness', sourceStt: 'sttFinal' },
     ],
     keyExpressions: [],
-    usedCorrectly: ['rev-1'],
+    usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'hello world' }),
     repeatedMistakes: ['grad-1'],
     keepSyncText: '',
     generatedAt: '2026-11-22T01:00:00.000Z',
@@ -340,4 +346,265 @@ test('PR-03: unverified mistakes stay in review.mistakes but are excluded from s
   assert.equal(res.review.mistakes[0].unverified, true);
   assert.equal(res.review.mistakes[0].id, undefined);
   assert.equal(res.review.mistakes[1].id, 'verified-id-0');
+});
+
+// ---- PR-05 ----
+
+function captureApply(calls: string[], captured: { used: string[]; repeated: string[] }): Partial<PersistReviewDeps> {
+  return {
+    applyCallMistakeUpdates: async (_uid, used, repeated) => {
+      calls.push('applyCallMistakeUpdates');
+      captured.used = used;
+      captured.repeated = repeated;
+      return { graduatedCount: 0, reopenedCount: repeated.length };
+    },
+  };
+}
+
+test('PR-05: usedCorrectly evidence that is not in the transcript is excluded (QZ-03)', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({
+      review: makeReview({
+        usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'I really love traveling abroad every summer' }),
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.deepEqual(res.review.usedCorrectly, []);
+  assert.deepEqual(res.review.usedCorrectlyItems, []);
+  assert.ok(!calls.includes('applyCallMistakeUpdates'));
+});
+
+test('PR-05: usedCorrectly with matching evidence is applied and keeps its evidence in the item', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({
+      sttFinal: { ...makeStt(), transcript: 'Yesterday I went to the airport early' },
+      review: makeReview({
+        usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'I went to the airport early' }),
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.deepEqual(captured.used, ['rev-1']);
+  assert.deepEqual(res.review.usedCorrectly, ['rev-1']);
+  assert.equal(res.review.usedCorrectlyItems?.[0].evidence, 'I went to the airport early');
+});
+
+test('PR-05: validationCorpus (partials + live turns) is also accepted as the place evidence is found', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({
+      validationCorpus: 'hello world\nWe talked about the weekend plans together',
+      review: makeReview({
+        usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'talked about the weekend plans' }),
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.deepEqual(captured.used, ['rev-1']);
+});
+
+test('PR-05: the legacy string[] usedCorrectly has no evidence, so it never promotes or graduates', async () => {
+  const calls: string[] = [];
+  const captured = { used: ['x'], repeated: [] as string[] };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({ review: makeReview({ usedCorrectly: ['rev-1'], repeatedMistakes: [] }) })
+  );
+  assert.deepEqual(res.review.usedCorrectly, []);
+  assert.deepEqual(res.review.usedCorrectlyItems, []);
+  assert.ok(!calls.includes('applyCallMistakeUpdates'));
+});
+
+test('PR-05: evidence for an id outside the reviewing pool is dropped', async () => {
+  const calls: string[] = [];
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls),
+    makeBaseInput({
+      review: makeReview({ usedCorrectly: usedClaims({ id: 'not-in-pool', evidence: 'hello world' }), repeatedMistakes: [] }),
+    })
+  );
+  assert.deepEqual(res.review.usedCorrectly, []);
+  assert.ok(!calls.includes('applyCallMistakeUpdates'));
+});
+
+test('PR-05: a duplicate of a reviewing mistake is merged into the existing document as call_repeated (QZ-13)', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  let savedDocs: MistakeData[] = [];
+  const pool: MistakeData = { ...makePoolMistake('rev-dup', 'reviewing'), myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday.' };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, {
+      ...captureApply(calls, captured),
+      saveCallMistakes: async (_uid, docs) => {
+        calls.push('saveCallMistakes');
+        savedDocs = docs;
+        return docs.map((_, i) => `new-${i}`);
+      },
+    }),
+    makeBaseInput({
+      reviewingMistakes: [pool],
+      graduatedMistakes: [],
+      review: makeReview({
+        mistakes: [
+          { myPhrase: 'i go yesterday!', naturalPhrase: 'I went yesterday', reason: 'past tense', sourceStt: 'sttFinal' },
+          { myPhrase: 'He like it', naturalPhrase: 'He likes it', reason: '3rd person s', sourceStt: 'sttFinal' },
+        ],
+        extraMistakes: [],
+        usedCorrectly: [],
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  // only the genuinely new mistake becomes a document
+  assert.equal(savedDocs.length, 1);
+  assert.equal(savedDocs[0].myPhrase, 'He like it');
+  assert.equal(res.mistakeDocs.length, 1);
+  // the duplicate points at the existing document and is reopened through call_repeated
+  assert.deepEqual(captured.repeated, ['rev-dup']);
+  assert.deepEqual(res.mergedMistakeIds, ['rev-dup']);
+  assert.equal(res.review.mistakes[0].id, 'rev-dup');
+  assert.equal(res.review.mistakes[1].id, 'new-0');
+});
+
+test('PR-05: re-reviewing the same call does not merge into its own earlier mistake docs (they are deleted and re-created)', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  let savedDocs: MistakeData[] = [];
+  const ownEarlier: MistakeData = { ...makePoolMistake('own-1', 'reviewing'), sessionId: 's1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, {
+      ...captureApply(calls, captured),
+      saveCallMistakes: async (_uid, docs) => {
+        calls.push('saveCallMistakes');
+        savedDocs = docs;
+        return docs.map((_, i) => `new-${i}`);
+      },
+    }),
+    makeBaseInput({
+      reviewingMistakes: [ownEarlier],
+      graduatedMistakes: [],
+      review: makeReview({
+        mistakes: [{ myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: 'r', sourceStt: 'sttFinal' }],
+        extraMistakes: [],
+        usedCorrectly: [],
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.equal(savedDocs.length, 1);
+  assert.equal(res.mergedMistakeIds, undefined);
+  assert.deepEqual(captured.repeated, []);
+  assert.equal(res.review.mistakes[0].id, 'new-0');
+});
+
+test('PR-05: when every mistake is a duplicate no new document is saved at all', async () => {
+  const calls: string[] = [];
+  const captured = { used: [] as string[], repeated: [] as string[] };
+  const pool: MistakeData = { ...makePoolMistake('rev-dup', 'deferred'), myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({
+      reviewingMistakes: [pool],
+      graduatedMistakes: [],
+      review: makeReview({
+        mistakes: [{ myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: 'r', sourceStt: 'sttFinal' }],
+        extraMistakes: [],
+        usedCorrectly: [],
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.ok(!calls.includes('saveCallMistakes'));
+  assert.equal(res.mistakeDocs.length, 0);
+  assert.deepEqual(captured.repeated, ['rev-dup']);
+});
+
+test('PR-05: a merged duplicate is not also promoted as usedCorrectly, and a rerun does not reopen it twice', async () => {
+  const pool: MistakeData = { ...makePoolMistake('rev-1', 'reviewing'), myPhrase: 'hello world', naturalPhrase: 'hello, world' };
+  const review = () =>
+    makeReview({
+      mistakes: [{ myPhrase: 'hello world', naturalPhrase: 'hello, world', reason: 'r', sourceStt: 'sttFinal' }],
+      extraMistakes: [],
+      usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'hello world' }),
+      repeatedMistakes: [],
+    });
+  const calls: string[] = [];
+  const captured = { used: ['x'], repeated: [] as string[] };
+  const first = await persistReviewOutcome(
+    makeFakeDeps(calls, captureApply(calls, captured)),
+    makeBaseInput({ reviewingMistakes: [pool], graduatedMistakes: [], review: review() })
+  );
+  assert.deepEqual(captured.used, []);
+  assert.deepEqual(captured.repeated, ['rev-1']);
+  // the saved summary agrees with the DB update: not shown as "used correctly"
+  assert.deepEqual(first.review.usedCorrectly, []);
+  assert.deepEqual(first.review.usedCorrectlyItems, []);
+
+  const rerunCalls: string[] = [];
+  const rerunCaptured = { used: [] as string[], repeated: [] as string[] };
+  const rerun = await persistReviewOutcome(
+    makeFakeDeps(rerunCalls, captureApply(rerunCalls, rerunCaptured)),
+    makeBaseInput({
+      reviewingMistakes: [pool],
+      graduatedMistakes: [],
+      review: review(),
+      session: { b5AppliedAt: '2026-11-22T01:00:00.000Z' },
+    })
+  );
+  assert.ok(!rerunCalls.includes('applyCallMistakeUpdates'));
+  assert.ok(!rerunCalls.includes('saveCallMistakes'));
+  assert.equal(rerun.review.mistakes[0].id, 'rev-1');
+});
+
+test('PR-05: QA call keeps the QA block: no merge, no apply, no save even with duplicates and evidence', async () => {
+  const calls: string[] = [];
+  const pool: MistakeData = { ...makePoolMistake('rev-1', 'reviewing'), myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' };
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls),
+    makeBaseInput({
+      isQa: true,
+      reviewingMistakes: [pool],
+      review: makeReview({
+        usedCorrectly: usedClaims({ id: 'rev-1', evidence: 'hello world' }),
+        mistakes: [{ myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: 'r', sourceStt: 'sttFinal' }],
+      }),
+    })
+  );
+  assert.deepEqual(calls, ['saveSessionReview']);
+  assert.equal(res.mergedMistakeIds, undefined);
+  assert.deepEqual(res.review.usedCorrectlyItems, []);
+});
+
+test('PR-05: a duplicate of a QA-sourced document is not merged into it', async () => {
+  const calls: string[] = [];
+  const pool: MistakeData = { ...makePoolMistake('qa-1', 'reviewing'), source: 'qa', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' };
+  let saved = 0;
+  await persistReviewOutcome(
+    makeFakeDeps(calls, {
+      saveCallMistakes: async (_u, docs) => {
+        saved = docs.length;
+        return docs.map((_, i) => `n-${i}`);
+      },
+    }),
+    makeBaseInput({
+      reviewingMistakes: [pool],
+      graduatedMistakes: [],
+      review: makeReview({
+        mistakes: [{ myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: 'r', sourceStt: 'sttFinal' }],
+        extraMistakes: [],
+        usedCorrectly: [],
+        repeatedMistakes: [],
+      }),
+    })
+  );
+  assert.equal(saved, 1);
 });

@@ -14,7 +14,7 @@ import { authFetch } from "../api/authFetch";
  *    - Strict rules:
  *      * mistakes[].myPhrase: EXACT word-for-word copy from sttFinal, never altered.
  *      * keyExpressions: exactly 5 items.
- *      * usedCorrectly: IDs of reviewing mistakes correctly spoken.
+ *      * usedCorrectly: {id, evidence} of reviewing mistakes correctly spoken; evidence must be found in the learner transcript.
  *      * repeatedMistakes: IDs of graduated mistakes repeated.
  * 
  * 3. Persistence:
@@ -51,6 +51,7 @@ import { mergeMinuteTranscripts, MinutePartial, resolveSessionEndMs } from "./re
 import { decideSttSource } from "./speechCheck";
 import { createStepTimer, ReviewTiming } from "./reviewTiming";
 import { persistReviewOutcome } from "./persistReview";
+import { buildUserCorpus } from "../lecture/lectureSource";
 import {
   createChunkDownloadTracker,
   failureReasonForStatus,
@@ -468,6 +469,12 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           review,
           sttFinal: sttFinalData,
           sourceStt,
+          // Same corpus the server checked usedCorrectly evidence against (QZ-03).
+          validationCorpus: buildUserCorpus({
+            sttFinal: { transcript: sttFinalText },
+            sttPartial: sess?.sttPartial,
+            liveTranscript,
+          }),
           isQa,
           canAdvanceGoal: params.canAdvanceGoal ?? true,
           session: sess ? { b5AppliedAt: sess.b5AppliedAt, advancePending: sess.advancePending } : undefined,

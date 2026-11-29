@@ -21,6 +21,7 @@ import { runLectureSupplement } from './server/lectureSupplement.ts';
 import { tokensFromUsageMetadata, sanitizeLiveUsageMetadata } from './server/usageMeta.ts';
 import { preferredUserTranscript, buildUserCorpus, markUnverifiedMistakes } from './src/services/lecture/lectureSource.ts';
 import { knownPhrasesForSupplement } from './src/services/review/reviewRules.ts';
+import { verifiedUsedCorrectly } from './src/services/review/usedCorrectly.ts';
 import { assemblyAvailable, transcribeGemini, transcribeAssembly, transcribeLive } from './server/sttBench.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
 import { LIVE_LANGUAGE_CODE, normalizeVoiceName } from './src/config/voices.ts';
@@ -733,7 +734,10 @@ STRICT ANALYSIS RULES (Part B-4):
    - "situation": When to use this in Korean.
    - "exampleSentence": Natural example sentence.
 3. estimatedLevel: One of "IM2", "IH", "AL", "Native" (Note: AI estimate only, not official).
-4. usedCorrectly[]: Array of string IDs from [현재 복습 중인 실수 목록] that the learner used correctly and naturally during this call.
+4. usedCorrectly[]: Array of { "id", "evidence" } objects for entries of [현재 복습 중인 실수 목록] that the learner used correctly and naturally during this call.
+   - "id": the ID from [현재 복습 중인 실수 목록].
+   - "evidence": the learner's own sentence in which they used that expression correctly, copied WORD-FOR-WORD from [기록용 받아쓰기 (VERBATIM sttFinal)] (learner speech only, never the tutor's lines).
+   - If you cannot quote the learner's sentence verbatim, do NOT include that ID.
 5. repeatedMistakes[]: Array of string IDs from [이미 졸업한 실수 목록] that the learner made a mistake on again during this call.
 6. overallEvaluation: 1-2 sentence overall evaluation in Korean of the learner's spoken English performance + priority improvement area.
 7. keepSyncText: Text block formatted for Google Keep:
@@ -780,7 +784,14 @@ STRICT ANALYSIS RULES (Part B-4):
             },
             usedCorrectly: {
               type: Type.ARRAY,
-              items: { type: Type.STRING },
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  evidence: { type: Type.STRING },
+                },
+                required: ['id', 'evidence'],
+              },
             },
             repeatedMistakes: {
               type: Type.ARRAY,
@@ -819,6 +830,11 @@ STRICT ANALYSIS RULES (Part B-4):
     });
     const primaryCorpus = [validationCorpus, corpus].filter(Boolean).join('\n');
     const verifiedMistakes = markUnverifiedMistakes(parsed.mistakes, primaryCorpus);
+    // QZ-03: only ids whose quoted evidence is really in the learner's speech, and that were in the list we sent.
+    const reviewingIds = new Set(
+      (Array.isArray(reviewingMistakes) ? reviewingMistakes : []).map((m: any) => m?.id).filter((id: unknown) => typeof id === 'string')
+    );
+    const verifiedUsed = verifiedUsedCorrectly(parsed.usedCorrectly, primaryCorpus).filter((c) => reviewingIds.has(c.id));
     const supp = skipSupplement
       ? { items: [], status: 'skipped' as const }
       : await runLectureSupplement(ai, {
@@ -840,6 +856,7 @@ STRICT ANALYSIS RULES (Part B-4):
       ok: true,
       review: {
         ...parsed,
+        usedCorrectly: verifiedUsed,
         mistakes: verifiedMistakes,
         extraMistakes: supp.items,
         extraMistakesStatus: supp.status,
