@@ -4,6 +4,25 @@
 
 ---
 
+### [2026-11-29 KST] 발송 완료(delivered) ↔ 앱 청취 반영 (최종작업지시서 PR-10, 박스 B-02 패치 준비)
+- **배경**: ① 박스가 텔레그램으로 아침 강의를 보내도 서버·앱은 알 수 없었다. 서버 `deliveredAt`(PR-02가 발송 뒤 자동 재생성을 막는 기준)을 쓰는 곳이 없었고, 텔레그램으로 들은 강의는 앱 `listenedAt`·실수 단계 승급으로 돌아오지 않았다(`X-07`). ② 박스 쪽 발송 중복·반복 확인·알림 분산(`DL-07`, `DL-08`, `DL-09`, `DL-11`, `X-14`)은 저장소 밖이라 박스 패치 B-02로 따로 만들고, 이 PR은 그 패치가 호출할 서버 엔드포인트와 앱 반영만 맡는다.
+- **수정**:
+  1. `POST /feed/:secret/delivered`(`server.ts` → `server/feed.ts` `handleFeedDelivered`): 본문 `{ date, createdAt, tgMessageId }`. `tgMessageId`는 박스 클라이언트(`b02/deliver_lock.py`)가 문자열로 보내고 숫자도 오므로 둘 다 받아 문자열 양의 정수(최대 20자리)로 저장한다. 입력 검증(`parseFeedDeliveredBody`): `date`는 `YYYY-MM-DD` 실제 달력 날짜이면서 오늘(KST) 이후가 아니고 7일보다 오래되지 않을 것, `createdAt`은 20~40자 파싱 가능한 시각 문자열, 아니면 400(`INVALID_DATE`/`INVALID_CREATED_AT`/`INVALID_TG_MESSAGE_ID`/`BAD_REQUEST`)이고 아무것도 읽거나 쓰지 않는다. 비밀키 확인·오류 처리는 PR-01 `loadFeedForRoute` 그대로(없는 비밀키 404, 백업 읽기 불가 503 + `Retry-After`). 기록은 `server/lecture.ts` `markLectureDelivered`가 PR-01 원자 쓰기(`writeLectureState`)로 `{날짜}.json`의 `deliveredAt`(서버 시각)과 `tgMessageId`에 쓴다. 이미 기록됐으면 처음 값을 두고 200 `alreadyRecorded: true`(다른 메시지 번호가 다시 오면 `duplicateMessage: true`를 더하고 경고 로그만 남긴다). 레이트 리밋은 PR-11 범위라 넣지 않았다.
+  2. `createdAt`이 서버 현재 강의와 다르면 **409 `CREATED_AT_MISMATCH`로 기록을 거부**한다. 근거: `deliveredAt`은 PR-02에서 자동 재생성을 막고 앱에서는 그 강의의 복기 항목을 승급시키므로, 다시 만들어진 다른 버전에 옛 발송 보고가 붙으면 안 듣은 강의가 들은 것으로 처리된다. 박스는 409를 재시도하지 않는다. 강의가 `ready`가 아니면 409 `LECTURE_NOT_READY`, 그 날짜 강의가 없으면 404 `LECTURE_NOT_FOUND`, 쓰기 실패는 500 `WRITE_FAILED`(박스가 재시도).
+  3. `deliveredAt`/`tgMessageId`는 한 버전(`createdAt`)에 속한다. `writeLectureState`가 `carryDeliveredFields`로 같은 `createdAt`의 이전 파일에 값이 있으면 이어 쓰므로(음성 재생성·백업 결과·복원 백업 설치가 값을 지우지 않음), 새 버전(강제 재생성)은 미발송으로 시작한다.
+  4. `/api/feed/sync` 응답에 `delivered: [{ date, createdAt, reviewMistakeIds }]`를 추가했다(`listRecentDelivered`: 오늘 포함 KST 3일, `ready`이고 `deliveredAt`이 있는 강의만, 최신순, id는 최대 50개·200자). 읽기 실패는 경고만 남기고 빈 목록으로 응답해 sync(비밀키 교체 포함)를 막지 않는다.
+  5. 앱(`feedService.ts` `syncFeedWith` → `lectureService.ts` `applyDeliveredLectures` → `lectureComplete.ts` `applyDeliveredWith`): sync 응답의 `delivered` 항목마다 앱 강의 문서가 **있고, `ready`이고, `createdAt`이 같고, `listenedAt`이 없을 때만** PR-05 `completeLecture`(트랜잭션으로 `listenedAt`을 선점해 한 번만 승급)를 실행한다. QA 모드는 전부 건너뛴다. 승급 대상 id는 서버가 준 `reviewMistakeIds`가 아니라 같은 버전인 앱 강의 문서의 `reviewMistakeIds`다. 앱 문서가 없거나 버전이 다르면 **건너뛴다**. 근거: 문서가 없으면 `listenedAt` 선점이 없어 나중에 앱에서 강의를 열었을 때 이중 승급이 되고, 버전이 다르면 항목도 다르다(이중 승급 0이 최우선). 건너뛴 항목은 서버가 3일 동안 계속 내려주므로 앱 문서가 같은 버전으로 생기면 다음 sync에서 한 번 승급된다. 승급이 실패해도 sync는 실패하지 않는다(비밀키 교체가 sync에 의존).
+- **그대로 둔 것**: PR-05 `completeLecture` 트랜잭션 멱등, PR-02 `deliveredAt` 기준 자동 재생성 차단, PR-08 pending 슬롯, PR-09 비밀키 교체·`deletedPrevious`(sync 응답은 필드만 추가), `bootGate`, `lessonPace` 비후퇴, QA 격리(QA는 승급 없음), 강의 `epoch` 펜싱, `firestore.rules`, `package.json` 버전. 데이터 마이그레이션 없음. 옛 서버(`delivered` 없음)와 옛 앱(필드 무시)도 그대로 동작한다.
+- **테스트**: `tests/feedSchedule.test.ts` 13~17번(기록·중복 호출 멱등·PR-02 자동 재생성 차단 확인, 잘못된 입력 400 21건과 미기록, `createdAt` 불일치·미완료 강의 409, 강의 없음·피드 없음 404, 백업 불가 503, 같은 버전 쓰기에서 값 유지·새 버전에서 제거, `listRecentDelivered` 범위·정렬), `tests/reviewLectureLink.test.ts`(sync 뒤 1회 승급·두 번째 sync 0, 동시 sync 1회, 이미 `listenedAt` 0, QA 0, 문서 없음·다른 버전·미완료 건너뜀과 이후 재시도, 서버 id 무시, 읽기·적용 실패가 sync를 막지 않음, 배선). B-02 자체 검사 `test_b02.py` 통과(`B02_OK (b01 10 + 18 checks)`, wake `SELF_TEST_OK`).
+- **고친 기존 테스트**: `tests/feedRotate.test.ts`의 배선 검사 1건 — `/api/feed/sync` 응답 소스 문자열 정규식을 `res.json({ ok: true, backedUp, deletedPrevious, delivered })`로 바꿨다(응답에 `delivered`가 추가돼서이며 검사 의도는 동일).
+- **배포 순서**: 서버 PR-10 먼저 → 박스 B-02 적용(`collab/onecall_workorder_20261129/b02/README_B-02.md`) → 클라이언트. 서버만 나가면 박스가 아직 보고하지 않으므로 `delivered`는 항상 빈 목록이고 달라지는 것이 없다. 클라이언트가 먼저 나가도 옛 서버는 `delivered`를 주지 않아 무동작이다.
+- **선행 PR**: PR-01·PR-02·PR-05. 피드 체인(PR-01 → PR-02 → PR-08 → PR-09)과 클라이언트 체인(PR-03 → PR-04 → PR-05 → PR-06 → PR-07)을 합친 커밋 위에 쌓았다. PR-01~09를 먼저 머지한다.
+- **B-02 패치 위치**: `/workspace/collab/onecall_workorder_20261129/b02/`(`deliver_lock.py`, 패치 4개, 완성본, `test_b02.py`, `README_B-02.md`). Grok Bot이 만들었고 이 PR에서는 읽기만 했으며 라이브 `/workspace/routinize/`는 건드리지 않았다.
+- **알려진 한계**: 영어학습봇 루틴 원문을 구하지 못해 `DL-08`(10분 반복 확인 폐지)·`DL-11`(128kbps 재인코딩 제거)은 README의 변경안(루틴 원문 수정)으로만 남아 있고 코드로 검증하지 못했다. 앱이 그날 강의 문서를 아직 만들지 않았다면 승급은 앱이 문서를 받은 뒤 다음 sync로 미뤄지고, 서버는 3일치만 내려준다. 텔레그램 발송 뒤 재생성돼 `createdAt`이 바뀐 강의는 박스 보고(409)도, 앱 승급도 하지 않는다. `tests/lectureFailedScriptBackup.test.ts`의 `same server after TIMED_OUT` 1건은 PR-10 이전 커밋에서도 실패한다(고정 날짜 2026-11-27 기준 시간 의존, 이번 범위 밖이라 두었다).
+- **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
+
+---
+
 ### [2026-11-29 KST] 피드 비밀키 2단계 교체, 키 백업 Pepper, WS 1회용 티켓 (최종작업지시서 PR-09)
 - **배경**: ① 설정에서 비밀키를 바꾸면 프로필을 먼저 저장한 뒤 sync를 보냈고, 서버의 옛 백업 삭제가 실패해도 `ok: true`였다. 클라이언트는 응답을 보지 않아 옛 URL이 계속 살아 있고, 옛 비밀키 요청이 오면 서버가 옛 백업으로 `feed.json`을 덮으며 백업에 든 사용자 Gemini 키까지 복원했다(`DL-04`, `X-13`). ② 키 백업 암호화 키가 피드 secret 하나로만 만들어져, 피드 URL을 가진 쪽이 백업 속 사용자 Gemini 키도 풀 수 있었다(`CL-12`). ③ Live·Cascade PoC WebSocket URL의 `?token=`에 1시간짜리 Firebase ID 토큰이 실려 프록시·플랫폼 접근 로그에 남을 수 있었다(`CL-11`).
 - **수정**:

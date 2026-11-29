@@ -47,7 +47,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, handleFeedDelivered, listRecentDelivered, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1513,7 +1513,14 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
     { state, apiKey },
     isValidFeedSecret(previousSecret) ? previousSecret : undefined
   );
-  res.json({ ok: true, backedUp, deletedPrevious });
+  // Lectures the box already sent to Telegram: the app promotes their review items once (PR-10, X-07).
+  let delivered: ReturnType<typeof listRecentDelivered> = [];
+  try {
+    delivered = listRecentDelivered(uid, today);
+  } catch (err: any) {
+    console.warn('[feed] could not list delivered lectures:', err?.message || err);
+  }
+  res.json({ ok: true, backedUp, deletedPrevious, delivered });
 });
 
 function feedBaseUrl(req: Request): string {
@@ -1543,6 +1550,13 @@ app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request
   const today = buildFeedToday(ai, st, feedBaseUrl(req), { date, skipStart });
   if (req.path.endsWith('.json')) res.json(today);
   else res.type('html').send(renderFeedHtml(today));
+});
+
+// PR-10: the box reports a Telegram delivery (secret-only like the GET routes; no rate limit here, that is PR-11).
+app.post('/feed/:secret/delivered', async (req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex');
+  await handleFeedDelivered(String(req.params.secret), req.body, res);
 });
 
 app.get('/feed/:secret/today/diag.json', async (req: Request, res: Response) => {
