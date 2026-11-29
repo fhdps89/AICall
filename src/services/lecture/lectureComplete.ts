@@ -82,7 +82,10 @@ export interface DeliveredApplyDeps {
 export type DeliveredSkipReason = "qa" | "no_app_lecture" | "not_ready" | "version_mismatch" | "already_listened" | "error";
 
 export interface DeliveredApplyResult {
-  /** Lectures this call claimed (listenedAt written). */
+  /**
+   * Lectures handed to completeLecture. Its transaction decides the claim: when a parallel call (lecture modal,
+   * another sync) claimed listenedAt first, the date is still listed here but promotes 0, so `promoted` is exact.
+   */
   completed: string[];
   /** Review mistakes promoted by those claims. */
   promoted: number;

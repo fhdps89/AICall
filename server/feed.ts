@@ -39,6 +39,7 @@ import {
   loadFeedBackup,
   loadLectureBackup,
   persistLectureBackups,
+  saveLectureBackup,
   saveLectureFailureBackup,
   type FeedBackup,
 } from './feedStore.ts';
@@ -375,6 +376,9 @@ export function parseFeedDeliveredBody(body: unknown, today: string): ParseFeedD
 export interface FeedDeliveredDeps extends LoadFeedRouteDeps {
   today?: string;
   now?: number;
+  /** Firestore days backup (tests inject fakes). */
+  loadLectureBackup?: typeof loadLectureBackup;
+  saveLectureBackup?: typeof saveLectureBackup;
 }
 
 /**
@@ -406,10 +410,56 @@ export async function handleFeedDelivered(
     res.status(500).json({ ok: false, error: 'WRITE_FAILED' });
     return;
   }
-  if (!result.ok) {
-    if (result.reason === 'NOT_FOUND') res.status(404).json({ ok: false, error: 'LECTURE_NOT_FOUND' });
-    else res.status(409).json({ ok: false, error: result.reason === 'NOT_READY' ? 'LECTURE_NOT_READY' : 'CREATED_AT_MISMATCH' });
+  const loadBackup = deps.loadLectureBackup ?? loadLectureBackup;
+  const saveBackup = deps.saveLectureBackup ?? saveLectureBackup;
+  if (!result.ok && result.reason === 'NOT_FOUND') {
+    // Cold start (container restarted after the morning lecture): the local state is gone, the days backup is not.
+    // Record the delivery on the backup itself; a later restore copies it back into the local state.
+    let backup: LectureState | null;
+    try {
+      backup = await loadBackup(st.secret, date);
+    } catch {
+      res.set('Retry-After', '30');
+      res.status(503).json({ ok: false, error: 'BACKUP_UNAVAILABLE' });
+      return;
+    }
+    if (!backup || backup.status !== 'ready') {
+      res.status(404).json({ ok: false, error: 'LECTURE_NOT_FOUND' });
+      return;
+    }
+    if (backup.createdAt !== createdAt) {
+      res.status(409).json({ ok: false, error: 'CREATED_AT_MISMATCH' });
+      return;
+    }
+    if (backup.deliveredAt) {
+      const duplicateMessage = Boolean(backup.tgMessageId) && backup.tgMessageId !== tgMessageId;
+      if (duplicateMessage) console.warn('[feed] delivered reported again with a different Telegram message', date);
+      res.json({ ok: true, date, deliveredAt: backup.deliveredAt, alreadyRecorded: true, ...(duplicateMessage ? { duplicateMessage: true } : {}) });
+      return;
+    }
+    const deliveredAt = new Date(deps.now ?? Date.now()).toISOString();
+    try {
+      await saveBackup(st.secret, { ...backup, deliveredAt, tgMessageId });
+    } catch {
+      // saveLectureBackup already queued a retry; the box may also retry (idempotent).
+      res.set('Retry-After', '30');
+      res.status(503).json({ ok: false, error: 'BACKUP_UNAVAILABLE' });
+      return;
+    }
+    res.json({ ok: true, date, deliveredAt, alreadyRecorded: false });
     return;
+  }
+  if (!result.ok) {
+    res.status(409).json({ ok: false, error: result.reason === 'NOT_READY' ? 'LECTURE_NOT_READY' : 'CREATED_AT_MISMATCH' });
+    return;
+  }
+  if (!result.alreadyRecorded) {
+    // Keep the delivery across a container restart. A failure queues saveLectureBackup's own retry.
+    try {
+      await saveBackup(st.secret, result.state);
+    } catch (err: any) {
+      console.warn('[feed] delivered backup deferred:', String(err?.message || 'Error'));
+    }
   }
   if (result.duplicateMessage) console.warn('[feed] delivered reported again with a different Telegram message', date);
   res.json({
@@ -439,6 +489,8 @@ export interface FeedToday {
   dailyGenCap?: number;
   /** A force regeneration of this ready lecture is running; `audioUrl` keeps the ready lecture's audio until it is swapped. */
   regenerating?: boolean;
+  /** Version of a ready lecture with audio (only then is it sent). The box sends it back with POST /feed/:secret/delivered (PR-10). */
+  createdAt?: string;
 }
 
 export interface FeedDiag {
@@ -879,6 +931,7 @@ export function buildFeedToday(
       return {
         ...base,
         status: 'ready',
+        createdAt: lecture.createdAt,
         title: lecture.title || null,
         itemCount: lecture.itemCount || 0,
         coachNote: lecture.coachNote || null,

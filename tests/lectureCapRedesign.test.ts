@@ -1054,3 +1054,55 @@ test('LG-07 (gate r1): a successful audio commit cancels a queued older retry fo
     cleanup(uid);
   }
 });
+
+test('PR-10 (gate r2): the audio commit keeps a delivery already on the days doc, and a deferred delivery still lands on a newer doc', async () => {
+  const uid = uidFor('pr10_deliv');
+  const fake = casFirestore();
+  const dir = userDir(uid);
+  const delays = [...LECTURE_BACKUP_RETRY_DELAYS_MS];
+  LECTURE_BACKUP_RETRY_DELAYS_MS.splice(0, LECTURE_BACKUP_RETRY_DELAYS_MS.length, 20, 20, 20);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${DATE}.m4a`), crypto.randomBytes(2_000));
+    const st = { ...backupState(uid, '발송본'), audioFile: `${DATE}.m4a`, audioBackupId: 'bak-pr10' };
+    fs.writeFileSync(path.join(dir, `${DATE}.json`), JSON.stringify(st));
+    await withFakeFirestore(fake, async () => {
+      await acquireLectureGenLease(BK_SECRET, DATE, req({ owner: 'us', token: 'tok-us' }));
+      // 1) the box's delivery is on the doc; then an audio commit of the same version (no deliveredAt) lands
+      fake.writeAsOtherInstance(DATE, (raw) => ({ ...raw, ...backupState(uid, '발송본'), deliveredAt: '2026-11-26T22:05:00.000Z', tgMessageId: '77' }));
+      const ok = await persistLectureBackups(BK_SECRET, st);
+      assert.equal(ok.result, 'ok');
+      assert.equal(fake.read(DATE).audioBackupId, 'bak-pr10');
+      assert.equal(fake.read(DATE).deliveredAt, '2026-11-26T22:05:00.000Z', 'the audio commit kept the delivery');
+      assert.equal(fake.read(DATE).tgMessageId, '77');
+      // a late plain backup of the same version keeps it too
+      await saveLectureBackup(BK_SECRET, { ...st, updatedAt: '2026-11-26T23:00:00.000Z' });
+      assert.equal(fake.read(DATE).deliveredAt, '2026-11-26T22:05:00.000Z');
+      // another version starts undelivered
+      await saveLectureBackup(BK_SECRET, { ...st, createdAt: '2026-11-26T23:30:00.000Z', updatedAt: '2026-11-26T23:31:00.000Z' });
+      assert.equal(fake.read(DATE).deliveredAt, undefined);
+
+      // 2) a delivery save fails and is queued; meanwhile a newer doc of that version with pointers lands
+      fake.writeAsOtherInstance(DATE, (raw) => {
+        const { deliveredAt: _d, tgMessageId: _t, ...rest } = raw;
+        return { ...rest, ...backupState(uid, '새 문서'), audioBackupId: 'bak-new', audioChunks: 2, updatedAt: '2026-11-27T01:00:00.000Z' };
+      });
+      fake.ctl.down = true;
+      await assert.rejects(
+        saveLectureBackup(BK_SECRET, { ...backupState(uid, '발송 기록'), deliveredAt: '2026-11-26T22:06:00.000Z', tgMessageId: '78' }),
+        /unavailable/
+      );
+      fake.ctl.down = false;
+      await waitFor(() => pendingLectureBackupRetries() === 0);
+      await new Promise((r) => setTimeout(r, 30));
+      const doc = fake.read(DATE);
+      assert.equal(doc.deliveredAt, '2026-11-26T22:06:00.000Z', 'the deferred delivery landed');
+      assert.equal(doc.tgMessageId, '78');
+      assert.equal(doc.audioBackupId, 'bak-new', 'the newer doc kept its pointers');
+      assert.equal(doc.title, '새 문서');
+    });
+  } finally {
+    LECTURE_BACKUP_RETRY_DELAYS_MS.splice(0, LECTURE_BACKUP_RETRY_DELAYS_MS.length, ...delays);
+    cleanup(uid);
+  }
+});

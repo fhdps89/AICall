@@ -194,6 +194,11 @@ export function sanitizeReadyLectureForBackup(
     ...(state.durationFit && typeof state.durationFit === 'object'
       ? { durationFit: state.durationFit }
       : {}),
+    // PR-10: the Telegram delivery of this version survives a container restart (restore copies the backup).
+    ...(validIsoOrUndef(state.deliveredAt) ? { deliveredAt: validIsoOrUndef(state.deliveredAt) } : {}),
+    ...(typeof state.tgMessageId === 'string' && /^[1-9]\d{0,19}$/.test(state.tgMessageId)
+      ? { tgMessageId: state.tgMessageId }
+      : {}),
     createdAt: state.createdAt,
     updatedAt: state.updatedAt || new Date().toISOString(),
   };
@@ -362,7 +367,8 @@ export async function persistLectureBackups(
     }
     const gc = sanitizeGenControl(read.raw.genControl);
     genControlCache.set(gcCacheKey(secret, clean.date), gc);
-    const { iv, data } = encryptJson(secret, { ...clean, genControl: gc });
+    const body = keepDeliveredFrom({ ...(clean as unknown as Record<string, unknown>) }, read.raw, clean.createdAt);
+    const { iv, data } = encryptJson(secret, { ...body, genControl: gc });
     if (!isCurrent()) return notCurrentResult();
     try {
       const res = await fetch(commitUrl, {
@@ -532,6 +538,22 @@ async function runLectureBackupRetry(secret: string, clean: LectureState, attemp
  * carried over from the doc just read, and the PATCH carries its updateTime. Never a blind overwrite.
  * `skipIfNewer` (retries only) leaves a doc whose lecture is newer than ours alone.
  */
+/**
+ * PR-10: a Telegram delivery recorded on the days doc belongs to that version (`createdAt`). Writers of the same
+ * version that do not carry it (audio backup commit, late retry) copy it over instead of dropping it.
+ */
+function keepDeliveredFrom(
+  out: Record<string, unknown>,
+  raw: Record<string, unknown>,
+  createdAt: string | undefined
+): Record<string, unknown> {
+  if (!out.deliveredAt && typeof raw.deliveredAt === 'string' && raw.createdAt === createdAt) {
+    out.deliveredAt = raw.deliveredAt;
+    if (typeof raw.tgMessageId === 'string' && !out.tgMessageId) out.tgMessageId = raw.tgMessageId;
+  }
+  return out;
+}
+
 async function writeLectureBackupCas(
   secret: string,
   clean: LectureState,
@@ -557,11 +579,20 @@ async function writeLectureBackupCas(
           (existingHasPointers && !oursHasPointers) ||
           (Number.isFinite(existingUpd) && Number.isFinite(ourUpd) && existingUpd > ourUpd)
         ) {
+          // PR-10: the doc is newer, but a delivery this retry carries must still land: keep the doc, add only that.
+          if (clean.deliveredAt && !raw.deliveredAt) {
+            const merged: Record<string, unknown> = { ...raw, deliveredAt: clean.deliveredAt };
+            if (clean.tgMessageId) merged.tgMessageId = clean.tgMessageId;
+            delete merged.genControl;
+            return { write: true, next: gc, raw: merged, result: true };
+          }
           return { write: false, result: false };
         }
       }
     }
-    return { write: true, next: gc, raw: clean as unknown as Record<string, unknown>, result: true };
+    // PR-10: any writer of the same version (late retry, audio backup result) keeps a delivery already recorded.
+    const out = keepDeliveredFrom({ ...(clean as unknown as Record<string, unknown>) }, raw, clean.createdAt);
+    return { write: true, next: gc, raw: out, result: true };
   });
   if (cas.ok === 'unavailable') return 'unavailable';
   if (!cas.ok) return 'conflict';
