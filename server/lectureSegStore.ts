@@ -141,6 +141,7 @@ export function createFeedSegStore(
   let active = 0;
   let idleWaiters: Array<() => void> = [];
   let ac = new AbortController();
+  let probeErrors = 0;
 
   const urlFor = (slot: number, part: number) => firestoreDocUrl(`feeds/${docId}/seg/${slot}_${part}`);
 
@@ -169,6 +170,43 @@ export function createFeedSegStore(
         });
     }
   };
+
+  /**
+   * Cheap freshness probe (only `n` + `updatedAt` come back, a few hundred bytes): slots are overwritten daily
+   * and carry no date in their path, so yesterday's blobs would otherwise be downloaded in full (up to ~17 MB)
+   * only to fail authentication. A blob written before this lecture's day began is a miss.
+   */
+  async function probeSlot(
+    date: string,
+    slot: number,
+    signal?: AbortSignal
+  ): Promise<'fresh' | 'miss' | 'error'> {
+    const url = urlFor(slot, 0);
+    if (!url) return 'error';
+    try {
+      const timeout = AbortSignal.timeout(SEG_FETCH_TIMEOUT_MS);
+      const sep = url.includes('?') ? '&' : '?';
+      const res = await fetchFn(`${url}${sep}mask.fieldPaths=n&mask.fieldPaths=updatedAt`, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (res.status === 404) {
+        await (res as any).body?.cancel?.().catch?.(() => {});
+        return 'miss';
+      }
+      if (res.status === 403) {
+        disable('403');
+        return 'error';
+      }
+      if (!res.ok) return 'error';
+      const json: any = await res.json();
+      const at = Date.parse(json?.fields?.updatedAt?.stringValue ?? '');
+      const dayStart = Date.parse(`${date}T00:00:00+09:00`);
+      if (!Number.isFinite(at) || !Number.isFinite(dayStart)) return 'miss';
+      return at >= dayStart && at < dayStart + 36 * 3_600_000 ? 'fresh' : 'miss';
+    } catch {
+      return 'error';
+    }
+  }
 
   async function fetchPart(
     date: string,
@@ -210,6 +248,14 @@ export function createFeedSegStore(
     fileFor: (w: SegWant) => string,
     signal?: AbortSignal
   ): Promise<boolean> {
+    const probe = await probeSlot(date, w.slot, signal);
+    if (probe !== 'error') probeErrors = 0;
+    if (probe === 'error') {
+      // 5xx / timeouts: a few in a row mean Firestore is struggling; stop spending the job budget on it.
+      probeErrors += 1;
+      if (probeErrors >= 3) disable('probe errors');
+    }
+    if (probe !== 'fresh') return false;
     const first = await fetchPart(date, w.slot, 0, signal);
     if (first.status !== 'ok') return false;
     const datas = [first.data];

@@ -23,6 +23,7 @@ const head = (over: Record<string, unknown> = {}) => ({
   samples: 3,
   ...over,
 });
+const NOW = Date.parse('2026-11-29T12:00:00+09:00');
 const expectOf = { date: '2026-11-29', fp: 'a'.repeat(24), segKey: '3.1', textHash: 'b'.repeat(16) };
 
 test('encryptSegment/decryptSegment round-trips and rejects any mismatch (fp, text hash, key, date, tamper)', () => {
@@ -63,7 +64,12 @@ function fakeFirestore(opts: { writeStatus?: number } = {}) {
       docs.set(url, body);
       return new Response('{}', { status: 200 });
     }
-    const d = docs.get(url);
+    const [base, query] = url.split('?');
+    const d = docs.get(base);
+    if (d && query?.includes('mask.fieldPaths=')) {
+      const { data: _d, ...rest } = d.fields;
+      return new Response(JSON.stringify({ fields: rest }), { status: 200 });
+    }
     return d ? new Response(JSON.stringify(d), { status: 200 }) : new Response('{}', { status: 404 });
   }) as unknown as typeof fetch;
   return { docs, calls, fetchFn };
@@ -71,7 +77,7 @@ function fakeFirestore(opts: { writeStatus?: number } = {}) {
 
 test('store: put uploads the encrypted segment, prefetch restores it into the cache dir; wrong fp/text is a miss', async () => {
   const fs_ = fakeFirestore();
-  const store = createFeedSegStore(SECRET, { fetchFn: fs_.fetchFn })!;
+  const store = createFeedSegStore(SECRET, { fetchFn: fs_.fetchFn, now: () => NOW })!;
   assert.ok(store);
   const pcm = Buffer.alloc(24000 * 2 * 30, 5); // 30 s of audio, ~1.4 MB -> several parts
   const want = { slot: 4, segKey: '3.1', textHash: 'b'.repeat(16) };
@@ -104,6 +110,11 @@ test('store: put uploads the encrypted segment, prefetch restores it into the ca
       'the next day finds yesterday\'s blob in the same slot and rejects it (date is in the AAD)'
     );
     assert.equal(fs.readdirSync(dir2).length, 0);
+    // yesterday's slot is turned away by the small probe: its data field is never downloaded
+    const getsBefore = fs_.calls.filter((c) => c.method === 'GET').length;
+    assert.equal(await store.prefetch('2026-11-30', 'a'.repeat(24), [want], dir2, fileFor), 0);
+    const newGets = fs_.calls.slice(fs_.calls.length - (fs_.calls.filter((c) => c.method === 'GET').length - getsBefore));
+    assert.ok(newGets.length >= 1 && newGets.every((c) => c.url.includes('mask.fieldPaths=')), 'stale slot: probe only');
     fs.rmSync(dir2, { recursive: true, force: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

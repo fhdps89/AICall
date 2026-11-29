@@ -1608,6 +1608,8 @@ ${fmt(reviewList, 'review')}
 interface Pcm {
   data: Buffer;
   rate: number;
+  /** Standard requests spent on this result (set only when more than one was needed): billing accounting. */
+  requests?: number;
 }
 
 function parseAudio(base64: string, mimeType: string): Pcm {
@@ -1859,7 +1861,8 @@ export async function synthesizeGemini(
     let loopDelayMaxMs = 0;
     try {
       try {
-        return await callTts(stepSig, attemptTimeoutMs);
+        const out = await callTts(stepSig, attemptTimeoutMs);
+        return attempt > 0 ? { ...out, requests: attempt + 1 } : out;
       } finally {
         loopDelayMaxMs = clampLoopDelayMs(loopMonitor.stop());
         maxLoopDelayMs =
@@ -2051,7 +2054,9 @@ export function createCachedSegmentSynth(opts: {
   segDir: string;
   rate: number;
   synthOne: (text: string, two: boolean) => Promise<LecturePcm>;
-  onMiss?: () => void;
+  onMiss?: (requests?: number) => void;
+  /** A synth call failed for good (after its own retries). */
+  onFail?: (err: unknown) => void;
   onHit?: (segKey: string | number) => void;
   /** Called with the resampled PCM right after a new segment was written to the local cache. */
   onStored?: (segKey: string | number, hash: string, pcm: Buffer) => void;
@@ -2072,8 +2077,15 @@ export function createCachedSegmentSynth(opts: {
     } catch {
       // ignore cache read failures and re-synthesize
     }
-    const pcm = resample(await opts.synthOne(text, two), opts.rate);
-    opts.onMiss?.();
+    let raw: LecturePcm;
+    try {
+      raw = await opts.synthOne(text, two);
+    } catch (err) {
+      try { opts.onFail?.(err); } catch { /* accounting is best-effort */ }
+      throw err;
+    }
+    const pcm = resample(raw, opts.rate);
+    opts.onMiss?.((raw as any).requests);
     samples += Math.floor(pcm.length / 2);
     chars += text.length;
     const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -2189,8 +2201,18 @@ async function renderAndSaveAudio(
         ...(inRetryPass ? { maxAttempts: 1 } : {}),
       });
     },
-    onMiss: () => {
-      if (ctx?.billable) ctx.billable.calls += 1;
+    onMiss: (requests) => {
+      // Timed-out attempts before the successful one were requests too.
+      if (ctx?.billable) ctx.billable.calls += Math.max(1, Math.min(4, Number(requests) || 1));
+    },
+    onFail: (err) => {
+      // A timed-out or empty-audio response may well have been billed: it counts, so a day of those cannot
+      // look like "no calls" and be refunded.
+      if (!ctx?.billable) return;
+      const code = classifyLectureAudioError(err, { stage: 'tts' }).code;
+      if (code === 'STEP_TIMEOUT' || code === 'NO_AUDIO') {
+        ctx.billable.calls += Math.max(1, Math.min(4, Number((err as any)?.attempts) || 1));
+      }
     },
     onHit: (segKey) => {
       hitSegs.add(segKey);

@@ -905,3 +905,31 @@ test('6) 0-billable-call failure (first call 429) refunds dailyGenCount back to 
     cleanup(uid);
   }
 });
+
+test('6b) every TTS call times out (possibly billed) -> the generation is NOT refunded, the daily count stays 1', async () => {
+  const uid = uidFor('refund_timeouts');
+  const date = '2026-11-25';
+  const inputs = twoInputs();
+  try {
+    startLectureJob(ai, uid, date, inputs, [], {
+      generateScriptFn: async () => ({ title: 't', items: [], coachNote: '첫 문장. 둘째 문장.' } as any),
+      synthesizeFn: async () => {
+        throw Object.assign(new Error('lecture TTS timed out after 90000ms'), { name: 'TimeoutError', attempts: 3 });
+      },
+      encodeFn: wavEncode,
+    });
+    const failed = await waitForJobSettled(uid, date);
+    assert.equal(failed?.status, 'failed');
+    const st: FeedSyncState = {
+      uid,
+      secret: 'z'.repeat(48),
+      quizCount: 0,
+      newMistakes: inputs,
+      reviewMistakes: [],
+      syncedAt: new Date().toISOString(),
+    };
+    assert.equal(buildFeedDiag(st, { date }).dailyGenCount, 1, 'timed-out calls may have been billed: no refund');
+  } finally {
+    cleanup(uid);
+  }
+});
