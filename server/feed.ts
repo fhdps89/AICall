@@ -201,6 +201,8 @@ export interface FeedDiag {
   audioBackup: AudioBackupResult | null;
   dailyGenCount: number;
   dailyGenCap: number;
+  dailyRebuildCount?: number;
+  dailyCallCount?: number;
   genSkipReason: GenSkipReason | null;
   genSkipAt: string | null;
   genBlockedUntil: string | null;
@@ -667,6 +669,8 @@ export function buildFeedDiag(
     audioBackup,
     dailyGenCount: gen.dailyGenCount,
     dailyGenCap: gen.dailyGenCap,
+    ...(gen.dailyRebuildCount ? { dailyRebuildCount: gen.dailyRebuildCount } : {}),
+    ...(gen.dailyCallCount ? { dailyCallCount: gen.dailyCallCount } : {}),
     genSkipReason: gen.genSkipReason,
     genSkipAt: gen.genSkipAt,
     genBlockedUntil: gen.genBlockedUntil,

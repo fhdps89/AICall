@@ -92,6 +92,8 @@ export interface GenReleaseReq {
   calls?: number;
   /** A classified failure: counts toward failStreak. */
   failed?: boolean;
+  /** The slot learned (via heartbeat) that another holder took over: only refund/calls apply. */
+  fenced?: boolean;
   refund: boolean;
   cooldownUntil?: string;
   cooldownCode?: AudioErrorCode;
@@ -292,27 +294,21 @@ export function decideGenAcquire(
   return { ok: true, next };
 }
 
-/** Heartbeat: refresh our lease, re-take it if it vanished or went stale, or report it lost. */
+/**
+ * Heartbeat: refresh our own lease's `beatAt`. Another token on the lease means someone took it over
+ * (fenced → `ok: false`). No lease at all (released already, or never written because the store was
+ * unreachable at acquire) is never re-created: that would resurrect a released lease as a zombie.
+ */
 export function applyGenRenew(
   gc: GenControl,
   req: GenRenewReq
-): { ok: true; next: GenControl } | { ok: false } {
-  if (gc.lease && gc.lease.token !== req.token && isGenLeaseLive(gc.lease, req.now)) {
-    return { ok: false };
-  }
-  const prev = gc.lease && gc.lease.token === req.token ? gc.lease : undefined;
+): { ok: true; next: GenControl; write: boolean } | { ok: false } {
+  if (!gc.lease) return { ok: true, next: gc, write: false };
+  if (gc.lease.token !== req.token) return { ok: false };
   return {
     ok: true,
-    next: {
-      ...gc,
-      lease: {
-        owner: req.owner,
-        token: req.token,
-        kind: req.kind,
-        until: prev?.until ?? req.until,
-        beatAt: new Date(req.now).toISOString(),
-      },
-    },
+    write: true,
+    next: { ...gc, lease: { ...gc.lease, beatAt: new Date(req.now).toISOString() } },
   };
 }
 
@@ -332,7 +328,7 @@ export function applyGenRelease(gc: GenControl, rel: GenReleaseReq): GenControl 
   // Fenced: another holder owns the lease now. The refund (our own unused acquisition) and the
   // billed calls above are ours, but our outcome (cooldown, streak, lease) must not overwrite the
   // live holder's state.
-  if (next.lease && next.lease.token !== rel.token) return next;
+  if (rel.fenced || (next.lease && next.lease.token !== rel.token)) return next;
   if (rel.success) {
     delete next.cooldownUntil;
     delete next.cooldownCode;
@@ -467,7 +463,7 @@ function makeSlot(
       const rr: GenRenewReq = { owner: req.owner, token, kind: req.kind, until, now };
       const cur = readLocalGenFile(dir, date);
       const localRes = applyGenRenew(sanitizeGenControl(cur), rr);
-      if (localRes.ok) {
+      if (localRes.ok && localRes.write) {
         writeLocalGenFile(dir, date, {
           ...localRes.next,
           ...(cur.leaseMode ? { leaseMode: cur.leaseMode } : {}),
@@ -506,6 +502,7 @@ function makeSlot(
         refund,
         success: o.success,
         ...(!o.success && o.code ? { failed: true } : {}),
+        ...(fenced ? { fenced: true } : {}),
         ...(cooldownUntil ? { cooldownUntil, cooldownCode: o.code } : {}),
       };
 
@@ -665,6 +662,8 @@ export async function acquireGenSlot(
   const nextState: LocalGenFile = {
     ...d2.next,
     ...(remoteGc ? mergeCounters(d2.next, remoteGc) : {}),
+    // The remote doc is the shared truth for the retry ladder (a restarted server starts with no local file).
+    ...(remoteGc ? (remoteGc.failStreak ? { failStreak: remoteGc.failStreak } : { failStreak: undefined }) : {}),
     leaseMode,
   };
   writeLocalGenFile(dir, date, nextState);

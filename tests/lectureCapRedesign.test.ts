@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import path from 'path';
 import type { GoogleGenAI } from '@google/genai';
+import { buildFeedDiag, type FeedSyncState } from '../server/feed.ts';
 import {
   DATA_DIR,
   lectureRebuildInFlight,
@@ -24,6 +25,7 @@ import {
   decideGenAcquire,
   genFailStreak,
   lectureDailyGenCap,
+  lectureDailyRebuildCap,
   peekGenGate,
   sanitizeGenControl,
   type GenAcquireReq,
@@ -112,7 +114,7 @@ function memoryRemote(initial?: GenControl) {
     async renew(_d, r) {
       const res = applyGenRenew(gc, r);
       if (!res.ok) return 'lost';
-      gc = res.next;
+      if (res.write) gc = res.next;
       return 'ok';
     },
   };
@@ -248,8 +250,10 @@ test('11/26 end to end: a STEP_TIMEOUT job then repeated timed-out rebuilds neve
     assert.deepEqual(waits.map((w) => Math.round(w / 10) * 10), [30, 300, 1800, 1800]);
     const gen = readGenFile(uid);
     assert.equal(gen.genCount, 1, 'only the first run generated a script');
-    // runs 2-4 were audio rebuilds; the mock TTS bills nothing, so each acquisition is refunded
-    assert.equal(gen.rebuildCount ?? 0, 0);
+    // runs 2-4 were audio rebuilds. A timed-out TTS request may have been billed, so each failed
+    // rebuild counts as spend and is NOT refunded (it cannot loop below the caps).
+    assert.equal(gen.rebuildCount, 3);
+    assert.ok((gen.callCount ?? 0) >= 4, `callCount=${gen.callCount}`);
     assert.equal(gen.cooldownUntil, undefined);
     assert.equal(genFailStreak(userDir(uid), DATE), 4);
     // gate for the next retry is still open: not daily_cap, not cooldown (retry timing lives in audioRetryAfter)
@@ -444,6 +448,72 @@ test('peek forgets a remembered foreign-lease skip after 30 s so a finished or d
     assert.equal(r.ok, false);
     assert.equal(peekGenGate(dir, DATE, T0 + 10_000)?.reason, 'lease');
     assert.equal(peekGenGate(dir, DATE, T0 + 31_000), null, 'real lease is re-checked against the remote');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('renew never resurrects a released lease, and a late release from a fenced slot cannot poison the day', async () => {
+  const uid = uidFor('late');
+  const dir = userDir(uid);
+  const mem = memoryRemote();
+  try {
+    // heartbeat after the lease is gone: ok, but nothing is written back
+    assert.deepEqual(applyGenRenew({ genCount: 1 }, { owner: 'o', token: 't', kind: 'job', until: new Date(T0).toISOString(), now: T0 }), {
+      ok: true,
+      write: false,
+      next: { genCount: 1 },
+    });
+    const a = await acquireGenSlot(dir, DATE, { kind: 'job', ttlMs: 60_000, remote: mem.remote, now: T0 });
+    assert.ok(a.ok);
+    if (!a.ok) return;
+    a.slot.billable.calls = 3;
+    await a.slot.release({ success: true, now: T0 + 1000 });
+    assert.equal(mem.get().lease, undefined);
+    assert.equal(await a.slot.renew(T0 + 2000), true);
+    assert.equal(mem.get().lease, undefined, 'a renew racing a release does not bring the lease back');
+
+    // old holder gets fenced, the new holder finishes (lease cleared, day succeeded), then the old one reports a failure
+    const b = await acquireGenSlot(dir, DATE, { kind: 'rebuild', ttlMs: 60_000, remote: mem.remote, now: T0 + 10_000 });
+    assert.ok(b.ok);
+    if (!b.ok) return;
+    mem.set({ ...mem.get(), lease: { owner: 'owner-B', token: 'tok-B', kind: 'rebuild', until: new Date(T0 + 400_000).toISOString(), beatAt: new Date(T0 + 11_000).toISOString() } });
+    assert.equal(await b.slot.renew(T0 + 12_000), false, 'taken over');
+    mem.set({ genCount: 1, rebuildCount: 1, callCount: 20 }); // the new holder finished and released
+    await b.slot.release({ success: false, code: 'STEP_TIMEOUT', now: T0 + 20_000 });
+    const gc = mem.get();
+    assert.equal(gc.failStreak, undefined, 'the finished day keeps its clean streak');
+    assert.equal(gc.cooldownUntil, undefined);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LECTURE_DAILY_REBUILD_CAP: 1..50 accepted, anything else falls back to 8', () => {
+  assert.equal(lectureDailyRebuildCap({ LECTURE_DAILY_REBUILD_CAP: '3' } as NodeJS.ProcessEnv), 3);
+  assert.equal(lectureDailyRebuildCap({ LECTURE_DAILY_REBUILD_CAP: '50' } as NodeJS.ProcessEnv), 50);
+  for (const bad of ['0', '51', '-1', 'x', '', '2.5']) {
+    assert.equal(lectureDailyRebuildCap({ LECTURE_DAILY_REBUILD_CAP: bad } as NodeJS.ProcessEnv), LECTURE_DAILY_REBUILD_CAP_DEFAULT, bad);
+  }
+  assert.equal(lectureDailyRebuildCap({} as NodeJS.ProcessEnv), LECTURE_DAILY_REBUILD_CAP_DEFAULT);
+  // boundary at the default: the 8th rebuild is allowed, the 9th is not
+  assert.ok(decideGenAcquire({ genCount: 0, rebuildCount: 7 }, req({ kind: 'rebuild' })).ok);
+  assert.equal(decideGenAcquire({ genCount: 0, rebuildCount: 8 }, req({ kind: 'rebuild' })).ok, false);
+});
+
+test('diag.json shows dailyRebuildCount and dailyCallCount once they are non-zero (and omits them at zero)', () => {
+  const uid = uidFor('diag');
+  const st: FeedSyncState = { uid, secret: 'd'.repeat(48), quizCount: 0, newMistakes: inputs(), reviewMistakes: [], syncedAt: new Date(T0).toISOString() };
+  try {
+    fs.mkdirSync(userDir(uid), { recursive: true });
+    const before = buildFeedDiag(st, { date: DATE, now: T0 });
+    assert.equal('dailyRebuildCount' in before, false);
+    assert.equal('dailyCallCount' in before, false);
+    fs.writeFileSync(path.join(userDir(uid), `${DATE}.gen.json`), JSON.stringify({ genCount: 1, rebuildCount: 3, callCount: 41 }));
+    const diag = buildFeedDiag(st, { date: DATE, now: T0 });
+    assert.equal(diag.dailyRebuildCount, 3);
+    assert.equal(diag.dailyCallCount, 41);
+    assert.equal(diag.dailyGenCount, 1);
   } finally {
     cleanup(uid);
   }

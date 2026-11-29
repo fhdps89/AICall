@@ -613,7 +613,8 @@ export async function renewLectureGenLease(
 ): Promise<'ok' | 'lost' | 'unavailable'> {
   const cas = await casDaysDoc<boolean>(secret, date, (_raw, gc) => {
     const r = applyGenRenew(gc, req);
-    return r.ok ? { write: true, next: r.next, result: true } : { write: false, result: false };
+    if (!r.ok) return { write: false, result: false };
+    return r.write ? { write: true, next: r.next, result: true } : { write: false, result: true };
   });
   if (cas.ok === 'unavailable') return 'unavailable';
   if (!cas.ok) return 'unavailable'; // CAS conflict after retries: do not fence on a guess

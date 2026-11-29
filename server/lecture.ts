@@ -2030,6 +2030,8 @@ export function createCachedSegmentSynth(opts: {
   rate: number;
   synthOne: (text: string, two: boolean) => Promise<LecturePcm>;
   onMiss?: () => void;
+  /** A synth call that threw. Lets the caller count timed-out requests (possibly billed) as spend. */
+  onFail?: (err: unknown) => void;
   onHit?: (segKey: string | number) => void;
 }): SegmentSynthTracker {
   let samples = 0;
@@ -2052,7 +2054,14 @@ export function createCachedSegmentSynth(opts: {
     } catch {
       // ignore cache read failures and re-synthesize
     }
-    const pcm = resample(await opts.synthOne(text, two), opts.rate);
+    let raw: LecturePcm;
+    try {
+      raw = await opts.synthOne(text, two);
+    } catch (err) {
+      opts.onFail?.(err);
+      throw err;
+    }
+    const pcm = resample(raw, opts.rate);
     opts.onMiss?.();
     samples += Math.floor(pcm.length / 2);
     chars += text.length;
@@ -2124,6 +2133,13 @@ async function renderAndSaveAudio(
     synthOne: (text, two) => synth(ai, state.ttsEngine, text, two, ctx?.signal),
     onMiss: () => {
       if (ctx?.billable) ctx.billable.calls += 1;
+    },
+    // A request that timed out may still have been billed by Google (unknown). Count it as spend so a
+    // run that only ever times out cannot be refunded and retried forever below the daily caps.
+    onFail: (err) => {
+      if (ctx?.billable && classifyLectureAudioError(err, { stage: 'tts' }).code === 'STEP_TIMEOUT') {
+        ctx.billable.calls += 1;
+      }
     },
     onHit: (segKey) => {
       hitSegs.add(segKey);
