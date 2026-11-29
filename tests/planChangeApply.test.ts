@@ -136,3 +136,22 @@ test('PG-12: the UI shows apply / revert errors to the user instead of ignoring 
   assert.match(src, /alert\(`적용 오류: \$\{errMsg\}`\)/);
   assert.match(src, /alert\(`되돌리기 오류: \$\{friendlyError\(err\)\}`\)/);
 });
+
+test('referencedGoalIds drops ids that cannot be a Firestore document id (gate r1)', () => {
+  const ids = referencedGoalIds({
+    goals: { '': { nextLessonIndex: 2 }, 'a/b': { nextLessonIndex: 2 }, opic: { nextLessonIndex: 3 } },
+    plan: { weeklyPattern: { mon: ['.', '..', 'travel'], tue: '  ' } },
+  });
+  assert.deepEqual(ids.sort(), ['opic', 'travel']);
+});
+
+test('home 「진도 바꾸기」 on a finished track reopens it (status active) (gate r1)', () => {
+  const app = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const db = fs.readFileSync(path.join(process.cwd(), 'src/services/firebase/db.ts'), 'utf8');
+  const handler = app.slice(app.indexOf('const handleUpdateGoalProgress'), app.indexOf('const handleRestartTrack'));
+  assert.match(handler, /status === "done"/);
+  assert.match(handler, /updateGoalProgress\(uid, goalId, nextLessonIndex, \{ reactivate \}\)/);
+  assert.match(handler, /reactivate \? \{ status: "active" as const \}/);
+  const fn = db.slice(db.indexOf('export async function updateGoalProgress'), db.indexOf('export async function saveGoalsProgress'));
+  assert.match(fn, /opts\.reactivate \? \{ status: "active" \}/);
+});
