@@ -254,7 +254,10 @@ export function createFeedSegStore(
     if (probe === 'error') {
       // 5xx / timeouts: a few in a row mean Firestore is struggling; stop spending the job budget on it.
       probeErrors += 1;
-      if (probeErrors >= 3) disable('probe errors');
+      if (probeErrors >= 3) {
+        probeErrors = 0;
+        disable('probe errors');
+      }
     }
     if (probe !== 'fresh') return false;
     const first = await fetchPart(date, w.slot, 0, signal);
