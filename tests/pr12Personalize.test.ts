@@ -155,6 +155,24 @@ test("PG-10: weekday, date key and override agree in America/New_York (and diffe
   assert.equal(loadDailyOverride(storage, "u1", nyMonday, ["philly"], ny), null, "next local day: override is gone");
 });
 
+test("PG-10: before the profile zone is known, a New York user's override is not pruned by the KST default", () => {
+  const ny = "America/New_York";
+  const store = new Map<string, string>();
+  const storage: DailyOverrideStorage = {
+    getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k),
+  };
+  const nyEvening = Date.UTC(2026, 11, 1, 3, 0, 0); // Mon Nov 30 22:00 NY = Tue Dec 1 12:00 KST
+  saveDailyOverride(storage, "u1", nyEvening, "philly", ny);
+  // First paint from the boot cache: profile not read yet, zone undefined (KST) -> date differs, but keepStale keeps it.
+  assert.equal(loadDailyOverride(storage, "u1", nyEvening, undefined, undefined, true), null);
+  assert.ok(store.has("onecall_today_track_override:u1"), "entry survives until the zone is known");
+  // Profile arrives with New York: the same entry is today's choice.
+  assert.equal(loadDailyOverride(storage, "u1", nyEvening, undefined, ny, false), "philly");
+  // Without keepStale the old behavior holds: a past-day value is removed.
+  assert.equal(loadDailyOverride(storage, "u1", nyEvening, undefined, undefined, false), null);
+  assert.ok(!store.has("onecall_today_track_override:u1"));
+});
+
 test("PG-10: default zone is KST and unusable zones fall back; getTodayRoutine is gone", () => {
   assert.equal(DEFAULT_TIME_ZONE, "Asia/Seoul");
   assert.equal(normalizeTimeZone(undefined), "Asia/Seoul");

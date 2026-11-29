@@ -537,7 +537,7 @@ export const App: React.FC = () => {
     );
   };
 
-  // PG-10: the weekday routine and "today" follow this zone. Home remounts with the new value through props.
+  // PG-10: the weekday routine and "today" follow this zone. Home is not remounted: it re-reads the day override when the timeZone prop changes.
   const handleSaveTimeZone = async (timeZone: string) => {
     if (!user) return;
     const tz = normalizeTimeZone(timeZone);
@@ -823,6 +823,7 @@ export const App: React.FC = () => {
         onRetryGoalsSync={handleRetryGoalsSync}
         placeholders={placeholders}
         timeZone={userProfile?.timeZone}
+        timeZoneReady={userProfile !== null}
         focus={pendingHomeFocus}
         onFocusHandled={() => setPendingHomeFocus(null)}
         onUpdateGoalProgress={handleUpdateGoalProgress}

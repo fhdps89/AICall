@@ -24,13 +24,16 @@ export function overrideStorageKey(userId: string): string {
 /**
  * 오늘(프로필 시간대 기준) 선택한 트랙 ID를 저장소에서 읽는다.
  * 깨졌거나 지난 날짜의 값은 정리(removeItem)하고 null을 반환한다.
+ * `keepStale`이면 날짜가 다른 값은 지우지 않고 null만 돌려준다: 프로필 시간대가 아직 안 읽힌 첫 화면에서
+ * 기본 KST로 계산한 날짜가 틀려 다른 시간대 사용자의 유효한 선택을 지우는 일을 막는다(PG-10).
  */
 export function loadDailyOverride(
   storage: DailyOverrideStorage,
   userId: string,
   nowMs: number,
   validGoalIds?: string[],
-  timeZone?: string | null
+  timeZone?: string | null,
+  keepStale = false
 ): string | null {
   if (!userId) return null;
   const key = overrideStorageKey(userId);
@@ -55,10 +58,13 @@ export function loadDailyOverride(
     if (
       typeof record.date !== "string" ||
       typeof record.goalId !== "string" ||
-      record.goalId.length === 0 ||
-      record.date !== kstDateKey(nowMs, timeZone)
+      record.goalId.length === 0
     ) {
       storage.removeItem(key);
+      return null;
+    }
+    if (record.date !== kstDateKey(nowMs, timeZone)) {
+      if (!keepStale) storage.removeItem(key);
       return null;
     }
 
