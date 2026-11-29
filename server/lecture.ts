@@ -151,20 +151,53 @@ export function peekLectureGenGate(
   return peekGenGate(userDirNoMkdir(uid), date, now, opts);
 }
 
+/** What a finished lecture used as input, as far as the next day's "is there anything new" decision needs. */
+export interface PreviousLectureInput {
+  /** Lecture date (YYYY-MM-DD) this was read from. */
+  date: string;
+  /** Ids already used: inputNewIds + newMistakeIds, minus ids that were cut and never taught (carryIds). */
+  ids: string[];
+  /** Cut for length, never taught (LG-11): still candidates for the next lecture. */
+  carryIds: string[];
+  /** inputLatestCreatedAt, else the lecture's createdAt (ISO); null when neither is a valid time. */
+  inputAt: string | null;
+}
+
+/** Reads the used ids and the input time out of one lecture state (a local file or a Firestore days backup). */
+export function previousLectureInputOf(st: Partial<LectureState>, date: string): PreviousLectureInput {
+  const ids = new Set<string>();
+  for (const list of [st.inputNewIds, st.newMistakeIds]) {
+    if (!Array.isArray(list)) continue;
+    for (const id of list) {
+      if (typeof id === 'string' && id) ids.add(id);
+    }
+  }
+  // Cut for length, never taught: they stay candidates (LG-11). An id that was taught anyway is still excluded.
+  const carryIds: string[] = [];
+  if (Array.isArray(st.droppedIds)) {
+    const taught = new Set(Array.isArray(st.newMistakeIds) ? st.newMistakeIds : []);
+    for (const id of st.droppedIds) {
+      if (typeof id === 'string' && !taught.has(id) && ids.delete(id)) carryIds.push(id);
+    }
+  }
+  const validIso = (v: unknown): v is string => typeof v === 'string' && Number.isFinite(Date.parse(v));
+  const inputAt = validIso(st.inputLatestCreatedAt) ? st.inputLatestCreatedAt : validIso(st.createdAt) ? st.createdAt : null;
+  return { date, ids: [...ids], carryIds, inputAt };
+}
+
 /**
- * Read-only: finds the most recent `status === 'ready'` lecture state file for `uid`
- * strictly before `date` (within PREVIOUS_LECTURE_LOOKBACK_DAYS days) and returns the
- * union of its `inputNewIds` and `newMistakeIds`. Never creates directories.
+ * Read-only: the most recent `status === 'ready'` lecture state file for `uid` strictly before `date`
+ * (within PREVIOUS_LECTURE_LOOKBACK_DAYS days). Local disk only (a fresh server has none). Never creates directories.
  */
-export function previousLectureInputNewIds(uid: string, date: string): Set<string> {
+export function previousLectureInputLocal(uid: string, date: string): PreviousLectureInput | null {
   safeDate(date);
   const dir = userDirNoMkdir(uid);
-  if (!fs.existsSync(dir)) return new Set();
+  if (!fs.existsSync(dir)) return null;
   let entries: string[];
   try {
     entries = fs.readdirSync(dir);
   } catch {
-    return new Set();
+    return null;
   }
   const [y, m, d] = date.split('-').map(Number);
   const minDate = new Date(Date.UTC(y, m - 1, d) - PREVIOUS_LECTURE_LOOKBACK_DAYS * 86_400_000)
@@ -181,7 +214,7 @@ export function previousLectureInputNewIds(uid: string, date: string): Set<strin
   }
   candidates.sort((a, b) => (a.fileDate < b.fileDate ? 1 : a.fileDate > b.fileDate ? -1 : 0));
 
-  for (const { name } of candidates) {
+  for (const { fileDate, name } of candidates) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf-8'));
@@ -191,27 +224,14 @@ export function previousLectureInputNewIds(uid: string, date: string): Set<strin
     if (!parsed || typeof parsed !== 'object') continue;
     const st = parsed as Partial<LectureState>;
     if (st.uid !== uid || st.status !== 'ready') continue;
-    const ids = new Set<string>();
-    if (Array.isArray(st.inputNewIds)) {
-      for (const id of st.inputNewIds) {
-        if (typeof id === 'string' && id) ids.add(id);
-      }
-    }
-    if (Array.isArray(st.newMistakeIds)) {
-      for (const id of st.newMistakeIds) {
-        if (typeof id === 'string' && id) ids.add(id);
-      }
-    }
-    // Cut for length, never taught: they stay candidates (LG-11). An id that was taught anyway is still excluded.
-    if (Array.isArray(st.droppedIds)) {
-      const taught = new Set(Array.isArray(st.newMistakeIds) ? st.newMistakeIds : []);
-      for (const id of st.droppedIds) {
-        if (typeof id === 'string' && !taught.has(id)) ids.delete(id);
-      }
-    }
-    return ids;
+    return previousLectureInputOf(st, fileDate);
   }
-  return new Set();
+  return null;
+}
+
+/** The used ids of {@link previousLectureInputLocal}, as a Set (empty when there is none). */
+export function previousLectureInputNewIds(uid: string, date: string): Set<string> {
+  return new Set(previousLectureInputLocal(uid, date)?.ids ?? []);
 }
 
 export function lectureInputIdSet(lecture: LectureState): Set<string> {

@@ -52,7 +52,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, sanitizeNextLesson, writeFeedSync, loadFeedForRoute, handleFeedDelivered, listRecentDelivered, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, sanitizeNextLesson, writeFeedSync, loadFeedForRoute, handleFeedDelivered, listRecentDelivered, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, loadPreviousLectureInputs, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1520,7 +1520,9 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
     console.warn('[feed] ensure lecture after sync failed:', err?.message || err);
   }
   try {
-    maybeAutoRegenerateToday(ai, state, today);
+    // PR-14: the same "only mistakes after the previous lecture's input" rule; unreadable backup = no regeneration.
+    const previousInputs = await loadPreviousLectureInputs(state, today);
+    maybeAutoRegenerateToday(ai, state, today, { previousInputs });
   } catch (err: any) {
     console.warn('[feed] auto-regenerate after sync failed:', err?.message || err);
   }
@@ -1565,13 +1567,16 @@ app.get(['/feed/:secret/today', '/feed/:secret/today.json'], feedIpLimit, async 
   const date = kstToday();
   const ai = createGenAI();
   let skipStart = false;
+  let previousInputs: Awaited<ReturnType<typeof loadPreviousLectureInputs>> | undefined;
   try {
     await ensureTodayLecture(ai, st, date);
+    // PR-14: what the previous lecture used, from the Firestore days backup (cached per day).
+    previousInputs = await loadPreviousLectureInputs(st, date);
   } catch (err: any) {
     skipStart = true;
     console.warn('[feed] could not check lecture backup:', err?.message || err);
   }
-  const today = buildFeedToday(ai, st, feedBaseUrl(req), { date, skipStart });
+  const today = buildFeedToday(ai, st, feedBaseUrl(req), { date, skipStart, previousInputs });
   if (req.path.endsWith('.json')) res.json(today);
   else res.type('html').send(renderFeedHtml(today));
 });

@@ -4,6 +4,23 @@
 
 ---
 
+### [2026-11-30 KST] 통화 없는 날 아침 강의 생성 차단 (11/30 사고 후속)
+- **배경**: 11/29에 원콜 통화가 없었는데 11/30 05:23 KST 박스 wake의 첫 `GET /feed/:secret/today.json`(콜드 스타트, 4.2초)이 강의 생성을 시작했고, 06:06 ready(`itemCount=1`, 11/28·11/29와 같은 "with" 실수)가 07:16 텔레그램으로 나갔다. 찬식님 판단: 통화를 안 했으면 다음 날 아침 강의가 안 오는 게 맞다. 원인: `buildFeedToday` 시작 분기가 앱이 마지막으로 보낸 sync(`newMistakes`/`reviewMistakes`, 며칠 전 것일 수 있음)를 그대로 재료로 썼다. PR-02의 `filterFreshNewMistakes`는 로컬 디스크 `.data/lectures`만 보는데 재시작·재배포마다 디스크가 비워져 콜드 스타트에서는 아무것도 거르지 못했고, `reviewMistakes`는 전혀 거르지 않아 복습만으로도 강의가 시작됐다. main(a0b0295) 코드로 오프라인 재현: 콜드 스타트 + 11/27 sync + 11/30 05:23 KST → 새 1개·복습 0개, 또는 새 0·복습 1개 둘 다 `startJob` 호출.
+- **수정**:
+  1. `server/feed.ts`(`selectNewMistakes`): 새 실수는 「직전 강의(date 이전 7일 안 가장 최근, ready 또는 script 있음)의 입력 시각(`inputLatestCreatedAt`, 없으면 `createdAt`) 이후에 만들어졌고 그 강의 `inputNewIds`·`newMistakeIds`에 없는 것」만 쓴다. 직전 강의가 없으면 date 전날 00:00 KST 이후 `createdAt`만, `createdAt`이 없거나 파싱 불가한 실수는 새 실수가 아니다. 첫 생성(start) 분기와 자동 재생성(`shouldAutoRegenerate`의 novel 판정·`maybeAutoRegenerateToday`의 `freshNew`)이 같은 함수를 쓴다. LG-11(길이 때문에 잘려 안 가르친 id)은 진짜 새 실수가 있을 때만 같이 들어간다.
+  2. `server/feed.ts`(`loadPreviousLectureInputs`)·`server.ts`: 직전 강의 입력을 Firestore days 백업(`loadLectureBackup`)에서 비동기로 읽어 `GET /feed/:secret/today(.json)`와 `POST /api/feed/sync` 라우트가 `opts.previousInputs`로 `buildFeedToday`·`maybeAutoRegenerateToday`에 넘긴다(로컬 파일이 있으면 합침, 입력 시각은 더 늦은 쪽). secret·날짜별 1시간 메모리 캐시(성공만, 날짜가 바뀌면 지난 항목 삭제, 동시 호출은 한 번만 읽음)로 폴링마다 Firestore를 7번 읽지 않는다. 읽기가 throw하면 그날 요청은 시작하지 않는다(fail-closed, 기존 `skipStart`와 같은 방식, 실패는 캐시하지 않음). 백업(`sanitizeReadyLectureForBackup`)은 이미 `inputNewIds`·`inputLatestCreatedAt`·`droppedIds`·`createdAt`을 담고 있어 형식 변경이 없다.
+  3. `server/feed.ts`(`buildFeedToday`): 새 실수가 하나도 없으면 시작하지 않고 `today.json`은 `nothing`. 복습 실수는 새 실수가 1개 이상일 때만 함께 넣는다.
+  4. `server/lecture.ts`: `previousLectureInputOf`·`previousLectureInputLocal`을 분리해 로컬 파일·백업 상태에서 같은 방식으로 ids·carryIds·입력 시각을 읽는다(`previousLectureInputNewIds`는 그 위의 얇은 래퍼로 유지).
+- **다른 진입점 판단**: `POST /api/lecture`(앱의 수동 생성)와 「다시 만들기」(`force`)는 사용자가 누른 것이라 규칙 대상이 아니다(무변경). `POST /api/feed/sync`는 강의를 처음 만들지 않고(백업 복원 + 자동 재생성만) 자동 재생성이 같은 규칙을 따르므로, 위 2번대로 `previousInputs`만 넘겼다.
+- **그대로 둔 것**: 강의 `epoch` 펜싱, 리스·일일 상한, delivered(PR-10), 07:30 발송 마감, `segStore`, `bootGate`, QA 격리, `firestore.rules`, `package.json`. 데이터 마이그레이션 없음.
+- **테스트**: `tests/feedNoCall.test.ts` 신규 9건 — (a) 콜드 스타트(로컬 파일 없음) + 며칠 전 sync(직전 강의 백업이 그 id를 입력으로 가짐) → `startJob` 안 부름·`nothing`, (b) 복습만 → `nothing`, (c) 백업 없음: 3일 전 실수 → `nothing`, 어제 KST 저녁 → 시작, (d) 직전 입력 시각 이후 새 실수 1 + 복습 1 → 둘 다 넣고 시작, (d2) 7일 안 가장 최근 백업 사용·`createdAt` 대체, (e) 백업 읽기 throw → 시작 안 함·실패 미캐시, (f) 같은 날 두 번 GET에 `loadLectureBackup` 호출 증가 없음, (g) 자동 재생성이 오래된·날짜 없는 실수로 force 안 함, `selectNewMistakes` 단위(날짜 없음·파싱 불가·LG-11 carry·경계).
+- **고친 기존 테스트**: `tests/feedSchedule.test.ts` 10)(5) 「새 실수 전부 제외 + 복습만 남으면 시작」 → 새 규칙(`startJob` 0회, `nothing`)으로 변경(복습만으로 강의 금지). 같은 파일 4-5)·6)·7)·10) 나머지·12)·13), `lectureForce.test.ts` 7), `lectureGenCost.test.ts` LG-11, `lecturePersist.test.ts`, `lectureFailedScriptBackup.test.ts` 1곳은 기대는 그대로이고 새 실수 fixture에 `createdAt`만 더했다(날짜 없는 실수는 새 실수가 아니므로).
+- **배포**: 서버만(앱·클라이언트 변경 없음).
+- **알려진 한계**: (1) 직전 강의 백업이 7일 안에 없고 앱 sync가 어제 00:00 KST 이후 실수를 가진 경우는 새 실수로 본다(안전 기준). (2) Firestore가 계속 읽히지 않으면 그날 자동 생성은 시작하지 않는다(사용자의 수동 생성은 가능). (3) 입력 시각과 정확히 같은 `createdAt`은 새 실수가 아니다(`>` 비교).
+- **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
+
+---
+
 ### [2026-11-29 KST] P3 정리와 관측 지표 (최종작업지시서 PR-13, 박스 B-03 패치 준비)
 - **배경**: 앞 PR에서 다루지 않은 P3 13건(`PG-13/14/15/17`, `CL-15~19`, `QZ-18/19`, `LG-15`, `DL-14`)을 한 번에 정리한다. 일시중지 트랙이 선택지에 남고, 진도 확인 중 저장이 조용히 사라지고, 코치 안내 시각이 23:00으로 박혀 있고, 재개 핸들이 로그에 통째로 찍히고, 통화 종료 중에도 튜터가 계속 말하고, 실수 삭제와 복기 패치가 따로 나가고, 7일 지난 강의 백업이 계속 쌓이는 문제다. 박스 로그·지표(`DL-12`)는 저장소 밖이라 이 PR과 따로 준비됐다.
 - **수정**:

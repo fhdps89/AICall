@@ -289,7 +289,7 @@ test('same server after INTERRUPTED: the script-only backup does not replace the
 
     const st: FeedSyncState = {
       uid, secret, quizCount: 10,
-      newMistakes: [{ id: 'm1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' }],
+      newMistakes: [{ id: 'm1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', createdAt: '2026-11-26T10:00:00.000Z' }],
       reviewMistakes: [], syncedAt: '2026-11-26T14:00:00.000Z',
     };
     let restored = 0;

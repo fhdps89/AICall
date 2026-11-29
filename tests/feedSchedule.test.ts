@@ -139,8 +139,8 @@ test('4-5) shouldAutoRegenerate decision table rows 1-7 and loop guard', () => {
   const stNovel = feedState(uid, {
     syncedAt: '2026-11-24T01:00:00.000Z',
     newMistakes: [
-      { id: 'm1', myPhrase: 'a', naturalPhrase: 'b' },
-      { id: 'm2', myPhrase: 'c', naturalPhrase: 'd' },
+      { id: 'm1', myPhrase: 'a', naturalPhrase: 'b', createdAt: '2026-11-24T00:10:00.000Z' },
+      { id: 'm2', myPhrase: 'c', naturalPhrase: 'd', createdAt: '2026-11-24T00:10:00.000Z' },
     ],
   });
   const ready = lectureState(uid, date, { createdAt: '2026-11-24T00:30:00.000Z' });
@@ -202,8 +202,8 @@ test('6) maybeAutoRegenerateToday calls startJob with force:true exactly once ov
     const st = feedState(uid, {
       syncedAt: '2026-11-24T01:00:00.000Z',
       newMistakes: [
-        { id: 'm1', myPhrase: 'a', naturalPhrase: 'b' },
-        { id: 'm2', myPhrase: 'c', naturalPhrase: 'd' },
+        { id: 'm1', myPhrase: 'a', naturalPhrase: 'b', createdAt: '2026-11-24T00:10:00.000Z' },
+        { id: 'm2', myPhrase: 'c', naturalPhrase: 'd', createdAt: '2026-11-24T00:10:00.000Z' },
       ],
     });
     const stubStart = (_ai: GoogleGenAI, u: string, d: string, _n: any, _r: any, opts: any) => {
@@ -235,7 +235,10 @@ test('7) buildFeedToday returns status:failed + diagnostic fields for failed lec
   const before5 = Date.parse('2026-11-28T19:30:00.000Z'); // 04:30 KST
   const after5 = Date.parse('2026-11-28T21:15:00.000Z'); // 06:15 KST
   const dir = path.join(DATA_DIR, 'lectures', uid);
-  const st = feedState(uid);
+  // PR-14: a start needs a mistake made after the cut-off (no previous lecture here: yesterday 00:00 KST).
+  const st = feedState(uid, {
+    newMistakes: [{ id: 'm1', myPhrase: 'I go', naturalPhrase: 'I went', createdAt: '2026-11-28T10:00:00.000Z' }],
+  });
   const prevCap = process.env.LECTURE_DAILY_GEN_CAP;
   delete process.env.LECTURE_DAILY_GEN_CAP;
 
@@ -579,7 +582,7 @@ test('9) buildFeedToday matches shared contract fixtures under tests/fixtures/fe
   }
 });
 
-test('10) buildFeedToday excludes previous ready inputNewIds on new start, handles partial overlap, failed prev, missing dir, review-only, and autoRegenerate:false', () => {
+test('10) buildFeedToday excludes previous ready inputNewIds on new start, handles partial overlap, failed prev, missing dir, review-only (no start since PR-14), and autoRegenerate:false', () => {
   const after5 = Date.parse('2026-11-24T20:01:00.000Z'); // 2026-11-25 05:01 KST
   const date = '2026-11-25';
   const prevDate = '2026-11-24';
@@ -597,8 +600,8 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
       );
       const st = feedState(uid, {
         newMistakes: [
-          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' },
-          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2' },
+          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' },
+          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2', createdAt: '2026-11-24T10:00:00.000Z' },
         ],
         reviewMistakes: [],
       });
@@ -630,8 +633,8 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
       );
       const st = feedState(uid, {
         newMistakes: [
-          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' },
-          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2' },
+          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' },
+          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2', createdAt: '2026-11-24T10:00:00.000Z' },
         ],
         reviewMistakes: [],
       });
@@ -665,7 +668,7 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
         JSON.stringify(lectureState(uid, prevDate, { status: 'failed', error: 'GENERATION_FAILED', inputNewIds: ['m1'] }))
       );
       const st = feedState(uid, {
-        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' }],
+        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' }],
         reviewMistakes: [],
       });
       const out = buildFeedToday(ai, st, 'https://example.test', {
@@ -694,7 +697,7 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
     try {
       cleanup(uid);
       const st = feedState(uid, {
-        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' }],
+        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' }],
         reviewMistakes: [],
       });
       const out = buildFeedToday(ai, st, 'https://example.test', {
@@ -715,12 +718,11 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
     }
   }
 
-  // (5) All newMistakes excluded, but reviewMistakes remain -> job still starts with empty freshNew
+  // (5) All newMistakes excluded, reviewMistakes remain -> NO start (PR-14: review items alone never start a lecture)
   {
     const uid = uidFor('prev_review_only');
     const dir = path.join(DATA_DIR, 'lectures', uid);
-    let receivedNew: LectureMistakeInput[] = [];
-    let receivedReview: LectureMistakeInput[] = [];
+    let starts = 0;
     try {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(
@@ -728,24 +730,19 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
         JSON.stringify(lectureState(uid, prevDate, { status: 'ready', inputNewIds: ['m1'] }))
       );
       const st = feedState(uid, {
-        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' }],
+        newMistakes: [{ id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' }],
         reviewMistakes: [{ id: 'r1', myPhrase: 'ra', naturalPhrase: 'rb' }],
       });
       const out = buildFeedToday(ai, st, 'https://example.test', {
         date,
         now: after5,
-        startJob: (_ai, u, d, newList, reviewList) => {
-          receivedNew = newList;
-          receivedReview = reviewList;
-          return lectureState(u, d, { status: 'generating' });
+        startJob: () => {
+          starts += 1;
+          throw new Error('should not start from review mistakes alone');
         },
       });
-      assert.equal(out.status, 'generating');
-      assert.deepEqual(receivedNew, []);
-      assert.deepEqual(
-        receivedReview.map((m) => m.id),
-        ['r1']
-      );
+      assert.equal(starts, 0);
+      assert.equal(out.status, 'nothing');
     } finally {
       cleanup(uid);
     }
@@ -766,8 +763,8 @@ test('10) buildFeedToday excludes previous ready inputNewIds on new start, handl
         autoRegenerate: false,
         syncedAt: '2026-11-24T12:00:00.000Z', // 21:00 KST previous evening
         newMistakes: [
-          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' },
-          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2' },
+          { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-24T10:00:00.000Z' },
+          { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2', createdAt: '2026-11-24T10:00:00.000Z' },
         ],
         reviewMistakes: [],
       });
@@ -877,8 +874,8 @@ test('12) shouldAutoRegenerate and maybeAutoRegenerateToday exclude previous rea
     fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(todayLecture));
 
     const p1 = { id: 'p1', myPhrase: 'prev a', naturalPhrase: 'prev b' };
-    const n1 = { id: 'n1', myPhrase: 'today a', naturalPhrase: 'today b' };
-    const n2 = { id: 'n2', myPhrase: 'fresh a', naturalPhrase: 'fresh b' };
+    const n1 = { id: 'n1', myPhrase: 'today a', naturalPhrase: 'today b', createdAt: '2026-11-24T20:00:00.000Z' };
+    const n2 = { id: 'n2', myPhrase: 'fresh a', naturalPhrase: 'fresh b', createdAt: '2026-11-24T20:00:00.000Z' };
 
     // Sync newer than today's lecture, but only has yesterday's p1 and today's n1 -> no regen
     const stOnlyPrevAndCurrent = feedState(uid, {
@@ -1015,7 +1012,7 @@ test('13) POST delivered records deliveredAt/tgMessageId, repeats are idempotent
     const lecture = readLectureState(uid, DELIVERED_TODAY)!;
     const st = feedState(uid, {
       syncedAt: '2026-11-28T21:50:00.000Z',
-      newMistakes: [{ id: 'novel', myPhrase: 'a', naturalPhrase: 'b' }],
+      newMistakes: [{ id: 'novel', myPhrase: 'a', naturalPhrase: 'b', createdAt: '2026-11-28T12:00:00.000Z' }],
     });
     assert.equal(shouldAutoRegenerate(lecture, st, Date.parse('2026-11-28T21:55:00.000Z')), false);
     assert.equal(shouldAutoRegenerate({ ...lecture, deliveredAt: undefined }, st, Date.parse('2026-11-28T21:55:00.000Z')), true);

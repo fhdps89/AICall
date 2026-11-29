@@ -330,8 +330,8 @@ test('7) shouldAutoRegenerate enforces 07:30 KST delivery cutoff, deliveredAt lo
     secret: 'c'.repeat(48),
     quizCount: 1,
     newMistakes: [
-      { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' },
-      { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2' },
+      { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1', createdAt: '2026-11-23T20:30:00.000Z' },
+      { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2', createdAt: '2026-11-23T20:30:00.000Z' },
     ],
     reviewMistakes: [],
     syncedAt: '2026-11-23T22:00:00.000Z', // 07:00 KST
