@@ -4,6 +4,22 @@
 
 ---
 
+### [2026-11-29 KST] 통화 중계 상류 종료 복구, 대명사 복창 오교정 차단, 퀴즈 리셋 해소 (최종작업지시서 PR-04)
+- **배경**: ① 서버 중계 경로(`/api/gemini/live`)에서 상류 Live 세션이 `onerror`/`onclose`로 끊길 때 `clientWs`를 닫지 않아 화면은「연결됨」인데 튜터 응답이 멈추는 장애(`CL-01`), ② 교정 메모(`isRecastMatch`)가 1·2인칭 대명사 치환(`I`→`you` 등)만 있는 튜터 복창을 오교정으로 등록하는 문제(`CL-04`), ③ `HomeScreen` 백그라운드 갱신마다 `reviewCardView`가 새 배열을 만들어 `QuizModal`이 진행 중 1번 문항으로 초기화되는 문제(`QZ-01`), ④ `/api/quiz/meaning-ko` 입력 상한 부재 및 `meaningMap` stale closure 덮어쓰기(`NEW-04`)를 해소한다.
+- **수정**:
+  - `server.ts` & `server/liveConfig.ts`(`closeClientOnUpstreamEnd`): 상류 Live 세션이 성립된 뒤 `onerror`/`onclose`가 발생하면 `liveSession = null`로 초기화하고 `clientWs`가 열려 있을 때만 `close(4001, 'upstream_closed')`를 1회 호출(이중 close·예외 방지, `CL-01`).
+  - `server.ts` & `server/liveConfig.ts`(`isActiveUpstreamAttempt`, `finishUpstreamAttempt`): 상류 연결 시도마다 증가하는 `attemptId`를 `createLiveCallbacks(attemptId)`에 바인딩하고 세션이 성립된 시도를 `activeAttemptId`로 지정해, 타임아웃 뒤 늦게 닫힌 이전 시도의 `onmessage`/`onerror`/`onclose`가 새 활성 세션과 클라이언트 WS(4001)를 끊지 않도록 무시(독립 심사 결함 수정, `tests/liveConfig.test.ts`).
+  - `src/services/providers/geminiLiveProvider.ts`: proxy 메시지 분기에 `msg.type === "error" || msg.type === "sessionClosed"` 시 `this.handleDisconnect(msg.type)` 호출을 추가하고, close code `4001` 포함 `onclose`가 세대 검사(`connectionGeneration`/`socketGeneration`)를 유지한 채 기존 재연결 경로를 타도록 연결(`CL-01`).
+  - `src/services/call/correctionMemo.ts`: `isRecastMatch`와 `extractRecastBySimilarity`에서 비교 전 1·2인칭 대명사(`i↔you`, `my↔your`, `me↔you`, `mine↔yours`, `myself↔yourself`, `am↔are`)를 정규화해 대명사 치환뿐인 복창은 echo(교정 아님)로 제외하고 실제 동사 시제 등의 교정은 그대로 유지(`CL-04`).
+  - `src/ui/home/HomeScreen.tsx` & `src/ui/quiz/QuizModal.tsx`: `HomeScreen`의 `reviewCardView(mistakeState, today)`를 `useMemo`로 감싸고, `QuizModal`은 최신 `dueMistakes`를 `dueMistakesRef`에 보관하며 초기화 `useEffect`를 `[isOpen]`(`false→true`)에만 실행해 열려 있는 동안 `dueMistakes` 참조 변경 시 큐가 초기화되지 않도록 수정(`QZ-01`). `fetchMissingMeanings`의 `setMeaningMap`은 `(prev) => ({ ...prev, ...added })` 함수형 업데이터로 변경(`NEW-04`).
+  - `server.ts` & `server/quizMeaning.ts`: `/api/quiz/meaning-ko`에 `normalizeMeaningKoItems`를 도입해 배열 아님/빈 배열/20개 초과 시 400으로 거부하고 `id`·`naturalPhrase`·`reason` 문자열 필드를 200자로 절단(`NEW-04`).
+- **그대로 둔 것**: `geminiLiveProvider.ts`의 `connectionGeneration`/`socketGeneration`·직렬 `messageQueue`, `liveWire.ts` 송신 전 검증·URL 쿼리 마스킹, `bootGate.ts`, `lessonPace.ts`, QA 격리, `/api/quiz/meaning-ko` 정상 응답 형식, `correctionMemo.ts` 기존 따옴표/단서 추출 규칙.
+- **테스트**: `tests/correctionMemo.test.ts`(대명사 복창 `[]` 및 `my/your`·`me/you`·`am/are`·`mine/yours`·`myself/yourself` echo 무시 + 실제 시제 교정 유지 1개), `tests/server.test.ts`(`normalizeMeaningKoItems` 21개 거부·20개 허용·201자→200자 절단·비배열 거부 및 `handleQuizMeaningKo` 400 응답 2개), `tests/liveConfig.test.ts`(`closeClientOnUpstreamEnd` open→4001 1회·closed/disconnected 미호출 1개, `isActiveUpstreamAttempt` 경계·늦은 시도 콜백 무시 2개), `tests/liveMessage.test.ts`(proxy `error`/`sessionClosed`/4001 재연결 및 옛 세대 프레임 무시 1개), `tests/homeReviewCardWiring.test.ts`(`HomeScreen` `useMemo` 및 `QuizModal` `[isOpen]`·`dueMistakesRef`·함수형 `setMeaningMap` 배선 1개).
+- **고친 기존 테스트**: 없음.
+- **사용 모델**: 구현 agy gemini-4-hydrogen-high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
+
+---
+
 ### [2026-11-29 KST] 아침 복습강의: 일일 상한·락·쿨다운 재설계 (복습강의 근본 원인 분석 권고 3)
 - **배경**: 11/26은 일시적인 `STEP_TIMEOUT` 두 번이 `LECTURE_DAILY_GEN_CAP`(2회)을 다 써서 그날 강의가 끝내 안 만들어졌고, 11/27은 재배포로 죽은 서버의 31분 리스가 새 서버를 막았고, 11/29는 `STEP_TIMEOUT` 한 번 뒤 30분을 기다렸다. 일시 실패가 하루 장애가 되는 구조였다. 찬식님이 권고 3을 승인했다(11/29 12:33 KST).
 - **수정**: ① 상한은 대본 생성(`job`)만 센다. 대본을 재사용하는 음성 다시 만들기(`rebuild`)는 `rebuildCount`(하루 8회)로 따로 세고, `startLectureJob`의 위임 재시도도 rebuild로 조회한다. ② 비용 보호막으로 하루 과금 호출 합계(`callCount`)가 상한×40이면 종류와 무관하게 막는다. ③ 쿨다운 사다리: 일시 오류 30초 → 5분 → 30분, 분당 429는 1~5분, 일 한도·인증·잘못된 요청은 6시간 그대로. ④ 리스 하트비트(60초)와 150초 정지 시 인수, 인수당한 잡은 스스로 중단(펜싱, 없는 리스는 되살리지 않음). 시간 초과(`STEP_TIMEOUT`)·무음성(`NO_AUDIO`)으로 끝난 TTS 조각은 과금 여부를 몰라 시도 횟수(1~4)만큼 세어 재생성 반복이 상한을 우회하지 못하게 함. Firestore 리스를 직접 얻은 슬롯은 리스가 사라지면 `lost`로 보고 늦은 release도 환불·호출 수만 반영(독립 심사 지적 수정). ⑤ `peekGenGate`의 리스 스킵 기억은 30초 뒤 재확인하고, 리스에 막힌 작업이 `audioRetryAfter`에 쓰는 시각도 `min(리스 만료, 지금+30초)`. ⑥ `diag.json`에 `dailyRebuildCount`·`dailyCallCount`.

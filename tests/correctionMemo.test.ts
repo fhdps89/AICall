@@ -265,3 +265,44 @@ test("appendMemoToSystemPrompt adds a replaceable block and leaves the prompt al
   assert.equal(twice.split("[Call corrections this session]").length, 2);
   assert.match(twice, /"I go" -> "I went"/);
 });
+
+test("CL-04: 1st/2nd person pronoun echoes are ignored while real corrections still register", () => {
+  // i <-> you echo with greeting prefix
+  assert.deepEqual(
+    extractCorrections("I went to the park yesterday.", "Oh nice, so you went to the park yesterday."),
+    [],
+  );
+  // my <-> your
+  assert.deepEqual(
+    extractCorrections("My friend helped me finish the report.", "Oh, your friend helped you finish the report."),
+    [],
+  );
+  // me <-> you
+  assert.deepEqual(
+    extractCorrections("She told me about the meeting.", "She told you about the meeting."),
+    [],
+  );
+  // am <-> are
+  assert.deepEqual(
+    extractCorrections("I am really excited about the trip.", "Oh, you are really excited about the trip."),
+    [],
+  );
+  // mine <-> yours, myself <-> yourself
+  assert.deepEqual(
+    extractCorrections("That red notebook is mine.", "Oh, that red notebook is yours."),
+    [],
+  );
+  assert.deepEqual(
+    extractCorrections("I fixed the computer myself.", "You fixed the computer yourself."),
+    [],
+  );
+
+  // Real verb-tense correction despite pronoun shift must still be caught
+  const real = extractCorrections(
+    "I go to the park yesterday.",
+    "Oh, so you went to the park yesterday.",
+  );
+  assert.equal(real.length, 1);
+  assert.equal(real[0].myPhrase, "I go to the park yesterday.");
+  assert.match(real[0].naturalPhrase, /went to the park yesterday/i);
+});

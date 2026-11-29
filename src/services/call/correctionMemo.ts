@@ -176,21 +176,36 @@ function isContiguousSubsequence(small: string[], large: string[]): boolean {
   return false;
 }
 
+const RECAST_PRONOUN_MAP: Record<string, string> = {
+  i: "you",
+  me: "you",
+  my: "your",
+  mine: "yours",
+  myself: "yourself",
+  am: "are",
+};
+
+function normalizeRecastTokens(tokens: string[]): string[] {
+  return tokens.map((t) => RECAST_PRONOUN_MAP[t] ?? t);
+}
+
 /** True when the tutor span is a recast of the learner line, not an echo. */
 export function isRecastMatch(userText: string, candidate: string): boolean {
   const userTokens = tokenizePhrase(userText);
   const candTokens = tokenizePhrase(candidate);
   if (userTokens.length < RECAST_MIN_TOKENS || candTokens.length < RECAST_MIN_TOKENS) return false;
-  if (candTokens.length === userTokens.length && candTokens.every((t, i) => t === userTokens[i])) return false;
+  const normUser = normalizeRecastTokens(userTokens);
+  const normCand = normalizeRecastTokens(candTokens);
+  if (normCand.length === normUser.length && normCand.every((t, i) => t === normUser[i])) return false;
   if (normalizePhrase(candidate) === normalizePhrase(userText)) return false;
   // A truncated copy of the same learner line (e.g. dropping "yesterday") is not a recast.
-  if (isContiguousSubsequence(candTokens, userTokens)) return false;
+  if (isContiguousSubsequence(normCand, normUser)) return false;
   // Same line with a word stuck on the front or back is still an echo, not a recast.
-  if (isContiguousSubsequence(userTokens, candTokens)) return false;
-  const tok = tokenSimilarity(userTokens, candTokens);
+  if (isContiguousSubsequence(normUser, normCand)) return false;
+  const tok = tokenSimilarity(normUser, normCand);
   if (tok >= RECAST_MIN_SIMILARITY) return true;
   // Morphology like have/has, brother/brothers can sit just under 0.6 on short lines.
-  return tok >= 0.5 && charSimilarity(userText, candidate) >= 0.8;
+  return tok >= 0.5 && charSimilarity(normUser.join(" "), normCand.join(" ")) >= 0.8;
 }
 
 export function splitTutorSentences(text: string): string[] {
@@ -262,21 +277,26 @@ export function extractRecastBySimilarity(userText: string, tutorText: string): 
   const tutor = (tutorText || "").trim();
   const userTokens = tokenizePhrase(user);
   if (userTokens.length < RECAST_MIN_TOKENS || !tutor) return [];
+  const normUserTokens = normalizeRecastTokens(userTokens);
 
   const candidates: { phrase: string; score: number }[] = [];
 
   const consider = (phrase: string, asQuestion: boolean): void => {
     if (asQuestion) return;
     if (!isRecastMatch(user, phrase)) return;
-    candidates.push({ phrase: phrase.trim(), score: tokenSimilarity(userTokens, tokenizePhrase(phrase)) });
+    candidates.push({
+      phrase: phrase.trim(),
+      score: tokenSimilarity(normUserTokens, normalizeRecastTokens(tokenizePhrase(phrase))),
+    });
   };
 
   const considerWindows = (span: string): void => {
     const spanTokens = tokenizePhrase(span);
     if (spanTokens.length < RECAST_MIN_TOKENS) return;
-    if (spanTokens.length === userTokens.length && spanTokens.every((t, i) => t === userTokens[i])) return;
+    const normSpanTokens = normalizeRecastTokens(spanTokens);
+    if (normSpanTokens.length === normUserTokens.length && normSpanTokens.every((t, i) => t === normUserTokens[i])) return;
     // Unpunctuated "echo + more words": do not slide a window off the original line.
-    if (isContiguousSubsequence(userTokens, spanTokens)) return;
+    if (isContiguousSubsequence(normUserTokens, normSpanTokens)) return;
     const minW = Math.max(RECAST_MIN_TOKENS, userTokens.length - 2);
     const maxW = Math.min(spanTokens.length, userTokens.length + 3);
     for (let w = minW; w <= maxW; w++) {
@@ -284,7 +304,7 @@ export function extractRecastBySimilarity(userText: string, tutorText: string): 
         const window = spanTokens.slice(i, i + w);
         const phrase = window.join(" ");
         if (!isRecastMatch(user, phrase)) continue;
-        candidates.push({ phrase, score: tokenSimilarity(userTokens, window) });
+        candidates.push({ phrase, score: tokenSimilarity(normUserTokens, normalizeRecastTokens(window)) });
       }
     }
   };
