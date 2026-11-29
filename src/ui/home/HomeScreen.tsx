@@ -118,6 +118,8 @@ interface HomeScreenProps {
   onRetryGoalsSync?: () => void;
   /** Profile time zone (IANA) for the weekday routine and the "today's track" override; default Asia/Seoul (PG-10). */
   timeZone?: string;
+  /** False until the profile (and so its timeZone) has been read; the day override is not pruned before that. */
+  timeZoneReady?: boolean;
 }
 
 const EMPTY_MISTAKES: MistakeData[] = [];
@@ -143,6 +145,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   goalsSyncFailed = false,
   onRetryGoalsSync,
   timeZone,
+  timeZoneReady = true,
 }) => {
   const devMode = useDevMode();
   const [selectedPromptGoal, setSelectedPromptGoal] = useState<GoalData | null>(null);
@@ -346,11 +349,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [showMore, setShowMore] = useState<boolean>(false);
   const [overrideGoalId, setOverrideGoalId] = useState<string | null>(() => {
     try {
-      return loadDailyOverride(window.localStorage, user.uid, Date.now(), undefined, timeZone);
+      return loadDailyOverride(window.localStorage, user.uid, Date.now(), undefined, timeZone, !timeZoneReady);
     } catch {
       return null;
     }
   });
+  // PG-10: re-read the day's choice when the profile's zone arrives or changes (the screen is not remounted).
+  useEffect(() => {
+    try {
+      setOverrideGoalId(loadDailyOverride(window.localStorage, user.uid, Date.now(), undefined, timeZone, !timeZoneReady));
+    } catch {
+      // localStorage 접근 실패 시 그대로 둔다.
+    }
+  }, [user.uid, timeZone, timeZoneReady]);
   const chooseOverrideGoal = (goalId: string | null) => {
     setOverrideGoalId(goalId);
     try {
