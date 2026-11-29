@@ -25,6 +25,7 @@ import {
   lectureGenDiag,
   lectureInputIdSet,
   peekLectureGenGate,
+  previousLectureInputNewIds,
   LECTURE_AUDIO_MISSING,
 } from './lecture.ts';
 import type { LectureMistakeInput, LectureState, LectureSynthesizeFn } from './lecture.ts';
@@ -51,9 +52,27 @@ import { setUserKeyFromFeed } from './userKey.ts';
 const FEED_FILE = path.join(DATA_DIR, 'feed.json');
 const FAILED_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
 export const FEED_START_HOUR_KST = 5;
+export const FEED_DELIVERY_CUTOFF_MIN = 7 * 60 + 30;
+
+export function feedDeliveryCutoffMin(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env?.FEED_DELIVERY_CUTOFF_MIN;
+  if (typeof raw !== 'string') return FEED_DELIVERY_CUTOFF_MIN;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return FEED_DELIVERY_CUTOFF_MIN;
+  const n = Number(trimmed);
+  return Number.isInteger(n) && n >= 0 && n <= 1439 ? n : FEED_DELIVERY_CUTOFF_MIN;
+}
 
 export function isBeforeFeedStartKst(now = Date.now()): boolean {
   return new Date(now + 9 * 3600e3).getUTCHours() < FEED_START_HOUR_KST;
+}
+
+export function isAfterFeedDeliveryCutoffKst(now: Date | number = Date.now()): boolean {
+  const ms = now instanceof Date ? now.getTime() : now;
+  if (!Number.isFinite(ms)) return false;
+  const kst = new Date(ms + 9 * 3600e3);
+  const minOfDay = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+  return minOfDay >= feedDeliveryCutoffMin();
 }
 
 export interface FeedSyncState {
@@ -299,19 +318,33 @@ export function feedOnFailed(st: FeedSyncState) {
   };
 }
 
+function filterFreshNewMistakes(
+  uid: string,
+  date: string | undefined,
+  newMistakes: LectureMistakeInput[] | undefined
+): LectureMistakeInput[] {
+  const list = newMistakes || [];
+  if (!date || list.length === 0) return list;
+  const prevNewIds = previousLectureInputNewIds(uid, date);
+  return prevNewIds.size > 0 ? list.filter((m) => !prevNewIds.has(m.id)) : list;
+}
+
 export function shouldAutoRegenerate(
   lecture: LectureState | null,
   st: FeedSyncState,
   now = Date.now()
 ): boolean {
   if (isBeforeFeedStartKst(now)) return false;
+  if (isAfterFeedDeliveryCutoffKst(now)) return false;
   if (st.autoRegenerate === false) return false;
   if (!lecture || (lecture.status !== 'ready' && lecture.status !== 'generating')) return false;
+  if (lecture.deliveredAt) return false;
   const syncedMs = Date.parse(st.syncedAt || '');
   const createdMs = Date.parse(lecture.createdAt || '');
   if (!Number.isFinite(syncedMs) || !Number.isFinite(createdMs) || syncedMs <= createdMs) return false;
   const inputs = lectureInputIdSet(lecture);
-  const novel = (st.newMistakes || []).filter((m) => !inputs.has(m.id));
+  const freshNew = filterFreshNewMistakes(st.uid, lecture.date, st.newMistakes);
+  const novel = freshNew.filter((m) => !inputs.has(m.id));
   return novel.length > 0;
 }
 
@@ -331,9 +364,11 @@ export function maybeAutoRegenerateToday(
   const lecture = readLectureState(st.uid, date, now);
   if (!lecture || lecture.status === 'generating' || lectureRebuildInFlight(st.uid, date)) return false;
   if (!shouldAutoRegenerate(lecture, st, now)) return false;
+  const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
+  if (freshNew.length === 0) return false;
   const startJob = opts.startJob || startLectureJob;
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
-  startJob(ai, st.uid, date, st.newMistakes, st.reviewMistakes, {
+  startJob(ai, st.uid, date, freshNew, st.reviewMistakes, {
     force: true,
     onReady: feedOnReady(st),
     onFailed: feedOnFailed(st),
@@ -592,7 +627,6 @@ export function buildFeedToday(
   const date = opts.date || kstToday();
   const now = opts.now ?? Date.now();
   let lecture = readLectureState(st.uid, date, now);
-  const hasCandidates = st.newMistakes.length + st.reviewMistakes.length > 0;
   // Retry a failed lecture at most once per FAILED_RETRY_COOLDOWN_MS, so a feed that is
   // polled repeatedly does not restart a costly, failing generation on every request.
   const retryAfterMs = lecture?.audioRetryAfter ? Date.parse(lecture.audioRetryAfter) : NaN;
@@ -608,14 +642,18 @@ export function buildFeedToday(
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
   const beforeStart = isBeforeFeedStartKst(now);
 
-  if (!opts.skipStart && !beforeStart && (!lecture || failedLongAgo || interrupted) && hasCandidates && ai) {
-    lecture = startJob(ai, st.uid, date, st.newMistakes, st.reviewMistakes, {
-      onReady: feedOnReady(st),
-      onFailed: feedOnFailed(st),
-      genRemote,
-      segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
-      now,
-    });
+  if (!opts.skipStart && !beforeStart && (!lecture || failedLongAgo || interrupted) && ai) {
+    const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
+    const hasCandidates = freshNew.length + st.reviewMistakes.length > 0;
+    if (hasCandidates) {
+      lecture = startJob(ai, st.uid, date, freshNew, st.reviewMistakes, {
+        onReady: feedOnReady(st),
+        onFailed: feedOnFailed(st),
+        genRemote,
+        segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
+        now,
+      });
+    }
   } else if (!opts.skipStart && ai) {
     let regenState: LectureState | undefined;
     const regen = maybeAutoRegenerateToday(ai, st, date, {

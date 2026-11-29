@@ -106,6 +106,8 @@ export const LECTURE_TTS_FLEX_SLOW_MS = 15_000;
 export const LECTURE_TTS_FLEX_COOLDOWN_MS = 30 * 60 * 1000;
 export const LECTURE_AUDIO_REBUILD_TIMEOUT_MS = 30 * 60 * 1000;
 export const LECTURE_AUDIO_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
+export const PREVIOUS_LECTURE_LOOKBACK_DAYS = 7;
+const LECTURE_STATE_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 
 let lectureTtsFlexDisabledUntil = 0;
 
@@ -147,6 +149,62 @@ export function peekLectureGenGate(
 ): GenSkip | null {
   safeDate(date);
   return peekGenGate(userDirNoMkdir(uid), date, now, opts);
+}
+
+/**
+ * Read-only: finds the most recent `status === 'ready'` lecture state file for `uid`
+ * strictly before `date` (within PREVIOUS_LECTURE_LOOKBACK_DAYS days) and returns the
+ * union of its `inputNewIds` and `newMistakeIds`. Never creates directories.
+ */
+export function previousLectureInputNewIds(uid: string, date: string): Set<string> {
+  safeDate(date);
+  const dir = userDirNoMkdir(uid);
+  if (!fs.existsSync(dir)) return new Set();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return new Set();
+  }
+  const [y, m, d] = date.split('-').map(Number);
+  const minDate = new Date(Date.UTC(y, m - 1, d) - PREVIOUS_LECTURE_LOOKBACK_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+
+  const candidates: Array<{ fileDate: string; name: string }> = [];
+  for (const name of entries) {
+    const match = LECTURE_STATE_FILE_RE.exec(name);
+    if (!match) continue;
+    const fileDate = match[1];
+    if (fileDate >= date || fileDate < minDate) continue;
+    candidates.push({ fileDate, name });
+  }
+  candidates.sort((a, b) => (a.fileDate < b.fileDate ? 1 : a.fileDate > b.fileDate ? -1 : 0));
+
+  for (const { name } of candidates) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf-8'));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object') continue;
+    const st = parsed as Partial<LectureState>;
+    if (st.uid !== uid || st.status !== 'ready') continue;
+    const ids = new Set<string>();
+    if (Array.isArray(st.inputNewIds)) {
+      for (const id of st.inputNewIds) {
+        if (typeof id === 'string' && id) ids.add(id);
+      }
+    }
+    if (Array.isArray(st.newMistakeIds)) {
+      for (const id of st.newMistakeIds) {
+        if (typeof id === 'string' && id) ids.add(id);
+      }
+    }
+    return ids;
+  }
+  return new Set();
 }
 
 export function lectureInputIdSet(lecture: LectureState): Set<string> {
@@ -279,6 +337,7 @@ export interface LectureState {
   audioBackup?: AudioBackupResult;
   audioProgress?: { completed: number; total: number };
   error?: string;
+  deliveredAt?: string;
   createdAt: string;
   updatedAt: string;
 }
