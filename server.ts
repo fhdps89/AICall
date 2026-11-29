@@ -9,6 +9,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { requireAuth, verifyFirebaseIdToken, setAfterAuthHook } from './server/auth.ts';
 import { ensureUserGeminiKey, getUserSuppliedKey } from './server/userKey.ts';
 import { saveFeedBackup, deleteFeedBackup, persistLectureBackups, saveLectureFailureBackup, createFeedGenRemote } from './server/feedStore.ts';
+import { getFeedSegStore } from './server/lectureSegStore.ts';
 import { geminiLimit, clusterLimit, checkLiveSessionStart } from './server/rateLimit.ts';
 import { DATA_DIR, startLectureJob, startLectureAudioRebuild, readLectureState, lectureAudioPath, lectureHasLocalScript, lectureStatusPayload, recordLectureBackupResult, kstToday, LECTURE_AUDIO_MISSING, LECTURE_AUDIO_SCRIPT_MISSING, LECTURE_AUDIO_REBUILD_TIMED_OUT, LECTURE_GEN_SKIPPED } from './server/lecture.ts';
 import type { LectureState } from './server/lecture.ts';
@@ -1300,6 +1301,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
       force: isForce,
       ignoreCooldown: isForce,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
+      segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s: LectureState, isCurrent: () => boolean) => {
         const f = feedForUid(uid);
         if (!f) return;
@@ -1427,6 +1429,7 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, 
     const state = startLectureAudioRebuild(ai, uid, day, payload, {
       ignoreCooldown: true,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
+      segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s, isCurrent) => {
         const f = feedForUid(uid);
         if (!f) return;

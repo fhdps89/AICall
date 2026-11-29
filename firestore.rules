@@ -42,6 +42,20 @@ service cloud.firestore {
           allow delete: if isSingleAllowedUser(get(/databases/$(database)/documents/feeds/$(feedId)).data.uid);
         }
       }
+
+      // 강의 TTS 조각 백업(server/lectureSegStore.ts): 서버가 로그인 없이 씀. 조각은 피드 비밀값으로 암호화.
+      // 경로에 날짜가 없고 슬롯(0~63)×파트(0~7)만 있어 매일 같은 문서를 덮어쓰므로 용량이 늘지 않는다.
+      // 서버는 지우지 않고, 소유자만 지울 수 있다.
+      match /seg/{sid} {
+        allow get: if true;
+        allow create, update: if sid.matches('^([0-9]|[1-5][0-9]|6[0-3])_[0-7]$')
+          && exists(/databases/$(database)/documents/feeds/$(feedId))
+          && request.resource.data.keys().hasOnly(['data', 'n', 'updatedAt'])
+          && request.resource.data.data is string && request.resource.data.data.size() <= 800000
+          && request.resource.data.n is int && request.resource.data.n >= 1 && request.resource.data.n <= 8
+          && request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40;
+        allow delete: if isSingleAllowedUser(get(/databases/$(database)/documents/feeds/$(feedId)).data.uid);
+      }
     }
 
     // User profile and subcollections

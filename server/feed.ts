@@ -28,6 +28,7 @@ import {
 } from './lecture.ts';
 import type { LectureMistakeInput, LectureState, LectureSynthesizeFn } from './lecture.ts';
 import type { GenRemote, GenSkipReason } from './lectureGenGuard.ts';
+import { getFeedSegStore, type LectureSegStore } from './lectureSegStore.ts';
 import { safeEqual } from './auth.ts';
 import {
   createFeedGenRemote,
@@ -257,7 +258,12 @@ export function maybeAutoRegenerateToday(
   ai: GoogleGenAI | null,
   st: FeedSyncState,
   date: string,
-  opts: { now?: number; startJob?: typeof startLectureJob; genRemote?: GenRemote | null } = {}
+  opts: {
+    now?: number;
+    startJob?: typeof startLectureJob;
+    genRemote?: GenRemote | null;
+    segStore?: LectureSegStore | null;
+  } = {}
 ): boolean {
   if (!ai) return false;
   const now = opts.now ?? Date.now();
@@ -271,6 +277,7 @@ export function maybeAutoRegenerateToday(
     onReady: feedOnReady(st),
     onFailed: feedOnFailed(st),
     genRemote,
+    segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
   });
   return true;
 }
@@ -281,6 +288,7 @@ export interface EnsureTodayLectureDeps {
   restoreLecture?: typeof restoreReadyLecture;
   synthesizeFn?: LectureSynthesizeFn;
   genRemote?: GenRemote | null;
+  segStore?: LectureSegStore | null;
   now?: number;
 }
 
@@ -447,6 +455,7 @@ async function ensureTodayLectureOnce(
     onFailed: feedOnFailed(st),
     now,
     genRemote,
+    segStore: deps.segStore !== undefined ? deps.segStore : getFeedSegStore(st.secret),
     ...(pointersConfirmedMissing ? { clearAudioBackupPointers: true } : {}),
   });
 }
@@ -483,6 +492,7 @@ export interface BuildFeedTodayOpts {
   skipStart?: boolean;
   startJob?: typeof startLectureJob;
   genRemote?: GenRemote | null;
+  segStore?: LectureSegStore | null;
   now?: number;
 }
 
@@ -516,6 +526,7 @@ export function buildFeedToday(
       onReady: feedOnReady(st),
       onFailed: feedOnFailed(st),
       genRemote,
+      segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
       now,
     });
   } else if (!opts.skipStart && ai) {
