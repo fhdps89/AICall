@@ -19,6 +19,9 @@ import {
   markSessionPendingReview,
   markSessionUsageRecorded,
   checkAndMarkInterruptedSessions,
+  advanceGoalAfterCompletedCall,
+  setSessionAdvancePending,
+  updateSessionReviewFields,
   getKSTToday,
   GoalData,
   UserProfileData,
@@ -31,6 +34,8 @@ import { isPartialTranscribeEnabled } from "./services/recording/partialTranscri
 import { createRecoveredUsageRecorder } from "./services/session/recoveredUsage";
 import { recordUsage } from "./services/usage/usageService";
 import { runPostCallReview } from "./services/review/reviewPipeline";
+import { resolveReviewSessionGoal } from "./services/review/reviewRules";
+import { isEmptyReview } from "./services/review/reviewView";
 import type { ReviewTiming } from "./services/review/reviewTiming";
 import { DEFAULT_GOALS } from "./data/defaultGoals";
 import {
@@ -85,6 +90,7 @@ interface ActiveReviewState {
   goalTitle: string;
   lessonTitle: string;
   sessionId: string;
+  canAdvanceGoal?: boolean;
 }
 
 // 새로고침으로 끊긴 통화는 통화 종료(handleHangUp)를 거치지 않아 통화 횟수·분이 빠진다.
@@ -554,6 +560,7 @@ export const App: React.FC = () => {
           goalTitle: endedGoal.title,
           lessonTitle,
           sessionId: finalSessionId,
+          canAdvanceGoal: true,
         });
       } catch (err: any) {
         console.error("[App] Post-call review generation failed:", err);
@@ -573,26 +580,35 @@ export const App: React.FC = () => {
   const handleStartReviewFromSession = async (session: SessionData) => {
     if (!user) return;
 
-    const matchedGoal: GoalData = goals.find((g) => g.id === session.goalId) ||
-      goals[0] || {
-        id: session.goalId || "opic",
-        title: session.goalId?.toUpperCase() || "영어 회화",
-        type: "opic",
-        why: "",
-        priority: 1,
-        tutorPrompt: "",
-        lessons: [{ index: session.lessonIndex, title: `${session.lessonIndex}과` }],
-        nextLessonIndex: session.lessonIndex,
-        status: "active",
-        updatedAt: new Date().toISOString(),
-      };
-
+    const { goal: matchedGoal, canAdvanceGoal } = resolveReviewSessionGoal(goals, session);
     const lessonTitle = matchedGoal.lessons.find((l) => l.index === session.lessonIndex)?.title || `${session.lessonIndex}과`;
 
-    // If review already exists for this session, open it directly
+    // If review already exists for this session, open it directly (retrying advance once if pending)
     if (session.review) {
+      let reviewToShow = session.review;
+      if (session.advancePending === true && canAdvanceGoal && session.review.qaCall !== true) {
+        try {
+          const advResult = await advanceGoalAfterCompletedCall(
+            user.uid,
+            matchedGoal.id,
+            session.lessonIndex
+          );
+          await setSessionAdvancePending(user.uid, session.id, false).catch((err) => {
+            console.warn("[App] Failed to clear advancePending:", err);
+          });
+          if (advResult === "advanced") {
+            reviewToShow = { ...reviewToShow, lessonAdvanced: true };
+            await updateSessionReviewFields(user.uid, session.id, { lessonAdvanced: true }).catch((err) => {
+              console.warn("[App] Failed to update lessonAdvanced on session:", err);
+            });
+          }
+          await refreshGoals();
+        } catch (err) {
+          console.warn("[App] Retry advanceGoalAfterCompletedCall failed:", err);
+        }
+      }
       setActiveReviewData({
-        review: session.review,
+        review: reviewToShow,
         sttFinal: session.sttFinal,
         ...(session.reviewTiming ? { timing: session.reviewTiming } : {}),
         goalId: matchedGoal.id,
@@ -600,6 +616,7 @@ export const App: React.FC = () => {
         goalTitle: matchedGoal.title,
         lessonTitle,
         sessionId: session.id,
+        canAdvanceGoal,
       });
       return;
     }
@@ -621,6 +638,7 @@ export const App: React.FC = () => {
           sessionId: session.id,
           goal: matchedGoal,
           lessonIndex: session.lessonIndex,
+          canAdvanceGoal,
           placeholders,
           localChunks,
           liveTranscript: session.liveTranscript,
@@ -641,6 +659,7 @@ export const App: React.FC = () => {
           goalTitle: matchedGoal.title,
           lessonTitle,
           sessionId: session.id,
+          canAdvanceGoal,
         });
 
         const remaining = await getUnfinishedSessions(sessionUser.uid);
@@ -766,6 +785,33 @@ export const App: React.FC = () => {
           review={activeReviewData.review}
           sttFinal={activeReviewData.sttFinal}
           timing={activeReviewData.timing}
+          onReviewSaved={async (savedReview) => {
+            let finalReview = savedReview;
+            if (
+              activeReviewData.canAdvanceGoal !== false &&
+              savedReview.qaCall !== true &&
+              savedReview.lessonAdvanced !== true &&
+              !isEmptyReview(savedReview, activeReviewData.sttFinal?.sourceStt, activeReviewData.sttFinal?.transcript)
+            ) {
+              try {
+                const advResult = await advanceGoalAfterCompletedCall(
+                  user.uid,
+                  activeReviewData.goalId,
+                  activeReviewData.lessonIndex
+                );
+                if (advResult === "advanced") {
+                  finalReview = { ...savedReview, lessonAdvanced: true };
+                  await updateSessionReviewFields(user.uid, activeReviewData.sessionId, { lessonAdvanced: true }).catch(() => {});
+                }
+                await refreshGoals();
+              } catch (advErr) {
+                console.warn("[App] Post-retry advanceGoalAfterCompletedCall failed:", advErr);
+                await setSessionAdvancePending(user.uid, activeReviewData.sessionId, true).catch(() => {});
+              }
+            }
+            setActiveReviewData((prev) => (prev ? { ...prev, review: finalReview } : null));
+            refreshUnfinished().catch(() => {});
+          }}
           onOpenPodcast={() => setPendingHomeFocus("lecture")}
           onClose={() => {
             setActiveReviewData(null);

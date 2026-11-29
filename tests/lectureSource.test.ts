@@ -6,6 +6,7 @@ import {
   preferredUserTranscript,
   isUsableSupplementPhrase,
   phrasesAreDuplicate,
+  markUnverifiedMistakes,
   mergeSupplementItems,
   verifyAgainstTranscript,
   isEligibleLectureSession,
@@ -301,4 +302,27 @@ test('planBackfill does not let transcript_analysis docs suppress call docs, and
   assert.equal(extraPlan.toCreate.length, 2);
   assert.equal(extraPlan.toCreate[0].id, supplementBackfillDocId('s1', 0));
   assert.equal(extraPlan.toCreate[1].id, supplementBackfillDocId('s1', 1));
+});
+
+test('PR-03: markUnverifiedMistakes marks absent phrases, keeps verified phrases, and fails open on empty/no-speech corpus', () => {
+  const corpus = 'Yesterday I go to the office and talk with my team manager.';
+  const raw = [
+    { myPhrase: 'Yesterday I go to the office', naturalPhrase: 'Yesterday I went to the office', reason: 'tense', sourceStt: 'sttFinal' },
+    { myPhrase: 'I have a delicious pizza in Paris', naturalPhrase: 'I had delicious pizza in Paris', reason: 'invented', sourceStt: 'sttFinal' },
+  ];
+
+  const marked = markUnverifiedMistakes(raw, corpus);
+  assert.equal(marked.length, 2);
+  assert.equal(marked[0].unverified, undefined);
+  assert.equal(marked[1].unverified, true);
+
+  // Fail-open when corpus is empty or contains no learner speech (tags/fillers only)
+  assert.deepEqual(markUnverifiedMistakes(raw, ''), raw);
+  assert.deepEqual(markUnverifiedMistakes(raw, '   '), raw);
+  assert.deepEqual(markUnverifiedMistakes(raw, '[noise] uh um'), raw);
+
+  // planBackfill also excludes unverified items so they do not enter mistakes/quiz
+  const plan = planBackfill('s-unverified', marked, []);
+  assert.equal(plan.toCreate.length, 1);
+  assert.equal(plan.toCreate[0].item.myPhrase, 'Yesterday I go to the office');
 });

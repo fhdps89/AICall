@@ -1,6 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { keepKnownIds, mergeMinuteTranscripts } from '../src/services/review/reviewRules.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  keepKnownIds,
+  knownPhrasesForSupplement,
+  mergeMinuteTranscripts,
+  resolveReviewSessionGoal,
+  resolveSessionEndMs,
+} from '../src/services/review/reviewRules.ts';
+import { buildSaveSessionReviewPayload } from '../src/services/firebase/db.ts';
 import { friendlyError } from '../src/ui/common/friendlyError.ts';
 
 test('review ids from the model: unknown, duplicate and non-string ids are dropped', () => {
@@ -39,4 +48,99 @@ test('error text shown to the user never carries internals', () => {
   assert.equal(friendlyError(new Error('오늘 사용 한도를 다 썼어요. 내일 다시 이용해 주세요.')), '오늘 사용 한도를 다 썼어요. 내일 다시 이용해 주세요.');
   assert.match(friendlyError(new Error('Failed to fetch')), /인터넷/);
   assert.match(friendlyError(new Error('Missing or insufficient permissions.')), /로그인/);
+});
+
+test('PR-03: buildSaveSessionReviewPayload writes reviewedAt, never overwrites endedAt, and strips reviewSaved', () => {
+  const payload = buildSaveSessionReviewPayload(
+    {
+      overallEvaluation: 'Good',
+      estimatedLevel: 'IH',
+      mistakes: [],
+      keyExpressions: [],
+      usedCorrectly: [],
+      repeatedMistakes: [],
+      keepSyncText: '',
+      generatedAt: '2026-11-29T01:00:00.000Z',
+      reviewSaved: false,
+    },
+    undefined,
+    '2026-11-29T02:00:00.000Z'
+  );
+  assert.equal('endedAt' in payload, false);
+  assert.equal(payload.reviewedAt, '2026-11-29T02:00:00.000Z');
+  assert.equal(payload.status, 'done');
+  assert.equal('reviewSaved' in payload.review, false);
+
+  const dbSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/services/firebase/db.ts'), 'utf8');
+  const saveFnMatch = dbSrc.match(/export async function saveSessionReview[\s\S]*?\n\}/);
+  assert.ok(saveFnMatch, 'saveSessionReview should exist in db.ts');
+  assert.equal(/\bendedAt\s*:/.test(saveFnMatch[0]), false);
+});
+
+test('PR-03: resolveSessionEndMs uses endedAt, then lastChunkAt, then lastTranscriptAt, then nowMs', () => {
+  const now = Date.parse('2026-11-29T10:00:00.000Z');
+  assert.equal(
+    resolveSessionEndMs(
+      {
+        endedAt: '2026-11-29T01:02:00.000Z',
+        lastChunkAt: '2026-11-29T01:01:50.000Z',
+        lastTranscriptAt: '2026-11-29T01:01:40.000Z',
+      },
+      now
+    ),
+    Date.parse('2026-11-29T01:02:00.000Z')
+  );
+  assert.equal(
+    resolveSessionEndMs(
+      {
+        lastChunkAt: '2026-11-29T01:02:00.000Z',
+        lastTranscriptAt: '2026-11-29T01:01:40.000Z',
+      },
+      now
+    ),
+    Date.parse('2026-11-29T01:02:00.000Z')
+  );
+  assert.equal(
+    resolveSessionEndMs({ lastTranscriptAt: '2026-11-29T01:03:00.000Z' }, now),
+    Date.parse('2026-11-29T01:03:00.000Z')
+  );
+  assert.equal(resolveSessionEndMs({}, now), now);
+  assert.equal(resolveSessionEndMs(null, now), now);
+});
+
+test('PR-03: resolveReviewSessionGoal keeps session.goalId and disables advance when goal is missing', () => {
+  const goals = [
+    {
+      id: 'opic',
+      title: 'OPIc',
+      type: 'opic',
+      why: '',
+      priority: 1,
+      tutorPrompt: '',
+      lessons: [{ index: 1, title: '1과' }],
+      nextLessonIndex: 1,
+      status: 'active' as const,
+      updatedAt: '2026-11-29T00:00:00.000Z',
+    },
+  ];
+  const unmatched = resolveReviewSessionGoal(goals, { goalId: 'travel', lessonIndex: 4 });
+  assert.equal(unmatched.canAdvanceGoal, false);
+  assert.equal(unmatched.goal.id, 'travel');
+
+  const matched = resolveReviewSessionGoal(goals, { goalId: 'opic', lessonIndex: 1 });
+  assert.equal(matched.canAdvanceGoal, true);
+  assert.equal(matched.goal.id, 'opic');
+});
+
+test('PR-03: knownPhrasesForSupplement excludes unverified items and keeps verified or unmarked items', () => {
+  const input = [
+    { myPhrase: 'I go yesterday', unverified: true },
+    { myPhrase: 'He have a car', unverified: false },
+    { myPhrase: 'She like coffee' },
+  ];
+  assert.deepEqual(knownPhrasesForSupplement(input), [
+    { myPhrase: 'He have a car', unverified: false },
+    { myPhrase: 'She like coffee' },
+  ]);
+  assert.deepEqual(knownPhrasesForSupplement(undefined), []);
 });

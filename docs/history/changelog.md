@@ -4,6 +4,24 @@
 
 ---
 
+### [2026-11-29 KST] 복기 저장 정합성과 1차 실수 전사 대조 (최종작업지시서 PR-03)
+- **배경**: ① `saveSessionReview`가 `endedAt`을 복기 저장 시각으로 덮어써 2분짜리 짧은 통화도 3분 이상으로 부풀려져 아침 강의 후보에 들어갔고, 복구 세션도 `endMs`를 `Date.now()`로 계산했다(`QZ-04`). ② `saveSessionReview` 실패를 삼켜 사용자는 복기 저장 실패를 알지 못했고, 재실행 시 `applyCallMistakeUpdates`가 중복 적용될 수 있었다(`QZ-05`). ③ `lessonAdvanced = true`를 저장·전진 전에 먼저 기록해 전진이 실패하거나 `noop`일 때도 「다음 수업으로 넘어갔어요」가 떴고, 이미 `review`가 있는 세션은 `advancePending` 재시도 경로가 없었다(`PG-05`/`QZ-06`). ④ `session.goalId`에 맞는 목표가 없으면 `goals[0]`으로 대체해 다른 트랙 진도가 올랐다(`PG-16`/`QZ-14`). ⑤ `POST /api/review`의 1차 `mistakes[].myPhrase`는 `validationCorpus` 대조 없이 그대로 저장·퀴즈에 들어갔다(`QZ-02`, `X-06`).
+- **수정**:
+  1. `src/services/firebase/db.ts`: `saveSessionReview`가 `endedAt`을 덮어쓰지 않고 `reviewedAt: now`를 기록하도록 분리(`buildSaveSessionReviewPayload` 추출). `advanceGoalAfterCompletedCall` 반환 타입을 `Promise<'advanced' | 'noop'>`로 변경(비후퇴 `null`이면 `'noop'`, 쓰기 실패는 throw). `SessionData`에 optional `reviewedAt`, `b5AppliedAt`, `advancePending`, `SessionReviewData`에 `reviewSaved?: boolean`, `ReviewMistakeItem`에 `unverified?: boolean` 추가 및 세션 보조 함수(`markSessionB5Applied`, `setSessionAdvancePending`, `updateSessionReviewFields`) 추가.
+  2. `src/services/review/reviewPipeline.ts` & `src/services/review/reviewRules.ts`: 복구 세션(`endedAt` 없음)의 `endMs`를 `resolveSessionEndMs`(순서: `endedAt` → `lastChunkAt` → `lastTranscriptAt` → `nowMs`)로 계산. 빈 복기 저장 실패 시 `emptyReview.reviewSaved = false` 표시.
+  3. `src/services/review/persistReview.ts` & `src/services/review/reviewView.ts`: `session?.b5AppliedAt`이 있으면 `applyCallMistakeUpdates` 건너뜀(적용 성공 후 `b5AppliedAt` 기록). `canAdvanceGoal === false`이면 진도 전진 생략. `lessonAdvanced`는 `saveSessionReview` 성공 후 `advanceGoalAfterCompletedCall`이 `'advanced'`를 반환했을 때만 `true`로 반영하고, 전진 실패 시 `advancePending: true` 기록. `saveSessionReview` 실패 시 예외를 삼키지 않고 `review.reviewSaved = false` 반환. `unverified === true` 항목은 `saveCallMistakes`·`mistakeDocs`·`planBackfill`에서 제외하되 `review.mistakes`에는 보존. `isEmptyReview`가 `estimatedLevel`/`mistakes`/발화가 있는 정상 복기를 `lessonAdvanced: false`만으로 빈 통화로 오판하지 않게 보완.
+  4. `server.ts` & `src/services/lecture/lectureSource.ts`: `POST /api/review`에서 `verifyAgainstTranscript`를 재사용한 `markUnverifiedMistakes(parsed.mistakes, primaryCorpus)`로 1차 `mistakes[]`를 `validationCorpus`+`corpus`와 대조해 미검증 항목에 `unverified: true` 표시(단, 코퍼스가 비었거나 학습자 발화가 없으면 fail-open으로 대조 생략).
+  5. `src/App.tsx`: `handleStartReviewFromSession`에서 `resolveReviewSessionGoal`로 매칭 실패 시 `goals[0]` 대체 없이 `canAdvanceGoal: false`와 `session.goalId` 유지. 이미 `session.review`가 있어도 `session.advancePending === true`면 열 때 전진 1회 재시도 후 성공 시 `advancePending` 제거(`lessonAdvanced` 갱신 포함).
+  6. `src/ui/review/ReviewModal.tsx`: `review.reviewSaved === false`일 때 상단 경고 배너 + 「복기 다시 저장」 버튼(`saveSessionReview` 재사용, 성공 시 배너 숨김) 추가. `unverified === true` 항목에 「받아쓰기에서 확인 안 됨」 배지 표시(UI 용어 규칙 준수).
+  7. `server.ts` & `src/services/review/reviewRules.ts`: `POST /api/review`에서 `runLectureSupplement`의 `knownPhrases`에 `knownPhrasesForSupplement(verifiedMistakes)`를 넘겨 `unverified: true` 항목이 보충 패스의 유사 실수 검출을 억제하지 않게 함(`tests/reviewRules.test.ts` 단위 테스트 추가).
+- **그대로 둔 것**: `lessonPace.ts` `nextIndexAfterCompletedCall` 비후퇴 불변식, `deleteCallMistakesForSession` 재실행 중복 방지, `bootGate.ts` 커밋 게이트, QA 격리 3중 차단(`qaMode.ts`, `coachProposalGate.ts`, `db.ts`), `firestore.rules`(변경 불필요), PR-05(`applyMistakeOutcome` 단일화)·PR-06(`shouldAdvanceLesson` 최소 통화 조건).
+- **테스트**: `tests/persistReview.test.ts`(신규 5개: `b5AppliedAt` 중복 차단, advance 실패 시 `lessonAdvanced=false`+`advancePending=true`, `'noop'` 시 `lessonAdvanced=false`, `canAdvanceGoal=false` 전진 0회, `unverified` 저장 제외), `tests/lectureSource.test.ts`(`markUnverifiedMistakes` 대조·fail-open·`planBackfill` 제외 1개), `tests/reviewRules.test.ts`(`buildSaveSessionReviewPayload`+`db.ts` 소스 단언·`resolveSessionEndMs`·`resolveReviewSessionGoal` 3개), `tests/lecturePick.test.ts`(2분 통화 `endedAt` 보존 시 3분 미만 제외 1개), `tests/reviewView.test.ts`(`lessonAdvanced=false` 비빈 복기 판별 1개).
+- **고친 기존 테스트**: `tests/persistReview.test.ts` 3곳(93행·119행 `advanceGoalAfterCompletedCall` 모의 반환값을 `Promise<'advanced' | 'noop'>`에 맞게 `return 'advanced'` 추가, 176행 `A7`에서 `saveSessionReview` 실패 시 `lessonAdvanced === true` 대신 `notEqual(..., true)` 및 `reviewSaved === false` 검증으로 갱신).
+- **배포 순서**: 서버 먼저 → 클라이언트(서버의 `POST /api/review`가 `unverified`를 붙여 내려준 뒤 클라이언트가 이를 제외·표시).
+- **사용 모델**: 구현 agy gemini-4-hydrogen-high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
+
+---
+
 ### [2026-11-29 KST] 피드 비밀키 2단계 교체, 키 백업 Pepper, WS 1회용 티켓 (최종작업지시서 PR-09)
 - **배경**: ① 설정에서 비밀키를 바꾸면 프로필을 먼저 저장한 뒤 sync를 보냈고, 서버의 옛 백업 삭제가 실패해도 `ok: true`였다. 클라이언트는 응답을 보지 않아 옛 URL이 계속 살아 있고, 옛 비밀키 요청이 오면 서버가 옛 백업으로 `feed.json`을 덮으며 백업에 든 사용자 Gemini 키까지 복원했다(`DL-04`, `X-13`). ② 키 백업 암호화 키가 피드 secret 하나로만 만들어져, 피드 URL을 가진 쪽이 백업 속 사용자 Gemini 키도 풀 수 있었다(`CL-12`). ③ Live·Cascade PoC WebSocket URL의 `?token=`에 1시간짜리 Firebase ID 토큰이 실려 프록시·플랫폼 접근 로그에 남을 수 있었다(`CL-11`).
 - **수정**:
