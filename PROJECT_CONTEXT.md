@@ -66,7 +66,7 @@
   - `liveContextMinutesSq(minutes, windowTokens?)`: 창 크기를 인자로 받는다. 기본값은 2026-11-27 H1-보수부터 9,000토큰(압축 12k/6k의 평균, `src/config/liveCompression.ts`)이라 10분 통화 추정은 분² 100 → 64, Live 추정 $1.53 → $1.04. 통화마다 기록 시점의 `liveMinutesSq`를 저장하므로 그 값이 있는 예전 통화는 그대로다. 다만 `liveMinutesSq`가 아예 없던 옛 기록(이 필드 도입 전 통화)의 하한은 같은 기본값으로 계산하므로 그 부분 추정은 낮아진다(4분이 넘는 평균 통화).
   - **H1-보수(2026-11-27, 제안서 `docs/plan/live-cost-optimization-proposal.md` 6장 2단계, PR #61)**: Live `contextWindowCompression`을 `{ triggerTokens: "12000", slidingWindow: { targetTokens: "6000" } }`로 명시(직연결 `buildDirectSetup`과 서버 중계 `buildLiveConfigAttempts` 같은 값, API 기본값 = 창의 80%는 10분 통화에서 한 번도 발동하지 않았음). 슬라이딩 윈도는 오래된 턴부터 버리고 시스템 지시문은 항상 남긴다(https://ai.google.dev/api/live#ContextWindowCompressionConfig). 수업 지시서의 고정 앱 규칙(`lessonPromptBuilder.ts`)을 같은 규칙 그대로 짧은 영어로 바꿈(목표의 튜터 프롬프트 원문은 그대로). 아침 강의 TTS는 Flex 등급을 한 번 시도한 뒤 일반 등급(아래 강의 절). 1분 임시 받아쓰기 끔은 #62에서 이미 반영. 무음 차단은 제안서 조건(무음이 과금되는지 실측, 확인 항목 4)이 아직 확인되지 않아 넣지 않았다.
   - `[live-usage]` 줄에 `peakPrompt=`(한 턴 `promptTokenCount` 최댓값, 시스템 지시문 포함)·`ctxTrigger=12000`·`ctxTarget=6000`·`path=direct|proxy`·`ctx=on|off|unknown`을 더하고(서버 중계는 1차 설정이 거부되면 압축 없는 2차 설정으로 내려가며, `ready.contextCompression`으로 알린다. 통화 중 한 번이라도 압축 없는 연결이면 `off`), `?qa=1`이면 `<html data-live-usage>`·`window.__AICALL_LIVE_USAGE__`에도 남긴다.
-  - **통화 교정 메모 (2026-11-28, EL-21)**: Live 압축이 앞 턴을 버려도 이번 통화에서 고친 표현을 튜터가 기억하도록, 받아쓰기에서 고른 교정 쌍(최대 8개, 약 200~300토큰)을 튜터 턴이 끝난 뒤 `clientContent`(`turnComplete: false`)로 다시 넣는다. 재연결 때는 시스템 지시문에도 붙인다. 추가 모델 호출 없음. 2026-11-28 수정: 따옴표 없는 다시 말하기(토큰 유사도 0.6 이상)와 "You can say …" 같은 힌트도 잡음. 기본 켜짐, 설정 → AI 목소리 또는 `?correctionMemo=off`. `[live-usage]`에 `memoItems=`·`memoInjects=`.
+  - **통화 교정 메모 (2026-11-28, EL-21)**: Live 압축이 앞 턴을 버려도 이번 통화에서 고친 표현을 튜터가 기억하도록, 받아쓰기에서 고른 교정 쌍(최대 8개, 약 200~300토큰)을 튜터 턴이 끝난 뒤 `clientContent`(`turnComplete: false`)로 다시 넣는다. 재연결 때는 시스템 지시문에도 붙인다. 추가 모델 호출 없음. 2026-11-28 수정: 따옴표 없는 다시 말하기(토큰 유사도 0.6 이상)와 "You can say …" 같은 힌트도 잡음. 2026-11-29 PR-04: `isRecastMatch` 비교 시 1·2인칭 대명사(`i↔you`, `my↔your`, `me↔you`, `mine↔yours`, `myself↔yourself`, `am↔are`)를 정규화해 복창 오교정을 차단함. 기본 켜짐, 설정 → AI 목소리 또는 `?correctionMemo=off`. `[live-usage]`에 `memoItems=`·`memoInjects=`.
   - 1분 임시 받아쓰기(`onecall_enable_partial_transcribe`)는 기본 꺼짐(값이 정확히 `"true"`일 때만 켜짐, `src/services/recording/partialTranscribeSetting.ts`). 꺼져 있어도 10초 조각 백업(IndexedDB + Storage)과 종료 후 최종 받아쓰기·끊긴 통화 복구는 그대로다.
 - **구글 스트리밍 시험 모드 PoC (2026-11-26, EL-18, 브랜치 `englead/google-streaming-poc-20261126`, 기획안 `docs/plan/google-streaming-poc-plan.md`)**: 기본 엔진(Live)·`models.ts` 상수·재생 스케줄러·에코 게이트·기본 엔진 끼어들기·아침 강의·`[boot]`는 그대로이고, 개발자 스위치를 켠 브라우저에서만 쓰인다.
   - 켜기: 설정 → 「고급 설정 보기」 → 「개발자: 모델·보안」 탭 → 「시험 통화 엔진: 구글 스트리밍 (테스트)」. localStorage `onecall_call_engine`이 정확히 `"cascade_poc"`일 때만 켜짐(`src/services/settings/callEngineSetting.ts`, 기본 꺼짐).
@@ -93,7 +93,7 @@
 ## 4. 핵심 자동화 아키텍처 (Part B-12 뼈대 & B-2 통화 & B-3 녹음 & B-4 복기 & B-5 간격반복 & B-6 퀴즈)
 1. **B-6 퀴즈 파이프라인 (`QuizModal.tsx`, `/api/quiz/grade`, `/api/quiz/meaning-ko`, `db.ts`)**:
    - **퀴즈 대상 풀**: `getDueMistakes(today)` 기준 보류(`deferred`) 항목을 목록 맨 앞 배치, 1일 최대 10개 큐 구성.
-   - **플래시카드 카드 앞면**: 한국어 뜻(`meaningKo`) + 이유(`reason`) 한 줄 힌트. 실수 문서에 뜻이 없으면 `gemini-3.8-flash`로 한 번 생성하여 `mistakes.meaningKo`에 저장 후 재사용.
+   - **플래시카드 카드 앞면**: 한국어 뜻(`meaningKo`) + 이유(`reason`) 한 줄 힌트. 실수 문서에 뜻이 없으면 `gemini-3.8-flash`로 한 번 생성하여 `mistakes.meaningKo`에 저장 후 재사용. `/api/quiz/meaning-ko`는 최대 20개·필드당 200자로 입력을 제한하며(`server/quizMeaning.ts`), `HomeScreen` `reviewCardView` 메모이제이션과 `QuizModal` `dueMistakesRef`/`[isOpen]` 고정·함수형 `setMeaningMap`으로 백그라운드 갱신 중 퀴즈 리셋 및 상태 덮어쓰기를 방지함(PR-04).
    - **과거 오답 은닉**: 내가 과거에 했던 틀린 말(`myPhrase`)은 정답 확인 뒤에만 노출.
    - **응답 방식**: [말하기](`MediaRecorder` ➔ `gemini-3.5-transcribe` VERBATIM 전사 ➔ 인식 텍스트 그대로 표시 ➔ 채점) 또는 [타이핑]. 녹음 형식은 브라우저가 지원하는 것(webm/opus → webm → mp4 → ogg)을 자동 선택(아이폰 Safari 대응, v2.8.0). 권한 거부와 녹음 불가를 다른 안내로 보여 줌.
    - **채점 기준**: "핵심 교정 포인트(reason이 고친 부분)가 맞으면 통과." 사소한 철자/관사/구두점 차이 허용.
@@ -132,7 +132,7 @@
    - **스토리지 보관함 인스펙터**: 설정 모달 내 "녹음 보관함 (Storage Chunks)" 탭에서 실제 저장된 10초 오디오 파일 및 1분 전사본 목록 직접 확인.
 5. **B-2 실시간 통화 엔진 (`geminiLiveProvider.ts`, `NewCallScreen.tsx`)**:
    - `gemini-3.8-live` 세션 재개(Session Resumption) 및 컨텍스트 창 압축(Sliding Window) 기본 탑재 (15분 이상 장시간 대화 유지).
-   - GoAway 수신 및 네트워크 단절 시 자동 재연결(화면에 "연결 유지 중" 표시). 재연결이 5번 연속 실패하면 멈추고 오류 안내(하루 통화 시작 한도 보호).
+   - GoAway 수신 및 네트워크 단절 시 자동 재연결(화면에 "연결 유지 중" 표시). 재연결이 5번 연속 실패하면 멈추고 오류 안내(하루 통화 시작 한도 보호). 서버 중계 상류 세션 종료/오류 시 `clientWs.close(4001, 'upstream_closed')` 및 클라이언트 `error`/`sessionClosed`/4001 분기로 재연결을 시작함(PR-04).
    - 통화마다 새 Live 인스턴스(v2.8.0): 새로고침 없이 두 번째 통화를 걸어도 앞 통화의 대화 기록·세션 재개 핸들이 섞이지 않음.
    - **브라우저 직접 연결 최적화 (수정 지시서 2-1)**:
      - `BidiGenerateContentConstrained?access_token=${token}` 정식 주소 규격 및 `@google/genai` v1alpha 임시 토큰 발급 (`uses: 1`, `expireTime: +30m`, `newSessionExpireTime: +1m`).

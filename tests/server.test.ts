@@ -6,6 +6,7 @@ import { DATA_DIR, TTS_STYLE, readLectureState, toSpeechParts } from '../server/
 import { isValidFeedSecret } from '../server/feed.ts';
 import { checkGeminiCall, checkClusterCall, RATE_LIMITS } from '../server/rateLimit.ts';
 import { validateClusterRequestBody } from '../server/mistakeClusters.ts';
+import { normalizeMeaningKoItems, handleQuizMeaningKo } from '../server/quizMeaning.ts';
 import { userRecordingPath } from '../server/recordingPath.ts';
 import { verifyFirebaseIdToken } from '../server/auth.ts';
 
@@ -190,4 +191,79 @@ test('cluster limiter enforces separate per-minute bucket without spending Gemin
   // Gemini quota for the same uid must still be untouched
   assert.ok(checkGeminiCall(uid, t).ok);
   assert.ok(checkClusterCall(uid, t + 61_000).ok);
+});
+
+test('NEW-04: normalizeMeaningKoItems enforces array/20-item limit and 200-char field truncation', () => {
+  assert.equal(normalizeMeaningKoItems(null).ok, false);
+  assert.equal(normalizeMeaningKoItems('not-an-array').ok, false);
+  assert.equal(normalizeMeaningKoItems([]).ok, false);
+
+  const overLimit = Array.from({ length: 21 }, (_, i) => ({
+    id: `m_${i}`,
+    naturalPhrase: 'I went there',
+    reason: 'past tense',
+  }));
+  assert.equal(normalizeMeaningKoItems(overLimit).ok, false);
+
+  const exactLimit = Array.from({ length: 20 }, (_, i) => ({
+    id: `m_${i}`,
+    naturalPhrase: 'I went there',
+    reason: 'past tense',
+  }));
+  const ok20 = normalizeMeaningKoItems(exactLimit);
+  assert.equal(ok20.ok, true);
+  if (ok20.ok) {
+    assert.equal(ok20.items.length, 20);
+  }
+
+  const longRes = normalizeMeaningKoItems([
+    {
+      id: 'i'.repeat(201),
+      naturalPhrase: 'p'.repeat(201),
+      reason: 'r'.repeat(201),
+    },
+  ]);
+  assert.equal(longRes.ok, true);
+  if (longRes.ok) {
+    assert.equal(longRes.items[0].id.length, 200);
+    assert.equal(longRes.items[0].naturalPhrase.length, 200);
+    assert.equal(longRes.items[0].reason.length, 200);
+  }
+});
+
+test('NEW-04: handleQuizMeaningKo returns 400 for >20 items or non-array without calling Gemini', async () => {
+  let genAiCalled = false;
+  const runRoute = async (body: unknown) => {
+    let statusCode = 200;
+    let jsonBody: unknown = null;
+    const res: any = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json(payload: unknown) {
+        jsonBody = payload;
+        return this;
+      },
+    };
+    await handleQuizMeaningKo({ body } as any, res, {
+      createGenAI: () => {
+        genAiCalled = true;
+        return null;
+      },
+      model: 'gemini-3.8-flash',
+    });
+    return { statusCode, jsonBody };
+  };
+
+  const tooMany = await runRoute({
+    items: Array.from({ length: 21 }, (_, i) => ({ id: `${i}`, naturalPhrase: 'hi' })),
+  });
+  assert.equal(tooMany.statusCode, 400);
+  assert.equal((tooMany.jsonBody as any).ok, false);
+
+  const nonArray = await runRoute({ items: { id: '1' } });
+  assert.equal(nonArray.statusCode, 400);
+  assert.equal((nonArray.jsonBody as any).ok, false);
+  assert.equal(genAiCalled, false);
 });

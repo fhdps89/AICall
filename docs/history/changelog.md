@@ -4,6 +4,21 @@
 
 ---
 
+### [2026-11-29 KST] 통화 중계 상류 종료 복구, 대명사 복창 오교정 차단, 퀴즈 리셋 해소 (최종작업지시서 PR-04)
+- **배경**: ① 서버 중계 경로(`/api/gemini/live`)에서 상류 Live 세션이 `onerror`/`onclose`로 끊길 때 `clientWs`를 닫지 않아 화면은「연결됨」인데 튜터 응답이 멈추는 장애(`CL-01`), ② 교정 메모(`isRecastMatch`)가 1·2인칭 대명사 치환(`I`→`you` 등)만 있는 튜터 복창을 오교정으로 등록하는 문제(`CL-04`), ③ `HomeScreen` 백그라운드 갱신마다 `reviewCardView`가 새 배열을 만들어 `QuizModal`이 진행 중 1번 문항으로 초기화되는 문제(`QZ-01`), ④ `/api/quiz/meaning-ko` 입력 상한 부재 및 `meaningMap` stale closure 덮어쓰기(`NEW-04`)를 해소한다.
+- **수정**:
+  - `server.ts` & `server/liveConfig.ts`(`closeClientOnUpstreamEnd`): 상류 Live 세션이 성립된 뒤 `onerror`/`onclose`가 발생하면 `liveSession = null`로 초기화하고 `clientWs`가 열려 있을 때만 `close(4001, 'upstream_closed')`를 1회 호출(이중 close·예외 방지, `CL-01`).
+  - `server.ts` & `server/liveConfig.ts`(`isActiveUpstreamAttempt`, `finishUpstreamAttempt`): 상류 연결 시도마다 증가하는 `attemptId`를 `createLiveCallbacks(attemptId)`에 바인딩하고 세션이 성립된 시도를 `activeAttemptId`로 지정해, 타임아웃 뒤 늦게 닫힌 이전 시도의 `onmessage`/`onerror`/`onclose`가 새 활성 세션과 클라이언트 WS(4001)를 끊지 않도록 무시(독립 심사 결함 수정, `tests/liveConfig.test.ts`).
+  - `src/services/providers/geminiLiveProvider.ts`: proxy 메시지 분기에 `msg.type === "error" || msg.type === "sessionClosed"` 시 `this.handleDisconnect(msg.type)` 호출을 추가하고, close code `4001` 포함 `onclose`가 세대 검사(`connectionGeneration`/`socketGeneration`)를 유지한 채 기존 재연결 경로를 타도록 연결(`CL-01`).
+  - `src/services/call/correctionMemo.ts`: `isRecastMatch`와 `extractRecastBySimilarity`에서 비교 전 1·2인칭 대명사(`i↔you`, `my↔your`, `me↔you`, `mine↔yours`, `myself↔yourself`, `am↔are`)를 정규화해 대명사 치환뿐인 복창은 echo(교정 아님)로 제외하고 실제 동사 시제 등의 교정은 그대로 유지(`CL-04`).
+  - `src/ui/home/HomeScreen.tsx` & `src/ui/quiz/QuizModal.tsx`: `HomeScreen`의 `reviewCardView(mistakeState, today)`를 `useMemo`로 감싸고, `QuizModal`은 최신 `dueMistakes`를 `dueMistakesRef`에 보관하며 초기화 `useEffect`를 `[isOpen]`(`false→true`)에만 실행해 열려 있는 동안 `dueMistakes` 참조 변경 시 큐가 초기화되지 않도록 수정(`QZ-01`). `fetchMissingMeanings`의 `setMeaningMap`은 `(prev) => ({ ...prev, ...added })` 함수형 업데이터로 변경(`NEW-04`).
+  - `server.ts` & `server/quizMeaning.ts`: `/api/quiz/meaning-ko`에 `normalizeMeaningKoItems`를 도입해 배열 아님/빈 배열/20개 초과 시 400으로 거부하고 `id`·`naturalPhrase`·`reason` 문자열 필드를 200자로 절단(`NEW-04`).
+- **그대로 둔 것**: `geminiLiveProvider.ts`의 `connectionGeneration`/`socketGeneration`·직렬 `messageQueue`, `liveWire.ts` 송신 전 검증·URL 쿼리 마스킹, `bootGate.ts`, `lessonPace.ts`, QA 격리, `/api/quiz/meaning-ko` 정상 응답 형식, `correctionMemo.ts` 기존 따옴표/단서 추출 규칙.
+- **테스트**: `tests/correctionMemo.test.ts`(대명사 복창 `[]` 및 `my/your`·`me/you`·`am/are`·`mine/yours`·`myself/yourself` echo 무시 + 실제 시제 교정 유지 1개), `tests/server.test.ts`(`normalizeMeaningKoItems` 21개 거부·20개 허용·201자→200자 절단·비배열 거부 및 `handleQuizMeaningKo` 400 응답 2개), `tests/liveConfig.test.ts`(`closeClientOnUpstreamEnd` open→4001 1회·closed/disconnected 미호출 1개, `isActiveUpstreamAttempt` 경계·늦은 시도 콜백 무시 2개), `tests/liveMessage.test.ts`(proxy `error`/`sessionClosed`/4001 재연결 및 옛 세대 프레임 무시 1개), `tests/homeReviewCardWiring.test.ts`(`HomeScreen` `useMemo` 및 `QuizModal` `[isOpen]`·`dueMistakesRef`·함수형 `setMeaningMap` 배선 1개).
+- **고친 기존 테스트**: 없음.
+
+---
+
 ### [2026-11-29 KST] 복기 저장 정합성과 1차 실수 전사 대조 (최종작업지시서 PR-03)
 - **배경**: ① `saveSessionReview`가 `endedAt`을 복기 저장 시각으로 덮어써 2분짜리 짧은 통화도 3분 이상으로 부풀려져 아침 강의 후보에 들어갔고, 복구 세션도 `endMs`를 `Date.now()`로 계산했다(`QZ-04`). ② `saveSessionReview` 실패를 삼켜 사용자는 복기 저장 실패를 알지 못했고, 재실행 시 `applyCallMistakeUpdates`가 중복 적용될 수 있었다(`QZ-05`). ③ `lessonAdvanced = true`를 저장·전진 전에 먼저 기록해 전진이 실패하거나 `noop`일 때도 「다음 수업으로 넘어갔어요」가 떴고, 이미 `review`가 있는 세션은 `advancePending` 재시도 경로가 없었다(`PG-05`/`QZ-06`). ④ `session.goalId`에 맞는 목표가 없으면 `goals[0]`으로 대체해 다른 트랙 진도가 올랐다(`PG-16`/`QZ-14`). ⑤ `POST /api/review`의 1차 `mistakes[].myPhrase`는 `validationCorpus` 대조 없이 그대로 저장·퀴즈에 들어갔다(`QZ-02`, `X-06`).
 - **수정**:

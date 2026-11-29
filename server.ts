@@ -24,7 +24,8 @@ import { knownPhrasesForSupplement } from './src/services/review/reviewRules.ts'
 import { assemblyAvailable, transcribeGemini, transcribeAssembly, transcribeLive } from './server/sttBench.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
 import { LIVE_LANGUAGE_CODE, normalizeVoiceName } from './src/config/voices.ts';
-import { buildLiveConfigAttempts } from './server/liveConfig.ts';
+import { buildLiveConfigAttempts, finishUpstreamAttempt, isActiveUpstreamAttempt } from './server/liveConfig.ts';
+import { handleQuizMeaningKo } from './server/quizMeaning.ts';
 import { buildLiveMemoClientContent } from './src/services/call/correctionMemo.ts';
 import { handleCascadeConnection } from './server/cascadeWs.ts';
 import { POC_WS_PATH } from './src/config/cascadePoc.ts';
@@ -990,64 +991,9 @@ app.post('/api/quiz/grade', requireAuth, geminiLimit, async (req: Request, res: 
 });
 
 // B-6 Requirement 2: Quiz Flashcard Korean Meaning generator (gemini-3.8-flash)
-app.post('/api/quiz/meaning-ko', requireAuth, geminiLimit, async (req: Request, res: Response) => {
-  const { items } = req.body || {};
-
-  if (!Array.isArray(items) || items.length === 0) {
-    res.status(400).json({ ok: false, error: 'items array is required' });
-    return;
-  }
-
-  const ai = createGenAI();
-  if (!ai) {
-    noKey(res);
-    return;
-  }
-
-  try {
-    const listStr = items.map((it: any, idx: number) => `${idx + 1}. [ID: ${it.id}] "${it.naturalPhrase}" (참고 이유: ${it.reason || ''})`).join('\n');
-    const prompt = `각 영어 표현을 학습용 플래시카드 앞면에 들어갈 자연스럽고 간결한 한국어 뜻(1문장 또는 짧은 구)으로 번역해 주세요.
-
-목록:
-${listStr}
-
-각 항목의 id와 간결한 한국어 뜻(meaningKo)을 반환하세요.`;
-
-    const response = await ai.models.generateContent({
-      model: FALLBACK_CHAT_MODEL, // gemini-3.8-flash
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            meanings: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  meaningKo: { type: Type.STRING },
-                },
-                required: ['id', 'meaningKo'],
-              },
-            },
-          },
-          required: ['meanings'],
-        },
-      },
-    });
-
-    const parsed = JSON.parse(response.text?.trim() || '{"meanings":[]}');
-    res.json({
-      ok: true,
-      meanings: parsed.meanings || [],
-    });
-  } catch (err: any) {
-    console.error('Quiz meaning generation error:', err);
-    apiError(res, 500, 'QUIZ_FAILED', '한국어 뜻을 만들지 못했어요.');
-  }
-});
+app.post('/api/quiz/meaning-ko', requireAuth, geminiLimit, (req: Request, res: Response) =>
+  handleQuizMeaningKo(req, res, { createGenAI, model: FALLBACK_CHAT_MODEL }),
+);
 
 // B-9 Requirement 4: Coach LLM chat endpoint (gemini-3.8-flash + function calling)
 app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: Response) => {
@@ -1799,11 +1745,14 @@ async function startServer() {
     let liveSession: any = null;
     let initStarted = false;
     let isConnected = true;
+    let sessionEstablished = false;
 
     clientWs.on('close', () => {
       isConnected = false;
+      const session = liveSession;
+      liveSession = null;
       try {
-        liveSession?.close?.();
+        session?.close?.();
       } catch {
         // ignore
       }
@@ -1838,8 +1787,32 @@ async function startServer() {
             return;
           }
 
-          const createLiveCallbacks = () => ({
+          let activeAttemptId: number | null = null;
+          let nextAttemptId = 0;
+
+          const finishUpstream = (attemptId: number, payload: Record<string, string>) => {
+            const result = finishUpstreamAttempt({
+              activeAttemptId,
+              attemptId,
+              sessionEstablished,
+              isConnected,
+              clientWs,
+              payload,
+            });
+            if (!result.handled) {
+              console.warn(`[Gemini Live] Ignoring stale ${payload.type} for attempt=${attemptId} (active=${activeAttemptId})`);
+              return;
+            }
+            liveSession = null;
+            isConnected = result.isConnected;
+          };
+
+          const createLiveCallbacks = (attemptId: number) => ({
             onmessage: (serverMsg: any) => {
+              if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) {
+                console.warn(`[Gemini Live] Ignoring stale onmessage for attempt=${attemptId} (active=${activeAttemptId})`);
+                return;
+              }
               if (!isConnected) return;
               const parts = serverMsg.serverContent?.modelTurn?.parts;
               if (Array.isArray(parts)) {
@@ -1911,15 +1884,19 @@ async function startServer() {
               }
             },
             onerror: (err: any) => {
-              console.error('Gemini Live session error:', err);
-              if (isConnected) {
-                clientWs.send(JSON.stringify({ type: 'error', error: 'live_session_error' }));
+              if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) {
+                console.warn(`[Gemini Live] Ignoring stale onerror for attempt=${attemptId} (active=${activeAttemptId})`);
+                return;
               }
+              console.error('Gemini Live session error:', err);
+              finishUpstream(attemptId, { type: 'error', error: 'live_session_error' });
             },
             onclose: () => {
-              if (isConnected) {
-                clientWs.send(JSON.stringify({ type: 'sessionClosed' }));
+              if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) {
+                console.warn(`[Gemini Live] Ignoring stale onclose for attempt=${attemptId} (active=${activeAttemptId})`);
+                return;
               }
+              finishUpstream(attemptId, { type: 'sessionClosed' });
             },
           });
 
@@ -1938,12 +1915,13 @@ async function startServer() {
           for (const modelToTry of LIVE_MODELS) {
             for (const attempt of configsToTry) {
               if (!isConnected) break;
+              const attemptId = ++nextAttemptId;
               try {
-                console.log(`[Gemini Live] stage=live_connect model=${modelToTry} (${attempt.desc})`);
+                console.log(`[Gemini Live] stage=live_connect model=${modelToTry} (${attempt.desc}) attempt=${attemptId}`);
                 const connectPromise = ai.live.connect({
                   model: modelToTry,
                   config: attempt.config,
-                  callbacks: createLiveCallbacks(),
+                  callbacks: createLiveCallbacks(attemptId),
                 });
                 let timedOut = false;
                 let timeoutHandle: NodeJS.Timeout | undefined;
@@ -1956,10 +1934,16 @@ async function startServer() {
                 // If the connect resolves after we gave up, close that orphan session.
                 connectPromise.then((late: any) => { if (timedOut) { try { late?.close?.(); } catch { /* ignore */ } } }).catch(() => {});
                 try {
-                  liveSession = await Promise.race([connectPromise, timeoutPromise]);
+                  const establishedSession = await Promise.race([connectPromise, timeoutPromise]);
+                  if (establishedSession) {
+                    liveSession = establishedSession;
+                    sessionEstablished = true;
+                    activeAttemptId = attemptId;
+                  }
                 } finally {
                   if (timeoutHandle) clearTimeout(timeoutHandle);
                 }
+                if (!liveSession) continue;
                 activeLock = attempt.lock;
                 activeModel = modelToTry;
                 activeCompression = attempt.contextCompression;

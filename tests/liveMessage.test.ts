@@ -1108,3 +1108,78 @@ test('proxy ready.contextCompression is tracked per call: false -> off, true -> 
     });
   }
 });
+
+test('CL-01: proxy error, sessionClosed, and close(4001) trigger handleDisconnect reconnect, while old-generation frames are ignored', async (t) => {
+  await withFakeBrowserEnv(async () => {
+    (globalThis as any).fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: 'proxy only' }), { status: 200 });
+
+    const connectProxy = async (provider: GeminiLiveProvider, statuses: string[], id: string) => {
+      const p = provider.connect({
+        sessionId: id,
+        systemPrompt: 'System prompt',
+        skipMic: true,
+        onAudioData: () => {},
+        onTranscript: () => {},
+        onStatusChange: (status) => statuses.push(status),
+      });
+      await waitFor(() => FakeWebSocket.instances.length > 0 && FakeWebSocket.instances.at(-1)!.sent.length >= 1);
+      const ws = FakeWebSocket.instances.at(-1)!;
+      ws.emitMessage(new Blob([JSON.stringify({ type: 'ready', model: 'gemini-3.8-live' })]));
+      await p;
+      return ws;
+    };
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      // 1) Proxy { type: 'error' } -> triggers reconnect, and a delayed error from old ws cannot disrupt ws2
+      const statuses1: string[] = [];
+      const p1 = new GeminiLiveProvider();
+      const ws1 = await connectProxy(p1, statuses1, 'sess-proxy-err');
+
+      // Enqueue a slow message on ws1 BEFORE disconnect, resolving after ws2 is active.
+      const savedOnMessage1 = ws1.onmessage;
+      const savedOnClose1 = ws1.onclose;
+      ws1.emitMessage(new Blob([JSON.stringify({ type: 'error', error: 'live_session_error' })]));
+      await waitFor(() => statuses1.includes('reconnecting'));
+      t.mock.timers.tick(2000);
+      await waitFor(() => FakeWebSocket.instances.length === 2 && FakeWebSocket.instances[1].sent.length >= 1);
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.emitMessage(new Blob([JSON.stringify({ type: 'ready', model: 'gemini-3.8-live' })]));
+      await waitFor(() => statuses1.filter((s) => s === 'connected').length === 2);
+
+      // Even if a stale error/sessionClosed/4001 callback fires on ws1, ws2 stays connected.
+      savedOnMessage1?.({ data: JSON.stringify({ type: 'sessionClosed' }) });
+      savedOnClose1?.({ code: 4001, reason: 'upstream_closed', wasClean: true });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(statuses1.at(-1), 'connected');
+      assert.equal(FakeWebSocket.instances.length, 2);
+      await p1.disconnect(false);
+
+      // 2) Proxy { type: 'sessionClosed' } -> triggers reconnect
+      FakeWebSocket.instances.length = 0;
+      const statuses2: string[] = [];
+      const p2 = new GeminiLiveProvider();
+      const wsA = await connectProxy(p2, statuses2, 'sess-proxy-closed');
+      wsA.emitMessage(new Blob([JSON.stringify({ type: 'sessionClosed' })]));
+      await waitFor(() => statuses2.includes('reconnecting'));
+      t.mock.timers.tick(2000);
+      await waitFor(() => FakeWebSocket.instances.length === 2);
+      await p2.disconnect(false);
+
+      // 3) Proxy close code 4001 -> triggers reconnect
+      FakeWebSocket.instances.length = 0;
+      const statuses3: string[] = [];
+      const p3 = new GeminiLiveProvider();
+      const wsB = await connectProxy(p3, statuses3, 'sess-proxy-4001');
+      wsB.emitClose(4001, 'upstream_closed', true);
+      await waitFor(() => statuses3.includes('reconnecting'));
+      t.mock.timers.tick(2000);
+      await waitFor(() => FakeWebSocket.instances.length === 2);
+      await p3.disconnect(false);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+});

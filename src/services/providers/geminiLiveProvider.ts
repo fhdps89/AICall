@@ -832,7 +832,7 @@ export class GeminiLiveProvider implements LiveProvider {
       console.warn(
         `[Live] ws_close wire=${c.wire} phase=${c.ready ? "open" : "pre_ready"} code=${event.code} reason=${event.reason || "-"} clean=${event.wasClean ?? false} lastSent=${c.lastSent ?? "-"} sent=${c.sentCount}`
       );
-      this.handleDisconnect("ws close");
+      this.handleDisconnect(event.code === 4001 ? "ws close 4001" : "ws close");
     };
   }
 
@@ -938,6 +938,8 @@ export class GeminiLiveProvider implements LiveProvider {
       } else if (msg.type === "go_away") {
         console.warn("[GeminiLiveProvider] Proxy GoAway received. Triggering auto-reconnect...");
         this.triggerReconnection();
+      } else if (msg.type === "error" || msg.type === "sessionClosed") {
+        this.handleDisconnect(msg.type);
       }
     }
   }
