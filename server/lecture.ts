@@ -61,6 +61,7 @@ import {
   readGenDiag,
   genFailStreak,
   GEN_LEASE_BEAT_MS,
+  GEN_LEASE_SKIP_RECHECK_MS,
   type GenDiag,
   type GenRemote,
   type GenSkip,
@@ -117,6 +118,19 @@ const JOB_TIMED_OUT_RE = /^(lecture job|audio rebuild) timed out/;
 function userDirNoMkdir(uid: string): string {
   const safe = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
   return path.join(LECTURE_DIR, safe);
+}
+
+/**
+ * When the feed may try again after the gate said no. A foreign lease is re-checked soon (its holder may
+ * finish or die long before the lease TTL); daily caps and cooldowns wait for their real end.
+ */
+function skipRetryAfter(skip: GenSkip, nowMs: number): string | undefined {
+  if (skip.reason === 'lease') {
+    const recheck = nowMs + GEN_LEASE_SKIP_RECHECK_MS;
+    const until = skip.until ? Date.parse(skip.until) : NaN;
+    return new Date(Number.isFinite(until) ? Math.min(until, recheck) : recheck).toISOString();
+  }
+  return skip.until ?? undefined;
 }
 
 export function lectureGenDiag(uid: string, date: string, now = Date.now()): GenDiag {
@@ -791,7 +805,7 @@ export function startLectureAudioRebuild(
           ...existing,
           audioStatus: 'missing',
           error: LECTURE_GEN_SKIPPED,
-          audioRetryAfter: blocked.until ?? existing.audioRetryAfter,
+          audioRetryAfter: skipRetryAfter(blocked, nowMs) ?? existing.audioRetryAfter,
         }
       : {
           uid,
@@ -803,7 +817,7 @@ export function startLectureAudioRebuild(
           audioStatus: 'missing',
           error: LECTURE_GEN_SKIPPED,
           audioRetryAfter:
-            blocked.until ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString(),
+            skipRetryAfter(blocked, nowMs) ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString(),
           createdAt: new Date(nowMs).toISOString(),
           updatedAt: new Date(nowMs).toISOString(),
         };
@@ -1019,7 +1033,7 @@ export function startLectureAudioRebuild(
           state.audioStatus = 'missing';
           state.error = LECTURE_GEN_SKIPPED;
           state.audioRetryAfter =
-            err.skip.until ?? new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
+            skipRetryAfter(err.skip, Date.now()) ?? new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
           delete state.audioRebuildStartedAt;
           delete state.audioProgress;
           ctx.write(state);
@@ -1305,7 +1319,7 @@ export function startLectureJob(
     const engine = process.env.LECTURE_TTS_ENGINE === 'elevenlabs' ? 'elevenlabs' : 'gemini';
     const nowIso = new Date(nowMs).toISOString();
     const retryAfter =
-      blocked.until ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
+      skipRetryAfter(blocked, nowMs) ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
     if (existing) {
       return {
         ...existing,
@@ -1455,7 +1469,7 @@ export function startLectureJob(
             ctx.write(snapshot);
           } else {
             const skipUntil =
-              err.skip.until ??
+              skipRetryAfter(err.skip, Date.now()) ??
               new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
             ctx.write({
               ...(snapshot ?? state),
@@ -2137,8 +2151,10 @@ async function renderAndSaveAudio(
     // A request that timed out may still have been billed by Google (unknown). Count it as spend so a
     // run that only ever times out cannot be refunded and retried forever below the daily caps.
     onFail: (err) => {
-      if (ctx?.billable && classifyLectureAudioError(err, { stage: 'tts' }).code === 'STEP_TIMEOUT') {
-        ctx.billable.calls += 1;
+      const failCode = ctx?.billable ? classifyLectureAudioError(err, { stage: 'tts' }).code : undefined;
+      if (ctx?.billable && (failCode === 'STEP_TIMEOUT' || failCode === 'NO_AUDIO')) {
+        // synthesizeGemini made `attempts` standard requests (plus maybe one Flex) before giving up.
+        ctx.billable.calls += Math.max(1, Math.min(4, Number((err as any)?.attempts) || 1));
       }
     },
     onHit: (segKey) => {

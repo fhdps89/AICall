@@ -82,6 +82,8 @@ export interface GenRenewReq {
   kind: GenKind;
   until: string;
   now: number;
+  /** The slot holds a remote lease it acquired: its absence means someone else finished the day (lost). */
+  expectLease?: boolean;
 }
 
 export interface GenReleaseReq {
@@ -303,7 +305,7 @@ export function applyGenRenew(
   gc: GenControl,
   req: GenRenewReq
 ): { ok: true; next: GenControl; write: boolean } | { ok: false } {
-  if (!gc.lease) return { ok: true, next: gc, write: false };
+  if (!gc.lease) return req.expectLease ? { ok: false } : { ok: true, next: gc, write: false };
   if (gc.lease.token !== req.token) return { ok: false };
   return {
     ok: true,
@@ -446,7 +448,8 @@ function makeSlot(
   dir: string,
   date: string,
   req: GenAcquireReq,
-  remote?: GenRemote | null
+  remote?: GenRemote | null,
+  remoteAcquired = false
 ): GenSlot {
   const token = req.token;
   const billable = { calls: 0 };
@@ -460,9 +463,9 @@ function makeSlot(
       if (released) return !fenced;
       if (fenced) return false;
       const now = nowOverride ?? Date.now();
-      const rr: GenRenewReq = { owner: req.owner, token, kind: req.kind, until, now };
+      const rr: GenRenewReq = { owner: req.owner, token, kind: req.kind, until, now, ...(remoteAcquired ? { expectLease: true } : {}) };
       const cur = readLocalGenFile(dir, date);
-      const localRes = applyGenRenew(sanitizeGenControl(cur), rr);
+      const localRes = applyGenRenew(sanitizeGenControl(cur), { ...rr, expectLease: false });
       if (localRes.ok && localRes.write) {
         writeLocalGenFile(dir, date, {
           ...localRes.next,
@@ -668,7 +671,7 @@ export async function acquireGenSlot(
   };
   writeLocalGenFile(dir, date, nextState);
 
-  return { ok: true, slot: makeSlot(dir, date, req, opts.remote) };
+  return { ok: true, slot: makeSlot(dir, date, req, opts.remote, leaseMode === 'firestore') };
 }
 
 export function readGenDiag(dir: string, date: string, now = Date.now()): GenDiag {

@@ -521,6 +521,9 @@ test('gen lease renew: refreshes beatAt on our lease, reports lost for another t
     assert.equal(readGc().lease, undefined);
     assert.equal(await renewLectureGenLease(secret, date, rq('tok-1', t0 + 50_000)), 'ok');
     assert.equal(readGc().lease, undefined);
+    // …but a slot that holds the remote lease learns the day was finished by someone else
+    assert.equal(await renewLectureGenLease(secret, date, { ...rq('tok-1', t0 + 60_000), expectLease: true }), 'lost');
+    assert.equal(readGc().lease, undefined);
   } finally {
     (globalThis as any).fetch = realFetch;
   }

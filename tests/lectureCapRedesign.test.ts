@@ -464,6 +464,11 @@ test('renew never resurrects a released lease, and a late release from a fenced 
       write: false,
       next: { genCount: 1 },
     });
+    assert.deepEqual(
+      applyGenRenew({ genCount: 1 }, { owner: 'o', token: 't', kind: 'job', until: new Date(T0).toISOString(), now: T0, expectLease: true }),
+      { ok: false },
+      'a slot that holds a remote lease treats its disappearance as lost'
+    );
     const a = await acquireGenSlot(dir, DATE, { kind: 'job', ttlMs: 60_000, remote: mem.remote, now: T0 });
     assert.ok(a.ok);
     if (!a.ok) return;
@@ -480,6 +485,7 @@ test('renew never resurrects a released lease, and a late release from a fenced 
     mem.set({ ...mem.get(), lease: { owner: 'owner-B', token: 'tok-B', kind: 'rebuild', until: new Date(T0 + 400_000).toISOString(), beatAt: new Date(T0 + 11_000).toISOString() } });
     assert.equal(await b.slot.renew(T0 + 12_000), false, 'taken over');
     mem.set({ genCount: 1, rebuildCount: 1, callCount: 20 }); // the new holder finished and released
+    assert.equal(await b.slot.renew(T0 + 15_000), false, 'a lease that vanished under a remote-acquired slot means lost');
     await b.slot.release({ success: false, code: 'STEP_TIMEOUT', now: T0 + 20_000 });
     const gc = mem.get();
     assert.equal(gc.failStreak, undefined, 'the finished day keeps its clean streak');
@@ -514,6 +520,36 @@ test('diag.json shows dailyRebuildCount and dailyCallCount once they are non-zer
     assert.equal(diag.dailyRebuildCount, 3);
     assert.equal(diag.dailyCallCount, 41);
     assert.equal(diag.dailyGenCount, 1);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('11/27 feed path: a foreign-lease skip asks the feed to come back in ~30 s, not after the 31-minute lease TTL', async () => {
+  const uid = uidFor('leaseskip');
+  const remote: GenRemote = {
+    async acquire(_d, r) {
+      return {
+        ok: false,
+        skip: { reason: 'lease', at: new Date(r.now).toISOString(), until: new Date(r.now + 31 * 60_000).toISOString() },
+        gc: { genCount: 0 },
+      };
+    },
+    async release() {},
+  };
+  try {
+    const t = Date.now();
+    startLectureJob(ai, uid, DATE, inputs(), [], {
+      generateScriptFn: async () => ({ title: 'skip', items: items(), coachNote: '첫 문장. 둘째 문장.' }),
+      synthesizeFn: async () => silentPcm(),
+      encodeFn: wavEncode,
+      genRemote: remote,
+    });
+    await waitFor(() => Boolean(readLectureState(uid, DATE)?.audioRetryAfter));
+    const st = readLectureState(uid, DATE)!;
+    assert.equal(st.error, 'GEN_SKIPPED');
+    const waitMs = Date.parse(st.audioRetryAfter!) - t;
+    assert.ok(waitMs > 0 && waitMs <= 35_000, `retry in ${waitMs} ms`);
   } finally {
     cleanup(uid);
   }
