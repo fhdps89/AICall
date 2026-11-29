@@ -10,7 +10,7 @@ import {
   type MistakeData,
 } from "../firebase/db";
 import { authJson } from "../api/authFetch";
-import { pickLectureMistakes } from "../lecture/lectureService";
+import { applyDeliveredLectures, pickLectureMistakes } from "../lecture/lectureService";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
 import { createFeedSyncGate, type FeedSyncOptions } from "./feedSyncGate";
 export { isAfterFeedDeliveryCutoffKst } from "./feedCutoff";
@@ -49,6 +49,8 @@ export interface SyncFeedDeps {
   ) => Promise<{ newMistakes: unknown[]; reviewMistakes: unknown[] }>;
   authJson: (path: string, body: unknown) => Promise<unknown>;
   today: () => string;
+  /** X-07: promote review items of lectures the server reports as delivered to Telegram. Optional (tests, older callers). */
+  applyDelivered?: (uid: string, delivered: unknown) => Promise<unknown>;
 }
 
 export async function syncFeedWith(
@@ -69,7 +71,15 @@ export async function syncFeedWith(
     quizCount: Math.min(due.length, 10),
     autoRegenerate: opts.autoRegenerate !== false,
     ...picked,
-  })) as { deletedPrevious?: boolean } | undefined;
+  })) as { deletedPrevious?: boolean; delivered?: unknown } | undefined;
+  if (deps.applyDelivered && Array.isArray(res?.delivered) && res.delivered.length > 0) {
+    // A failed promotion must never fail the sync (the secret rotation depends on it); the next sync tries again.
+    try {
+      await deps.applyDelivered(uid, res.delivered);
+    } catch (err) {
+      console.warn("[feed] delivered apply failed:", err);
+    }
+  }
   if (opts.requireDeletedPrevious && res?.deletedPrevious !== true) {
     throw new FeedRotationIncompleteError();
   }
@@ -89,6 +99,7 @@ export async function syncFeed(
       pickLectureMistakes,
       authJson,
       today: getKSTToday,
+      applyDelivered: applyDeliveredLectures,
     },
     uid,
     secretOverride,

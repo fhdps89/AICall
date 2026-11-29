@@ -97,5 +97,5 @@ test('wiring: rotation requires the server confirmation, and /api/feed/sync answ
   const src = fs.readFileSync('src/services/feed/feedService.ts', 'utf8');
   assert.match(src, /requireDeletedPrevious: true/);
   const server = fs.readFileSync('server.ts', 'utf8');
-  assert.match(server, /res\.json\(\{ ok: true, backedUp, deletedPrevious \}\)/);
+  assert.match(server, /res\.json\(\{ ok: true, backedUp, deletedPrevious, delivered \}\)/);
 });

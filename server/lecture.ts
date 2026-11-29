@@ -337,7 +337,9 @@ export interface LectureState {
   audioBackup?: AudioBackupResult;
   audioProgress?: { completed: number; total: number };
   error?: string;
+  /** Set by POST /feed/:secret/delivered once the box sent this exact version (`createdAt`) to Telegram. */
   deliveredAt?: string;
+  tgMessageId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -419,9 +421,34 @@ export function readLectureState(uid: string, date: string, now = Date.now()): L
   return audioRebuildOverlay(state, running.has(key), now);
 }
 
+/**
+ * `deliveredAt`/`tgMessageId` belong to one version (`createdAt`). Any other writer of that same version (audio
+ * rebuild, restored backup, backup result) must not drop them, while a new version (force regeneration) starts undelivered.
+ */
+function carryDeliveredFields(state: LectureState, target: string): void {
+  if (state.deliveredAt) return;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(target, 'utf-8');
+  } catch {
+    return;
+  }
+  if (!raw.includes('"deliveredAt"')) return;
+  try {
+    const prev = JSON.parse(raw) as Partial<LectureState>;
+    if (prev.deliveredAt && prev.createdAt === state.createdAt) {
+      state.deliveredAt = prev.deliveredAt;
+      if (prev.tgMessageId && !state.tgMessageId) state.tgMessageId = prev.tgMessageId;
+    }
+  } catch {
+    /* unreadable previous state: nothing to carry */
+  }
+}
+
 function writeLectureState(state: LectureState): void {
   state.updatedAt = new Date().toISOString();
   const target = path.join(userDir(state.uid), `${safeDate(state.date)}.json`);
+  carryDeliveredFields(state, target);
   const tmp = `${target}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
@@ -434,6 +461,47 @@ function writeLectureState(state: LectureState): void {
     }
     throw err;
   }
+}
+
+export type MarkLectureDeliveredResult =
+  | { ok: true; state: LectureState; alreadyRecorded: boolean; duplicateMessage: boolean }
+  | { ok: false; reason: 'NOT_FOUND' | 'NOT_READY' | 'CREATED_AT_MISMATCH' };
+
+/**
+ * Record that the box sent the lecture version `createdAt` to Telegram (PR-10). Reads the file as stored (not the
+ * INTERRUPTED/rebuild overlay of readLectureState) so the overlay is never written back. Idempotent: a version that
+ * already has `deliveredAt` keeps its first `deliveredAt`/`tgMessageId`. A different version is refused, because
+ * `deliveredAt` stops auto-regeneration and promotes review items of the lecture that was actually heard.
+ */
+export function markLectureDelivered(
+  uid: string,
+  date: string,
+  input: { createdAt: string; tgMessageId: string; now?: number }
+): MarkLectureDeliveredResult {
+  const file = path.join(userDir(uid), `${safeDate(date)}.json`);
+  let state: LectureState;
+  try {
+    state = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  } catch {
+    return { ok: false, reason: 'NOT_FOUND' };
+  }
+  if (state.createdAt !== input.createdAt) return { ok: false, reason: 'CREATED_AT_MISMATCH' };
+  if (state.status !== 'ready') return { ok: false, reason: 'NOT_READY' };
+  if (state.deliveredAt) {
+    return {
+      ok: true,
+      state,
+      alreadyRecorded: true,
+      duplicateMessage: Boolean(state.tgMessageId) && state.tgMessageId !== input.tgMessageId,
+    };
+  }
+  const next: LectureState = {
+    ...state,
+    deliveredAt: new Date(input.now ?? Date.now()).toISOString(),
+    tgMessageId: input.tgMessageId,
+  };
+  writeLectureState(next);
+  return { ok: true, state: next, alreadyRecorded: false, duplicateMessage: false };
 }
 
 export function lectureAudioPath(uid: string, date: string): string | null {

@@ -19,7 +19,8 @@ import {
   type SessionData,
 } from "../firebase/db";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
-import { completeLectureWith } from "./lectureComplete";
+import { isQaMode } from "../../data/qaMode";
+import { applyDeliveredWith, completeLectureWith, type DeliveredApplyResult } from "./lectureComplete";
 import { authFetch, authJson } from "../api/authFetch";
 import { recordUsage } from "../usage/usageService";
 import {
@@ -682,5 +683,22 @@ export async function completeLecture(uid: string, lecture: LectureDoc): Promise
     },
     uid,
     lecture
+  );
+}
+
+/**
+ * X-07: apply the `delivered` list of a feed sync response. Lectures the box sent to Telegram count as heard:
+ * `completeLecture` (transaction-claimed, so once) runs for those whose app document is the same version and not
+ * yet listened. QA mode and any other case are skipped, see applyDeliveredWith.
+ */
+export async function applyDeliveredLectures(uid: string, delivered: unknown): Promise<DeliveredApplyResult> {
+  return applyDeliveredWith(
+    {
+      getLecture: (userId, date) => getLecture(userId, date),
+      complete: (userId, lecture) => completeLecture(userId, lecture as LectureDoc),
+      isQa: isQaMode,
+    },
+    uid,
+    delivered
   );
 }

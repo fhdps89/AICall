@@ -5,8 +5,11 @@ import path from 'path';
 import type { GoogleGenAI } from '@google/genai';
 import {
   DATA_DIR,
+  installBackupLectureWithoutAudio,
   lectureRebuildInFlight,
   previousLectureInputNewIds,
+  readLectureState,
+  recordLectureBackupResult,
   startLectureAudioRebuild,
   type LectureMistakeInput,
   type LecturePcm,
@@ -18,6 +21,9 @@ import {
   isBeforeFeedStartKst,
   buildFeedToday,
   buildFeedDiag,
+  handleFeedDelivered,
+  listRecentDelivered,
+  FeedBackupUnavailableError,
   renderFeedHtml,
   shouldAutoRegenerate,
   maybeAutoRegenerateToday,
@@ -364,6 +370,7 @@ test('7) buildFeedToday returns status:failed + diagnostic fields for failed lec
       'audioUrl',
       'audioRestoring',
       'quizCount',
+      'createdAt', // PR-10: the version the box reports back with POST /delivered
     ]);
     assert.equal(readyWithAudio.status, 'ready');
     assert.ok(readyWithAudio.audioUrl);
@@ -918,6 +925,309 @@ test('12) shouldAutoRegenerate and maybeAutoRegenerateToday exclude previous rea
       receivedNew.map((m) => m.id),
       ['n1', 'n2']
     );
+  } finally {
+    cleanup(uid);
+  }
+});
+
+// ---- PR-10: POST /feed/:secret/delivered ----
+
+const DELIVERED_TODAY = '2026-11-29';
+const DELIVERED_CREATED = '2026-11-28T20:10:00.000Z';
+
+function fakeRes() {
+  const out: { status: number; body: unknown; headers: Record<string, string> } = { status: 200, body: undefined, headers: {} };
+  const res = {
+    set(k: string, v: string) {
+      out.headers[k.toLowerCase()] = v;
+      return res;
+    },
+    status(code: number) {
+      out.status = code;
+      return res;
+    },
+    json(body: unknown) {
+      out.body = body;
+      return res;
+    },
+    send(body: unknown) {
+      out.body = body;
+      return res;
+    },
+  };
+  return { res, out };
+}
+
+function writeLecture(uid: string, date: string, state: LectureState) {
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(state));
+}
+
+async function postDelivered(uid: string, body: unknown, now = Date.parse('2026-11-28T21:40:00.000Z')) {
+  const { res, out } = fakeRes();
+  await handleFeedDelivered('s'.repeat(48), body, res, {
+    loadFeed: async () => feedState(uid),
+    today: DELIVERED_TODAY,
+    now,
+  });
+  return out;
+}
+
+test('13) POST delivered records deliveredAt/tgMessageId, repeats are idempotent 200, and PR-02 then stops auto-regeneration', async () => {
+  const uid = uidFor('delivered_ok');
+  try {
+    writeLecture(
+      uid,
+      DELIVERED_TODAY,
+      lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED, reviewMistakeIds: ['r1', 'r2'], newMistakeIds: ['m1'] })
+    );
+    const first = await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 4321 });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body, {
+      ok: true,
+      date: DELIVERED_TODAY,
+      deliveredAt: '2026-11-28T21:40:00.000Z',
+      alreadyRecorded: false,
+    });
+    const stored = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'lectures', uid, `${DELIVERED_TODAY}.json`), 'utf-8'));
+    assert.equal(stored.deliveredAt, '2026-11-28T21:40:00.000Z');
+    assert.equal(stored.tgMessageId, '4321');
+    assert.equal(stored.status, 'ready');
+    assert.deepEqual(stored.reviewMistakeIds, ['r1', 'r2']);
+
+    // same report again (the box retried): 200, nothing changes
+    const again = await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: '4321' }, Date.parse('2026-11-28T22:00:00.000Z'));
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, {
+      ok: true,
+      date: DELIVERED_TODAY,
+      deliveredAt: '2026-11-28T21:40:00.000Z',
+      alreadyRecorded: true,
+    });
+    // a second Telegram message for the same version is reported, the first record is kept
+    const dup = await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 9999 });
+    assert.equal(dup.status, 200);
+    assert.equal((dup.body as any).duplicateMessage, true);
+    assert.equal(readLectureState(uid, DELIVERED_TODAY)?.tgMessageId, '4321');
+
+    // deliveredAt is what PR-02 reads: a sync with a novel mistake no longer regenerates before 07:30 KST
+    const lecture = readLectureState(uid, DELIVERED_TODAY)!;
+    const st = feedState(uid, {
+      syncedAt: '2026-11-28T21:50:00.000Z',
+      newMistakes: [{ id: 'novel', myPhrase: 'a', naturalPhrase: 'b' }],
+    });
+    assert.equal(shouldAutoRegenerate(lecture, st, Date.parse('2026-11-28T21:55:00.000Z')), false);
+    assert.equal(shouldAutoRegenerate({ ...lecture, deliveredAt: undefined }, st, Date.parse('2026-11-28T21:55:00.000Z')), true);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('14) POST delivered rejects invalid input with 400 and records nothing', async () => {
+  const uid = uidFor('delivered_400');
+  try {
+    writeLecture(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED }));
+    const good = { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 77 };
+    const cases: Array<[unknown, string]> = [
+      [undefined, 'BAD_REQUEST'],
+      [null, 'BAD_REQUEST'],
+      ['x', 'BAD_REQUEST'],
+      [[good], 'BAD_REQUEST'],
+      [{ ...good, date: undefined }, 'INVALID_DATE'],
+      [{ ...good, date: 20261129 }, 'INVALID_DATE'],
+      [{ ...good, date: '2026-1-9' }, 'INVALID_DATE'],
+      [{ ...good, date: '2026-02-30' }, 'INVALID_DATE'],
+      [{ ...good, date: '../../etc' }, 'INVALID_DATE'],
+      [{ ...good, date: '2026-11-30' }, 'INVALID_DATE'], // after today
+      [{ ...good, date: '2026-11-21' }, 'INVALID_DATE'], // older than 7 days
+      [{ ...good, createdAt: undefined }, 'INVALID_CREATED_AT'],
+      [{ ...good, createdAt: 'yesterday' }, 'INVALID_CREATED_AT'],
+      [{ ...good, createdAt: `${DELIVERED_CREATED}${'x'.repeat(40)}` }, 'INVALID_CREATED_AT'],
+      [{ ...good, tgMessageId: undefined }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: 0 }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: -5 }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: 1.5 }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: '12ab' }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: '1'.repeat(21) }, 'INVALID_TG_MESSAGE_ID'],
+      [{ ...good, tgMessageId: { n: 1 } }, 'INVALID_TG_MESSAGE_ID'],
+    ];
+    for (const [body, error] of cases) {
+      const r = await postDelivered(uid, body);
+      assert.equal(r.status, 400, JSON.stringify(body));
+      assert.deepEqual(r.body, { ok: false, error }, JSON.stringify(body));
+    }
+    assert.equal(readLectureState(uid, DELIVERED_TODAY)?.deliveredAt, undefined);
+    // the same body is fine once it is valid (a 7-day-old date is still inside the range)
+    assert.equal((await postDelivered(uid, good)).status, 200);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('15) POST delivered: other createdAt -> 409 and not recorded; not ready -> 409; no lecture -> 404; no feed -> 404; backup down -> 503', async () => {
+  const uid = uidFor('delivered_409');
+  try {
+    writeLecture(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED }));
+    const other = await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: '2026-11-28T19:00:00.000Z', tgMessageId: 5 });
+    assert.equal(other.status, 409);
+    assert.deepEqual(other.body, { ok: false, error: 'CREATED_AT_MISMATCH' });
+    assert.equal(readLectureState(uid, DELIVERED_TODAY)?.deliveredAt, undefined);
+
+    // the same version stays refused once it is delivered and then regenerated under a new createdAt
+    assert.equal((await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 5 })).status, 200);
+    const regenerated = await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: '2026-11-28T22:30:00.000Z', tgMessageId: 6 });
+    assert.equal(regenerated.status, 409);
+
+    writeLecture(uid, '2026-11-28', lectureState(uid, '2026-11-28', { status: 'failed', createdAt: DELIVERED_CREATED, error: 'GENERATION_FAILED' }));
+    const failed = await postDelivered(uid, { date: '2026-11-28', createdAt: DELIVERED_CREATED, tgMessageId: 5 });
+    assert.equal(failed.status, 409);
+    assert.deepEqual(failed.body, { ok: false, error: 'LECTURE_NOT_READY' });
+
+    const none = await postDelivered(uid, { date: '2026-11-27', createdAt: DELIVERED_CREATED, tgMessageId: 5 });
+    assert.equal(none.status, 404);
+    assert.deepEqual(none.body, { ok: false, error: 'LECTURE_NOT_FOUND' });
+
+    // no feed for this secret: same 404 as the GET routes, nothing else is read or written
+    const { res, out } = fakeRes();
+    await handleFeedDelivered('x'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 5 }, res, {
+      loadFeed: async () => null,
+      today: DELIVERED_TODAY,
+    });
+    assert.equal(out.status, 404);
+    assert.equal(out.body, 'Not found');
+
+    const down = fakeRes();
+    await handleFeedDelivered('x'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 5 }, down.res, {
+      loadFeed: async () => {
+        throw new FeedBackupUnavailableError();
+      },
+      today: DELIVERED_TODAY,
+    });
+    assert.equal(down.out.status, 503);
+    assert.equal(down.out.headers['retry-after'], '30');
+    assert.deepEqual(down.out.body, { error: 'BACKUP_UNAVAILABLE' });
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('16) deliveredAt survives writes of the same version and is dropped for a new version', async () => {
+  const uid = uidFor('delivered_carry');
+  try {
+    writeLecture(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED }));
+    await postDelivered(uid, { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 42 });
+    // a backup result and a restored backup (no deliveredAt in it) of the same version keep the record
+    recordLectureBackupResult(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED }, { result: 'ok', chunks: 1 } as any);
+    assert.equal(readLectureState(uid, DELIVERED_TODAY)?.deliveredAt, '2026-11-28T21:40:00.000Z');
+    installBackupLectureWithoutAudio(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED }));
+    const kept = readLectureState(uid, DELIVERED_TODAY)!;
+    assert.equal(kept.deliveredAt, '2026-11-28T21:40:00.000Z');
+    assert.equal(kept.tgMessageId, '42');
+    // another version (regeneration) starts undelivered
+    installBackupLectureWithoutAudio(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: '2026-11-28T22:30:00.000Z' }));
+    const fresh = readLectureState(uid, DELIVERED_TODAY)!;
+    assert.equal(fresh.deliveredAt, undefined);
+    assert.equal(fresh.tgMessageId, undefined);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('17) listRecentDelivered lists ready delivered lectures of the last 3 KST days, newest first, with reviewMistakeIds', () => {
+  const uid = uidFor('delivered_list');
+  try {
+    const mk = (date: string, extra: Partial<LectureState>) =>
+      writeLecture(uid, date, lectureState(uid, date, { createdAt: `${date}T00:30:00.000Z`, ...extra }));
+    mk('2026-11-29', { deliveredAt: '2026-11-28T21:40:00.000Z', reviewMistakeIds: ['a', 'b'] });
+    mk('2026-11-28', { reviewMistakeIds: ['c'] }); // not delivered
+    mk('2026-11-27', { deliveredAt: '2026-11-26T21:40:00.000Z', reviewMistakeIds: [] });
+    mk('2026-11-26', { deliveredAt: '2026-11-25T21:40:00.000Z', reviewMistakeIds: ['old'] }); // outside the window
+    assert.deepEqual(listRecentDelivered(uid, '2026-11-29'), [
+      { date: '2026-11-29', createdAt: '2026-11-29T00:30:00.000Z', reviewMistakeIds: ['a', 'b'] },
+      { date: '2026-11-27', createdAt: '2026-11-27T00:30:00.000Z', reviewMistakeIds: [] },
+    ]);
+    assert.equal(listRecentDelivered(uid, '2026-11-29', 4).length, 3);
+    mk('2026-11-29', { status: 'failed', error: 'GENERATION_FAILED', deliveredAt: '2026-11-28T21:40:00.000Z' });
+    assert.equal(listRecentDelivered(uid, '2026-11-29').some((e) => e.date === '2026-11-29'), false);
+    assert.deepEqual(listRecentDelivered('test_sched_none_' + process.pid, '2026-11-29'), []);
+  } finally {
+    cleanup(uid);
+    cleanup('test_sched_none_' + process.pid);
+  }
+});
+
+test('18) gate r1: delivered is saved to the days backup, recorded on the backup after a cold start, and today.json carries createdAt', async () => {
+  const { sanitizeReadyLectureForBackup } = await import('../server/feedStore.ts');
+  const uid = uidFor('delivered_backup');
+  try {
+    // local state present: the recorded delivery is written to the backup (once; a repeat does not write again)
+    writeLecture(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED, reviewMistakeIds: ['r1'] }));
+    const saved: LectureState[] = [];
+    const deps = (extra: Record<string, unknown> = {}) => ({
+      loadFeed: async () => feedState(uid),
+      today: DELIVERED_TODAY,
+      now: Date.parse('2026-11-28T21:40:00.000Z'),
+      saveLectureBackup: async (_s: string, st: LectureState) => { saved.push(st); },
+      ...extra,
+    });
+    const a = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 7 }, a.res, deps());
+    assert.equal(a.out.status, 200);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].deliveredAt, '2026-11-28T21:40:00.000Z');
+    assert.equal(saved[0].tgMessageId, '7');
+    const again = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 7 }, again.res, deps());
+    assert.equal(saved.length, 1, 'idempotent repeat does not rewrite the backup');
+
+    // the backup keeps the fields (restore copies them back into the local state)
+    const clean = sanitizeReadyLectureForBackup({ ...saved[0], script: [{ kind: 'new', text: 'x' }] as any })!;
+    assert.equal(clean.deliveredAt, '2026-11-28T21:40:00.000Z');
+    assert.equal(clean.tgMessageId, '7');
+
+    // cold start: no local file, the backup is ready and the same version -> recorded on the backup
+    cleanup(uid);
+    saved.length = 0;
+    const backup = lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED });
+    const cold = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: '9' }, cold.res,
+      deps({ loadLectureBackup: async () => backup }));
+    assert.equal(cold.out.status, 200);
+    assert.equal((cold.out.body as any).alreadyRecorded, false);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].deliveredAt, '2026-11-28T21:40:00.000Z');
+    assert.equal(saved[0].tgMessageId, '9');
+    // cold start, backup already delivered -> 200 alreadyRecorded, no write; other version -> 409; backup down -> 503
+    const rec = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 9 }, rec.res,
+      deps({ loadLectureBackup: async () => ({ ...backup, deliveredAt: '2026-11-28T21:41:00.000Z' }) }));
+    assert.equal(rec.out.status, 200);
+    assert.equal((rec.out.body as any).alreadyRecorded, true);
+    assert.equal(saved.length, 1);
+    const mis = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: '2026-11-28T20:00:00.000Z', tgMessageId: 9 }, mis.res,
+      deps({ loadLectureBackup: async () => backup }));
+    assert.equal(mis.out.status, 409);
+    const down = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 9 }, down.res,
+      deps({ loadLectureBackup: async () => { throw new Error('down'); } }));
+    assert.equal(down.out.status, 503);
+    const none = fakeRes();
+    await handleFeedDelivered('s'.repeat(48), { date: DELIVERED_TODAY, createdAt: DELIVERED_CREATED, tgMessageId: 9 }, none.res,
+      deps({ loadLectureBackup: async () => null }));
+    assert.equal(none.out.status, 404);
+
+    // today.json: a ready lecture exposes its version so the box can report it back
+    const dir = path.join(DATA_DIR, 'lectures', uid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${DELIVERED_TODAY}.mp3`), Buffer.from([0xff, 0xfb, 0x90, 0x00]));
+    writeLecture(uid, DELIVERED_TODAY, lectureState(uid, DELIVERED_TODAY, { createdAt: DELIVERED_CREATED, audioFile: `${DELIVERED_TODAY}.mp3` } as any));
+    const today = buildFeedToday(ai, feedState(uid), 'https://example.test', {
+      date: DELIVERED_TODAY, now: Date.parse('2026-11-28T22:00:00.000Z'), genRemote: null,
+    } as any);
+    assert.equal(today.status, 'ready');
+    assert.equal(today.createdAt, DELIVERED_CREATED);
   } finally {
     cleanup(uid);
   }

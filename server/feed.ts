@@ -25,6 +25,7 @@ import {
   maxCreatedAtIso,
   lectureGenDiag,
   lectureInputIdSet,
+  markLectureDelivered,
   peekLectureGenGate,
   previousLectureInputNewIds,
   LECTURE_AUDIO_MISSING,
@@ -38,6 +39,7 @@ import {
   loadFeedBackup,
   loadLectureBackup,
   persistLectureBackups,
+  saveLectureBackup,
   saveLectureFailureBackup,
   type FeedBackup,
 } from './feedStore.ts';
@@ -288,6 +290,177 @@ export async function loadFeedForRoute(
   }
 }
 
+/** Days (KST, today included) of delivered lectures that /api/feed/sync reports back to the app. */
+export const FEED_DELIVERED_SYNC_DAYS = 3;
+/** The box may report a delivery up to this many days after the lecture date. */
+const FEED_DELIVERED_MAX_AGE_DAYS = 7;
+const MAX_DELIVERED_REVIEW_IDS = 50;
+
+export interface FeedDeliveredEntry {
+  date: string;
+  createdAt: string;
+  reviewMistakeIds: string[];
+}
+
+function shiftKstDate(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00.000Z`) + days * 86400e3).toISOString().slice(0, 10);
+}
+
+/**
+ * Lectures of the last `days` KST days that the box already sent to Telegram, newest first. The app promotes the
+ * review items of exactly this version once (X-07); `createdAt` lets it skip a lecture it holds in another version.
+ */
+export function listRecentDelivered(
+  uid: string,
+  today: string,
+  days = FEED_DELIVERED_SYNC_DAYS,
+  now = Date.now()
+): FeedDeliveredEntry[] {
+  const out: FeedDeliveredEntry[] = [];
+  for (let i = 0; i < days; i++) {
+    const date = shiftKstDate(today, -i);
+    const lecture = readLectureState(uid, date, now);
+    if (!lecture || lecture.status !== 'ready' || !lecture.deliveredAt || !lecture.createdAt) continue;
+    const ids = (Array.isArray(lecture.reviewMistakeIds) ? lecture.reviewMistakeIds : []).filter(
+      (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+    );
+    out.push({ date, createdAt: lecture.createdAt, reviewMistakeIds: ids.slice(0, MAX_DELIVERED_REVIEW_IDS) });
+  }
+  return out;
+}
+
+export interface FeedDeliveredInput {
+  date: string;
+  createdAt: string;
+  tgMessageId: string;
+}
+
+export type ParseFeedDeliveredResult =
+  | { ok: true; value: FeedDeliveredInput }
+  | { ok: false; error: 'BAD_REQUEST' | 'INVALID_DATE' | 'INVALID_CREATED_AT' | 'INVALID_TG_MESSAGE_ID' };
+
+/** Validate the box's `{ date, createdAt, tgMessageId }` body. `today` is the KST date used for the range check. */
+export function parseFeedDeliveredBody(body: unknown, today: string): ParseFeedDeliveredResult {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'BAD_REQUEST' };
+  const { date, createdAt, tgMessageId } = body as Record<string, unknown>;
+  if (
+    typeof date !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+    Number.isNaN(Date.parse(`${date}T00:00:00.000Z`)) ||
+    shiftKstDate(date, 0) !== date ||
+    date > today ||
+    date < shiftKstDate(today, -FEED_DELIVERED_MAX_AGE_DAYS)
+  ) {
+    return { ok: false, error: 'INVALID_DATE' };
+  }
+  if (typeof createdAt !== 'string' || createdAt.length < 20 || createdAt.length > 40 || !Number.isFinite(Date.parse(createdAt))) {
+    return { ok: false, error: 'INVALID_CREATED_AT' };
+  }
+  let msgId: string | null = null;
+  if (typeof tgMessageId === 'number' && Number.isSafeInteger(tgMessageId) && tgMessageId > 0) msgId = String(tgMessageId);
+  else if (typeof tgMessageId === 'string' && /^[1-9]\d{0,19}$/.test(tgMessageId)) msgId = tgMessageId;
+  if (!msgId) return { ok: false, error: 'INVALID_TG_MESSAGE_ID' };
+  return { ok: true, value: { date, createdAt, tgMessageId: msgId } };
+}
+
+export interface FeedDeliveredDeps extends LoadFeedRouteDeps {
+  today?: string;
+  now?: number;
+  /** Firestore days backup (tests inject fakes). */
+  loadLectureBackup?: typeof loadLectureBackup;
+  saveLectureBackup?: typeof saveLectureBackup;
+}
+
+/**
+ * POST /feed/:secret/delivered (PR-10): the box tells the server it sent the lecture version `createdAt` to Telegram.
+ * 200 {ok, alreadyRecorded}; 400 invalid body; 404 unknown secret / no lecture that day; 409 another version
+ * (CREATED_AT_MISMATCH) or a lecture that is not ready; 500 WRITE_FAILED (box may retry); 503 + Retry-After when the feed backup cannot be read
+ * (same as the GET routes). The version must match: a regenerated lecture is a different lecture, so a stale report
+ * is refused and the box does not retry a 409.
+ */
+export async function handleFeedDelivered(
+  secret: string,
+  body: unknown,
+  res: FeedRouteResponse,
+  deps: FeedDeliveredDeps = {}
+): Promise<void> {
+  const st = await loadFeedForRoute(secret, res, deps);
+  if (!st) return;
+  const parsed = parseFeedDeliveredBody(body, deps.today ?? kstToday());
+  if (!parsed.ok) {
+    res.status(400).json({ ok: false, error: parsed.error });
+    return;
+  }
+  const { date, createdAt, tgMessageId } = parsed.value;
+  let result: ReturnType<typeof markLectureDelivered>;
+  try {
+    result = markLectureDelivered(st.uid, date, { createdAt, tgMessageId, now: deps.now });
+  } catch (err: any) {
+    console.warn('[feed] could not record delivered:', String(err?.name || 'Error'));
+    res.status(500).json({ ok: false, error: 'WRITE_FAILED' });
+    return;
+  }
+  const loadBackup = deps.loadLectureBackup ?? loadLectureBackup;
+  const saveBackup = deps.saveLectureBackup ?? saveLectureBackup;
+  if (!result.ok && result.reason === 'NOT_FOUND') {
+    // Cold start (container restarted after the morning lecture): the local state is gone, the days backup is not.
+    // Record the delivery on the backup itself; a later restore copies it back into the local state.
+    let backup: LectureState | null;
+    try {
+      backup = await loadBackup(st.secret, date);
+    } catch {
+      res.set('Retry-After', '30');
+      res.status(503).json({ ok: false, error: 'BACKUP_UNAVAILABLE' });
+      return;
+    }
+    if (!backup || backup.status !== 'ready') {
+      res.status(404).json({ ok: false, error: 'LECTURE_NOT_FOUND' });
+      return;
+    }
+    if (backup.createdAt !== createdAt) {
+      res.status(409).json({ ok: false, error: 'CREATED_AT_MISMATCH' });
+      return;
+    }
+    if (backup.deliveredAt) {
+      const duplicateMessage = Boolean(backup.tgMessageId) && backup.tgMessageId !== tgMessageId;
+      if (duplicateMessage) console.warn('[feed] delivered reported again with a different Telegram message', date);
+      res.json({ ok: true, date, deliveredAt: backup.deliveredAt, alreadyRecorded: true, ...(duplicateMessage ? { duplicateMessage: true } : {}) });
+      return;
+    }
+    const deliveredAt = new Date(deps.now ?? Date.now()).toISOString();
+    try {
+      await saveBackup(st.secret, { ...backup, deliveredAt, tgMessageId });
+    } catch {
+      // saveLectureBackup already queued a retry; the box may also retry (idempotent).
+      res.set('Retry-After', '30');
+      res.status(503).json({ ok: false, error: 'BACKUP_UNAVAILABLE' });
+      return;
+    }
+    res.json({ ok: true, date, deliveredAt, alreadyRecorded: false });
+    return;
+  }
+  if (!result.ok) {
+    res.status(409).json({ ok: false, error: result.reason === 'NOT_READY' ? 'LECTURE_NOT_READY' : 'CREATED_AT_MISMATCH' });
+    return;
+  }
+  if (!result.alreadyRecorded) {
+    // Keep the delivery across a container restart. A failure queues saveLectureBackup's own retry.
+    try {
+      await saveBackup(st.secret, result.state);
+    } catch (err: any) {
+      console.warn('[feed] delivered backup deferred:', String(err?.message || 'Error'));
+    }
+  }
+  if (result.duplicateMessage) console.warn('[feed] delivered reported again with a different Telegram message', date);
+  res.json({
+    ok: true,
+    date,
+    deliveredAt: result.state.deliveredAt,
+    alreadyRecorded: result.alreadyRecorded,
+    ...(result.duplicateMessage ? { duplicateMessage: true } : {}),
+  });
+}
+
 export interface FeedToday {
   date: string;
   status: 'ready' | 'generating' | 'waiting' | 'nothing' | 'failed';
@@ -306,6 +479,8 @@ export interface FeedToday {
   dailyGenCap?: number;
   /** A force regeneration of this ready lecture is running; `audioUrl` keeps the ready lecture's audio until it is swapped. */
   regenerating?: boolean;
+  /** Version of a ready lecture with audio (only then is it sent). The box sends it back with POST /feed/:secret/delivered (PR-10). */
+  createdAt?: string;
 }
 
 export interface FeedDiag {
@@ -745,6 +920,7 @@ export function buildFeedToday(
       return {
         ...base,
         status: 'ready',
+        createdAt: lecture.createdAt,
         title: lecture.title || null,
         itemCount: lecture.itemCount || 0,
         coachNote: lecture.coachNote || null,
