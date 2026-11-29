@@ -5,7 +5,7 @@
  */
 import { sessionCallSeconds, SHORT_SESSION_SEC, isQaMistake } from "./lecturePick.ts";
 import type { SessionTiming } from "./lecturePick.ts";
-import { FILLER_WORDS } from "../review/speechCheck.ts";
+import { FILLER_WORDS, hasLearnerSpeech } from "../review/speechCheck.ts";
 
 export const MAX_NEW_FROM_SESSIONS = 20;
 export const SUPPLEMENT_MAX_ITEMS = 8;
@@ -20,6 +20,7 @@ export interface ReviewMistakeLike {
   naturalPhrase?: string;
   reason?: string;
   hidden?: boolean;
+  unverified?: boolean;
   sourceStt?: string;
 }
 
@@ -209,6 +210,30 @@ export function phrasesAreDuplicate(a: string, b: string): boolean {
   return false;
 }
 
+/**
+ * Verify primary review mistakes against the user's transcript corpus.
+ * Marks unverified items with `unverified: true` instead of dropping them,
+ * and fails open when the corpus is empty or contains no learner speech.
+ */
+export function markUnverifiedMistakes<T extends { myPhrase?: string; unverified?: boolean }>(
+  mistakes: T[] | unknown,
+  corpus: string
+): T[] {
+  if (!Array.isArray(mistakes)) return [];
+  const rawCorpus = String(corpus || "").trim();
+  if (!rawCorpus || !hasLearnerSpeech(rawCorpus)) {
+    return mistakes as T[];
+  }
+  return mistakes.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const phrase = String((item as { myPhrase?: unknown }).myPhrase || "").trim();
+    if (!phrase || !verifyAgainstTranscript(phrase, rawCorpus).ok) {
+      return { ...item, unverified: true };
+    }
+    return item;
+  });
+}
+
 export interface MergedSupplementItem {
   myPhrase: string;
   naturalPhrase: string;
@@ -328,7 +353,7 @@ export function extractReviewLectureItems(
     idForIndex: (index: number) => string
   ) => {
     (list || []).forEach((m, index) => {
-      if (!m || m.hidden) return;
+      if (!m || m.hidden || m.unverified) return;
       const myPhrase = String(m.myPhrase || "").trim();
       const naturalPhrase = String(m.naturalPhrase || "").trim();
       if (!myPhrase || !naturalPhrase) return;
@@ -380,7 +405,7 @@ export function planBackfill(
   const idPatches: Array<{ index: number; id: string }> = [];
 
   (reviewMistakes || []).forEach((item, index) => {
-    if (!item || item.hidden) return;
+    if (!item || item.hidden || item.unverified) return;
     const phrase = normalizeUtterance(String(item.myPhrase || ""));
     if (!phrase) return;
     const match = matchPool.find(

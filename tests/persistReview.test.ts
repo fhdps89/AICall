@@ -92,6 +92,7 @@ function makeFakeDeps(
     },
     advanceGoalAfterCompletedCall: async () => {
       calls.push('advanceGoalAfterCompletedCall');
+      return 'advanced';
     },
     ...overrides,
   };
@@ -119,6 +120,7 @@ test('A5: normal call runs full sequence in order and saves primary + transcript
     advanceGoalAfterCompletedCall: async (uid, goalId, lessonIndex) => {
       calls.push('advanceGoalAfterCompletedCall');
       advanceArgs = [uid, goalId, lessonIndex];
+      return 'advanced';
     },
   });
 
@@ -173,7 +175,8 @@ test('A7: normal call does not throw and does not advance lesson when saveSessio
 
   const res = await persistReviewOutcome(deps, makeBaseInput({ isQa: false }));
 
-  assert.equal(res.review.lessonAdvanced, true);
+  assert.equal(res.review.reviewSaved, false);
+  assert.notEqual(res.review.lessonAdvanced, true);
   assert.ok(!calls.includes('advanceGoalAfterCompletedCall'));
 });
 
@@ -219,4 +222,122 @@ test('A9: QA call with only unknown ids in usedCorrectly does not call applyCall
   assert.deepEqual(calls, ['saveSessionReview']);
   assert.deepEqual(res.review.usedCorrectly, []);
   assert.deepEqual(res.review.usedCorrectlyItems, []);
+});
+
+test('PR-03: b5AppliedAt skips applyCallMistakeUpdates on rerun and marks b5AppliedAt after first apply', async () => {
+  const firstCalls: string[] = [];
+  let recordedB5At: string | undefined;
+  const firstDeps = makeFakeDeps(firstCalls, {
+    markSessionB5Applied: async (_uid, _sid, appliedAt) => {
+      firstCalls.push('markSessionB5Applied');
+      recordedB5At = appliedAt;
+    },
+  });
+  await persistReviewOutcome(firstDeps, makeBaseInput({ isQa: false }));
+  assert.ok(firstCalls.includes('applyCallMistakeUpdates'));
+  assert.ok(firstCalls.includes('markSessionB5Applied'));
+  assert.equal(recordedB5At, '2026-11-22T01:00:00.000Z');
+
+  const rerunCalls: string[] = [];
+  const rerunDeps = makeFakeDeps(rerunCalls);
+  const rerunRes = await persistReviewOutcome(
+    rerunDeps,
+    makeBaseInput({
+      isQa: false,
+      session: { b5AppliedAt: '2026-11-22T01:00:00.000Z' },
+    })
+  );
+  assert.ok(!rerunCalls.includes('applyCallMistakeUpdates'));
+  assert.equal(rerunRes.review.usedCorrectlyItems?.length, 1);
+  assert.equal(rerunRes.review.repeatedItems?.length, 1);
+});
+
+test('PR-03: advance failure sets lessonAdvanced=false and records advancePending=true', async () => {
+  const calls: string[] = [];
+  let pendingValue: boolean | undefined;
+  const deps = makeFakeDeps(calls, {
+    advanceGoalAfterCompletedCall: async () => {
+      calls.push('advanceGoalAfterCompletedCall');
+      throw new Error('goal update failed');
+    },
+    setSessionAdvancePending: async (_uid, _sid, pending) => {
+      calls.push('setSessionAdvancePending');
+      pendingValue = pending;
+    },
+  });
+
+  const res = await persistReviewOutcome(deps, makeBaseInput({ isQa: false }));
+
+  assert.equal(res.review.lessonAdvanced, false);
+  assert.equal(res.advancePending, true);
+  assert.equal(pendingValue, true);
+  assert.ok(calls.includes('saveSessionReview'));
+  assert.ok(calls.includes('advanceGoalAfterCompletedCall'));
+  assert.ok(calls.includes('setSessionAdvancePending'));
+});
+
+test('PR-03: advance noop keeps lessonAdvanced=false without setting advancePending', async () => {
+  const calls: string[] = [];
+  const deps = makeFakeDeps(calls, {
+    advanceGoalAfterCompletedCall: async () => {
+      calls.push('advanceGoalAfterCompletedCall');
+      return 'noop';
+    },
+    setSessionAdvancePending: async () => {
+      calls.push('setSessionAdvancePending');
+    },
+  });
+
+  const res = await persistReviewOutcome(deps, makeBaseInput({ isQa: false }));
+
+  assert.equal(res.review.lessonAdvanced, false);
+  assert.equal(res.advancePending, undefined);
+  assert.ok(!calls.includes('setSessionAdvancePending'));
+});
+
+test('PR-03: canAdvanceGoal=false skips advanceGoalAfterCompletedCall and keeps lessonAdvanced=false', async () => {
+  const calls: string[] = [];
+  const deps = makeFakeDeps(calls);
+
+  const res = await persistReviewOutcome(
+    deps,
+    makeBaseInput({ isQa: false, canAdvanceGoal: false })
+  );
+
+  assert.equal(res.review.lessonAdvanced, false);
+  assert.ok(!calls.includes('advanceGoalAfterCompletedCall'));
+});
+
+test('PR-03: unverified mistakes stay in review.mistakes but are excluded from saveCallMistakes and mistakeDocs', async () => {
+  const calls: string[] = [];
+  let savedDocs: MistakeData[] = [];
+  const deps = makeFakeDeps(calls, {
+    saveCallMistakes: async (_uid, docs) => {
+      calls.push('saveCallMistakes');
+      savedDocs = docs;
+      return docs.map((_, i) => `verified-id-${i}`);
+    },
+  });
+
+  const res = await persistReviewOutcome(
+    deps,
+    makeBaseInput({
+      isQa: false,
+      review: makeReview({
+        mistakes: [
+          { myPhrase: 'Hallucinated phrase', naturalPhrase: 'Natural', reason: 'r', sourceStt: 'sttFinal', unverified: true },
+          { myPhrase: 'He like it', naturalPhrase: 'He likes it', reason: '3rd person s', sourceStt: 'sttFinal' },
+        ],
+        extraMistakes: [],
+      }),
+    })
+  );
+
+  assert.equal(savedDocs.length, 1);
+  assert.equal(savedDocs[0].myPhrase, 'He like it');
+  assert.equal(res.mistakeDocs.length, 1);
+  assert.equal(res.review.mistakes.length, 2);
+  assert.equal(res.review.mistakes[0].unverified, true);
+  assert.equal(res.review.mistakes[0].id, undefined);
+  assert.equal(res.review.mistakes[1].id, 'verified-id-0');
 });

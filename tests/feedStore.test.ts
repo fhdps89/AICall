@@ -1,19 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import crypto from 'crypto';
 import path from 'path';
-import { DATA_DIR } from '../server/lecture.ts';
+import { DATA_DIR, installBackupLectureWithoutAudio, readLectureState, type LectureState } from '../server/lecture.ts';
 import {
   FEED_BACKUP_RECHECK_MS,
+  FeedBackupUnavailableError,
   feedForSecret,
+  loadFeedForRoute,
   loadFeedForSecret,
   resetFeedBackupCheckCache,
   writeFeedSync,
 } from '../server/feed.ts';
 import {
+  FEED_FETCH_TIMEOUT_MS,
   feedDocId,
   saveFeedBackup,
   deleteFeedBackup,
+  loadFeedBackup,
   decryptFeed,
   saveLectureBackup,
   loadLectureBackup,
@@ -22,9 +27,17 @@ import {
   releaseLectureGenLease,
   renewLectureGenLease,
   createFeedGenRemote,
+  encryptFeed,
+  encryptLectureBackup,
+  feedCipherKey,
+  legacyFeedCipherKey,
+  backupAndRetirePrevious,
 } from '../server/feedStore.ts';
-import type { LectureState } from '../server/lecture.ts';
-import { getUserSuppliedKey } from '../server/userKey.ts';
+import { decryptLectureAudio, encryptLectureAudio } from '../server/lectureAudioBackup.ts';
+import { decryptSegment, encryptSegment } from '../server/lectureSegStore.ts';
+import { isSupersededByLocalFeed } from '../server/feed.ts';
+import { ensureUserGeminiKey, getUserSuppliedKey } from '../server/userKey.ts';
+import { verifyFirebaseIdToken } from '../server/auth.ts';
 
 const FEED_FILE = path.join(DATA_DIR, 'feed.json');
 
@@ -33,7 +46,8 @@ function fakeFirestore() {
   const docs: Record<string, any> = {};
   const headersByKey: Record<string, any> = {};
   const fetchFn = async (url: string, init: any = {}) => {
-    const id = String(url).split('/feeds/')[1];
+    // The days-doc PATCH is conditional (?currentDocument.*), the fake keys docs by path only.
+    const id = String(url).split('/feeds/')[1].split('?')[0];
     const method = init.method || 'GET';
     if (method === 'PATCH') {
       docs[id] = JSON.parse(init.body);
@@ -647,5 +661,509 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
     else process.env.LECTURE_GEN_LEASE = prevLeaseEnv;
   } finally {
     (globalThis as any).fetch = realFetch;
+  }
+});
+
+test('loadFeedForSecret & loadFeedForRoute: backup error throws FeedBackupUnavailableError (503), missing returns null (404)', async () => {
+  await withFeedTestEnv(async () => {
+    fs.rmSync(FEED_FILE, { force: true });
+    const secret = 'p'.repeat(48);
+
+    // 1. Local missing + backup throws -> FeedBackupUnavailableError (and no secret in warn log)
+    const origWarn = console.warn;
+    const warns: string[] = [];
+    console.warn = (...args: any[]) => {
+      warns.push(args.map((a) => String(a)).join(' '));
+    };
+    try {
+      await assert.rejects(
+        () =>
+          loadFeedForSecret(secret, {
+            loadBackup: async () => {
+              throw new Error(`Firestore 503 for ${secret}`);
+            },
+          }),
+        (err: any) => err instanceof FeedBackupUnavailableError && err.name === 'FeedBackupUnavailableError'
+      );
+      assert.ok(warns.some((w) => w.includes('Error')));
+      assert.equal(warns.some((w) => w.includes(secret)), false);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // 2. Local missing + backup null -> null
+    const notFound = await loadFeedForSecret(secret, { loadBackup: async () => null });
+    assert.equal(notFound, null);
+
+    // 3. Route helper: 503 + Retry-After: 30 + Cache-Control: no-store + BACKUP_UNAVAILABLE
+    const makeRes = () => {
+      const headers: Record<string, string> = {};
+      let statusCode: number | null = null;
+      let jsonBody: unknown = undefined;
+      let sendBody: unknown = undefined;
+      const res = {
+        set(k: string, v: string) {
+          headers[k.toLowerCase()] = v;
+          return this;
+        },
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(body: unknown) {
+          jsonBody = body;
+          return this;
+        },
+        send(body: unknown) {
+          sendBody = body;
+          return this;
+        },
+      };
+      return { res, getResult: () => ({ headers, statusCode, jsonBody, sendBody }) };
+    };
+
+    const r503 = makeRes();
+    const out503 = await loadFeedForRoute(secret, r503.res, {
+      loadBackup: async () => {
+        throw new Error('network down');
+      },
+    });
+    assert.equal(out503, null);
+    assert.equal(r503.getResult().statusCode, 503);
+    assert.equal(r503.getResult().headers['retry-after'], '30');
+    assert.equal(r503.getResult().headers['cache-control'], 'no-store');
+    assert.deepEqual(r503.getResult().jsonBody, { error: 'BACKUP_UNAVAILABLE' });
+
+    // 4. Route helper: missing -> 404 Not found
+    const r404 = makeRes();
+    const out404 = await loadFeedForRoute(secret, r404.res, { loadBackup: async () => null });
+    assert.equal(out404, null);
+    assert.equal(r404.getResult().statusCode, 404);
+    assert.equal(r404.getResult().sendBody, 'Not found');
+
+    // 5. Route helper: success -> returns state without writing response
+    const validState = {
+      uid: 'u_route',
+      secret,
+      quizCount: 1,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T00:00:00.000Z',
+    };
+    const rOk = makeRes();
+    const outOk = await loadFeedForRoute(secret, rOk.res, {
+      loadFeed: async () => validState,
+    });
+    assert.deepEqual(outOk, validState);
+    assert.equal(rOk.getResult().statusCode, null);
+  });
+});
+
+test('atomic writes: writeFeedSync and writeLectureState leave no tmp files, keep mode 0o600, and clean tmp on renameSync failure', () => {
+  const uid = `test_atomic_${process.pid}`;
+  const date = '2026-11-29';
+  const lectureDir = path.join(DATA_DIR, 'lectures', uid);
+  const savedFeed = fs.existsSync(FEED_FILE) ? fs.readFileSync(FEED_FILE) : null;
+  const origRename = fs.renameSync;
+
+  try {
+    // 1. writeFeedSync atomic + mode 0o600
+    const secret = 'q'.repeat(48);
+    const st1 = {
+      uid,
+      secret,
+      quizCount: 3,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T01:00:00.000Z',
+    };
+    writeFeedSync(st1);
+    assert.equal(fs.statSync(FEED_FILE).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(FEED_FILE, 'utf-8')), st1);
+    assert.deepEqual(
+      fs.readdirSync(DATA_DIR).filter((f) => f.startsWith('feed.json.') && f.endsWith('.tmp')),
+      []
+    );
+
+    // 2. writeFeedSync renameSync failure cleans tmp and preserves original feed.json
+    (fs as any).renameSync = () => {
+      throw new Error('simulated EIO on rename');
+    };
+    assert.throws(
+      () => writeFeedSync({ ...st1, quizCount: 99 }),
+      /simulated EIO/
+    );
+    (fs as any).renameSync = origRename;
+    assert.equal(JSON.parse(fs.readFileSync(FEED_FILE, 'utf-8')).quizCount, 3);
+    assert.deepEqual(
+      fs.readdirSync(DATA_DIR).filter((f) => f.startsWith('feed.json.') && f.endsWith('.tmp')),
+      []
+    );
+
+    // 3. writeLectureState atomic via installBackupLectureWithoutAudio
+    const baseLecture: LectureState = {
+      uid,
+      date,
+      status: 'ready',
+      title: '원자 쓰기 테스트',
+      script: [
+        {
+          mistakeId: 'm1',
+          kind: 'new',
+          myPhrase: 'a',
+          naturalPhrase: 'b',
+          explanation: 'c',
+          dialogue: [],
+          meaningKo: 'd',
+          answerEnglish: 'b',
+        },
+      ],
+      newMistakeIds: ['m1'],
+      reviewMistakeIds: [],
+      ttsEngine: 'gemini',
+      createdAt: '2026-11-29T00:00:00.000Z',
+      updatedAt: '2026-11-29T00:00:00.000Z',
+    };
+    const installed = installBackupLectureWithoutAudio(uid, date, baseLecture, { origin: 'backup' });
+    assert.ok(installed);
+    assert.equal(readLectureState(uid, date)?.title, '원자 쓰기 테스트');
+    assert.deepEqual(
+      fs.readdirSync(lectureDir).filter((f) => f.endsWith('.tmp')),
+      []
+    );
+
+    // 4. writeLectureState renameSync failure cleans tmp and preserves existing lecture JSON
+    (fs as any).renameSync = () => {
+      throw new Error('simulated lecture rename EIO');
+    };
+    assert.throws(
+      () =>
+        installBackupLectureWithoutAudio(
+          uid,
+          date,
+          { ...baseLecture, title: '깨질 뻔한 제목' },
+          { origin: 'local' }
+        ),
+      /simulated lecture rename EIO/
+    );
+    (fs as any).renameSync = origRename;
+    assert.equal(readLectureState(uid, date)?.title, '원자 쓰기 테스트');
+    assert.deepEqual(
+      fs.readdirSync(lectureDir).filter((f) => f.endsWith('.tmp')),
+      []
+    );
+  } finally {
+    (fs as any).renameSync = origRename;
+    if (savedFeed) fs.writeFileSync(FEED_FILE, savedFeed, { mode: 0o600 });
+    else fs.rmSync(FEED_FILE, { force: true });
+    fs.rmSync(lectureDir, { recursive: true, force: true });
+  }
+});
+
+test('fetch timeouts: AbortSignal is passed by feedStore, userKey, and auth fetches', async () => {
+  assert.equal(FEED_FETCH_TIMEOUT_MS, 5000);
+  const realFetch = globalThis.fetch;
+  const seenSignals: Array<{ label: string; hasSignal: boolean }> = [];
+  let currentLabel = '';
+
+  (globalThis as any).fetch = async (_url: string, init: any = {}) => {
+    seenSignals.push({
+      label: currentLabel,
+      hasSignal: init?.signal instanceof AbortSignal,
+    });
+    if (currentLabel === 'auth.getKeys' || currentLabel === 'userKey.fetchKey') {
+      throw new Error('mock abort/network check');
+    }
+    return { ok: true, status: 404 };
+  };
+
+  try {
+    const secret = 't'.repeat(48);
+    const state = {
+      uid: 'u_timeout',
+      secret,
+      quizCount: 1,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T00:00:00.000Z',
+    };
+
+    currentLabel = 'saveFeedBackup';
+    await saveFeedBackup('tok', { state }).catch(() => {});
+
+    currentLabel = 'deleteFeedBackup';
+    await deleteFeedBackup('tok', secret);
+
+    currentLabel = 'loadLectureBackup';
+    await loadLectureBackup(secret, '2026-11-29');
+
+    currentLabel = 'loadFeedBackup';
+    await loadFeedBackup(secret);
+
+    currentLabel = 'userKey.fetchKey';
+    await ensureUserGeminiKey('tok', 'uid_timeout_test', true);
+
+    currentLabel = 'auth.getKeys';
+    const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const fakeJwt = `${b64({ alg: 'RS256', kid: 'k1' })}.${b64({ sub: 'u1' })}.sig`;
+    await assert.rejects(() => verifyFirebaseIdToken(fakeJwt), /mock abort/);
+
+    assert.deepEqual(seenSignals, [
+      { label: 'saveFeedBackup', hasSignal: true },
+      { label: 'deleteFeedBackup', hasSignal: true },
+      { label: 'loadLectureBackup', hasSignal: true },
+      { label: 'loadFeedBackup', hasSignal: true },
+      { label: 'userKey.fetchKey', hasSignal: true },
+      { label: 'auth.getKeys', hasSignal: true },
+    ]);
+  } finally {
+    (globalThis as any).fetch = realFetch;
+  }
+});
+
+// ---- PR-09: FEED_BACKUP_PEPPER (CL-12) --------------------------------------------------------------------
+
+/** Runs fn with FEED_BACKUP_PEPPER set (or unset when undefined), restoring the previous value afterwards. */
+async function withPepper<T>(pepper: string | undefined, fn: () => Promise<T> | T): Promise<T> {
+  const prev = process.env.FEED_BACKUP_PEPPER;
+  if (pepper === undefined) delete process.env.FEED_BACKUP_PEPPER;
+  else process.env.FEED_BACKUP_PEPPER = pepper;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.FEED_BACKUP_PEPPER;
+    else process.env.FEED_BACKUP_PEPPER = prev;
+  }
+}
+
+const pepperBackup = (secret: string) => ({
+  state: {
+    uid: 'u1', secret, quizCount: 1,
+    newMistakes: [], reviewMistakes: [], syncedAt: new Date().toISOString(),
+  },
+  apiKey: 'AIzaPepperTestKey',
+});
+
+test('pepper: unset keeps the legacy key; set mixes the pepper into the key (legacy formula intact)', async () => {
+  const secret = 'p'.repeat(48);
+  await withPepper(undefined, () => {
+    assert.ok(feedCipherKey(secret).equals(legacyFeedCipherKey(secret)));
+  });
+  await withPepper('', () => {
+    assert.ok(feedCipherKey(secret).equals(legacyFeedCipherKey(secret)), 'an empty pepper counts as unset');
+  });
+  await withPepper('pepper-one', () => {
+    assert.ok(!feedCipherKey(secret).equals(legacyFeedCipherKey(secret)));
+    const expected = crypto.createHash('sha256').update(`aicall-feed-key:${secret}:pepper-one`, 'utf8').digest();
+    assert.ok(feedCipherKey(secret).equals(expected));
+  });
+  await withPepper('pepper-two', () => {
+    assert.ok(!feedCipherKey(secret).equals(crypto.createHash('sha256').update(`aicall-feed-key:${secret}:pepper-one`, 'utf8').digest()));
+  });
+});
+
+test('pepper: round trip with and without a pepper; a pepper ciphertext does not open without it or with another one', async () => {
+  const secret = 'q'.repeat(48);
+  const plainEnc = await withPepper(undefined, () => encryptFeed(secret, pepperBackup(secret)));
+  await withPepper(undefined, () => {
+    assert.equal(decryptFeed(secret, plainEnc.iv, plainEnc.data).apiKey, 'AIzaPepperTestKey');
+  });
+  const pepperEnc = await withPepper('pepper-one', () => encryptFeed(secret, pepperBackup(secret)));
+  await withPepper('pepper-one', () => {
+    assert.equal(decryptFeed(secret, pepperEnc.iv, pepperEnc.data).apiKey, 'AIzaPepperTestKey');
+  });
+  // Holding only the feed secret (the CL-12 threat) no longer opens a pepper ciphertext.
+  await withPepper(undefined, () => {
+    assert.throws(() => decryptFeed(secret, pepperEnc.iv, pepperEnc.data));
+  });
+  await withPepper('pepper-two', () => {
+    assert.throws(() => decryptFeed(secret, pepperEnc.iv, pepperEnc.data));
+  });
+});
+
+test('pepper: legacy ciphertext still opens once a pepper is set (no downtime), JSON and lecture backup alike', async () => {
+  const secret = 'r'.repeat(48);
+  const legacy = await withPepper(undefined, () => encryptFeed(secret, pepperBackup(secret)));
+  const legacyLecture = await withPepper(undefined, () =>
+    encryptLectureBackup(secret, { uid: 'u1', date: '2026-11-29', status: 'ready', script: ['Coach: hi'] } as any)
+  );
+  await withPepper('pepper-one', () => {
+    assert.equal(decryptFeed(secret, legacy.iv, legacy.data).state.uid, 'u1');
+    assert.equal(decryptLectureBackup(secret, legacyLecture.iv, legacyLecture.data).date, '2026-11-29');
+  });
+});
+
+test('pepper: saveFeedBackup writes the pepper key and loadFeedBackup reads both old and new documents; the next sync re-encrypts', async () => {
+  const realFetch = globalThis.fetch;
+  const { docs, fetchFn } = fakeFirestore();
+  (globalThis as any).fetch = fetchFn;
+  try {
+    const secret = 's'.repeat(48);
+    // A document written before the pepper existed.
+    await withPepper(undefined, () => saveFeedBackup('tok', pepperBackup(secret)));
+    await withPepper('pepper-one', async () => {
+      assert.equal((await loadFeedBackup(secret))?.apiKey, 'AIzaPepperTestKey', 'legacy doc opens under a pepper');
+      // The next /api/feed/sync rewrites the document under the pepper key.
+      await saveFeedBackup('tok', pepperBackup(secret));
+    });
+    const doc = Object.values(docs)[0];
+    await withPepper(undefined, () => {
+      assert.throws(() => decryptFeed(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue), 'now pepper-only');
+    });
+    await withPepper('pepper-one', async () => {
+      assert.equal((await loadFeedBackup(secret))?.apiKey, 'AIzaPepperTestKey');
+    });
+  } finally {
+    (globalThis as any).fetch = realFetch;
+  }
+});
+
+test('pepper: lecture audio chunks and TTS segment blobs use the same key policy (legacy blobs stay readable)', async () => {
+  const secret = 't'.repeat(48);
+  const audio = Buffer.from('fake-audio-bytes');
+  const header = { v: 1 as const, date: '2026-11-29', audioBackupId: 'a1', ext: 'mp3' as const, mime: 'audio/mpeg', durationSec: 1, bytes: audio.length };
+  const segHead = { v: 1 as const, date: '2026-11-29', fp: 'f'.repeat(24), segKey: '0.1', textHash: 'h'.repeat(16), rate: 24000, samples: 2 };
+  const segExpect = { date: '2026-11-29', fp: 'f'.repeat(24), segKey: '0.1', textHash: 'h'.repeat(16) };
+  const pcm = Buffer.from([1, 0, 2, 0]);
+
+  const legacyAudio = await withPepper(undefined, () => encryptLectureAudio(secret, header, audio));
+  const legacySeg = await withPepper(undefined, () => encryptSegment(secret, segHead, pcm));
+  const pepperAudio = await withPepper('pepper-one', () => encryptLectureAudio(secret, header, audio));
+  const pepperSeg = await withPepper('pepper-one', () => encryptSegment(secret, segHead, pcm));
+
+  await withPepper('pepper-one', () => {
+    assert.deepEqual(decryptLectureAudio(secret, '2026-11-29', legacyAudio)?.audio, audio);
+    assert.deepEqual(decryptSegment(secret, segExpect, legacySeg)?.pcm, pcm);
+    assert.deepEqual(decryptLectureAudio(secret, '2026-11-29', pepperAudio)?.audio, audio);
+    assert.deepEqual(decryptSegment(secret, segExpect, pepperSeg)?.pcm, pcm);
+  });
+  await withPepper(undefined, () => {
+    assert.equal(decryptLectureAudio(secret, '2026-11-29', pepperAudio), null);
+    assert.equal(decryptSegment(secret, segExpect, pepperSeg), null);
+  });
+});
+
+// ---- PR-09: two-step secret rotation (DL-04, X-13) --------------------------------------------------------
+
+const rotState = (uid: string, secret: string, syncedAt: string) => ({
+  uid, secret, quizCount: 0, newMistakes: [], reviewMistakes: [], syncedAt,
+});
+
+test('backupAndRetirePrevious: new backup first, then the old one is deleted; deletedPrevious reports it', async () => {
+  const calls: string[] = [];
+  const ok = await backupAndRetirePrevious('tok', pepperBackup('n'.repeat(48)), 'o'.repeat(48), {
+    save: async () => { calls.push('save'); },
+    remove: async (_t, sec) => { calls.push(`remove:${sec === 'o'.repeat(48)}`); },
+  });
+  assert.deepEqual(ok, { backedUp: true, deletedPrevious: true });
+  assert.deepEqual(calls, ['save', 'remove:true']);
+
+  calls.length = 0;
+  const noPrev = await backupAndRetirePrevious('tok', pepperBackup('n'.repeat(48)), undefined, {
+    save: async () => { calls.push('save'); },
+    remove: async () => { calls.push('remove'); },
+  });
+  assert.deepEqual(noPrev, { backedUp: true, deletedPrevious: true }, 'nothing to retire counts as done');
+  assert.deepEqual(calls, ['save']);
+
+  const same = await backupAndRetirePrevious('tok', pepperBackup('n'.repeat(48)), 'n'.repeat(48), {
+    save: async () => {},
+    remove: async () => { throw new Error('must not delete the secret just saved'); },
+  });
+  assert.deepEqual(same, { backedUp: true, deletedPrevious: true });
+});
+
+test('backupAndRetirePrevious: a failed delete or save is reported, never thrown, and never logs the secret', async () => {
+  const origWarn = console.warn;
+  const warned: string[] = [];
+  console.warn = (...a: unknown[]) => void warned.push(a.join(' '));
+  try {
+    const delFail = await backupAndRetirePrevious('tok', pepperBackup('n'.repeat(48)), 'o'.repeat(48), {
+      save: async () => {},
+      remove: async () => { throw new Error(`Firestore 500 for ${'o'.repeat(48)}`); },
+    });
+    assert.deepEqual(delFail, { backedUp: true, deletedPrevious: false });
+
+    let removed = false;
+    const saveFail = await backupAndRetirePrevious('tok', pepperBackup('n'.repeat(48)), 'o'.repeat(48), {
+      save: async () => { throw new Error('Firestore 503'); },
+      remove: async () => { removed = true; },
+    });
+    assert.deepEqual(saveFail, { backedUp: false, deletedPrevious: false });
+    assert.equal(removed, false, 'the old backup is kept when the new one could not be written');
+    assert.ok(warned.every((w) => !w.includes('o'.repeat(48)) && !w.includes('n'.repeat(48))));
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('rotation end to end: after the old backup is deleted, the old secret gets 404 and the new one works', async () => {
+  const saved = fs.existsSync(FEED_FILE) ? fs.readFileSync(FEED_FILE) : null;
+  const realFetch = globalThis.fetch;
+  const { docs, fetchFn } = fakeFirestore();
+  (globalThis as any).fetch = fetchFn;
+  try {
+    resetFeedBackupCheckCache();
+    const oldSecret = 'x'.repeat(48);
+    const newSecret = 'y'.repeat(48);
+    await saveFeedBackup('tok', { state: rotState('u1', oldSecret, '2026-11-29T01:00:00.000Z') });
+    const res = await backupAndRetirePrevious('tok', { state: rotState('u1', newSecret, '2026-11-29T02:00:00.000Z') }, oldSecret);
+    assert.deepEqual(res, { backedUp: true, deletedPrevious: true });
+    assert.equal(Object.keys(docs).length, 1);
+    writeFeedSync(rotState('u1', newSecret, '2026-11-29T02:00:00.000Z'));
+    assert.equal(await loadFeedForSecret(oldSecret), null);
+    assert.equal((await loadFeedForSecret(newSecret))?.secret, newSecret);
+  } finally {
+    (globalThis as any).fetch = realFetch;
+    if (saved) fs.writeFileSync(FEED_FILE, saved);
+    else fs.rmSync(FEED_FILE, { force: true });
+  }
+});
+
+test('rotation: when the old backup could not be deleted, the old secret still cannot overwrite the newer feed.json', async () => {
+  const saved = fs.existsSync(FEED_FILE) ? fs.readFileSync(FEED_FILE) : null;
+  const realFetch = globalThis.fetch;
+  const { docs, fetchFn } = fakeFirestore();
+  (globalThis as any).fetch = async (url: string, init: any = {}) =>
+    (init.method || 'GET') === 'DELETE' ? { ok: false, status: 500 } : fetchFn(url, init);
+  try {
+    resetFeedBackupCheckCache();
+    const oldSecret = 'x'.repeat(48);
+    const newSecret = 'y'.repeat(48);
+    await saveFeedBackup('tok', { state: rotState('u1', oldSecret, '2026-11-29T01:00:00.000Z'), apiKey: 'AIzaOldKey' });
+    const res = await backupAndRetirePrevious('tok', { state: rotState('u1', newSecret, '2026-11-29T02:00:00.000Z') }, oldSecret);
+    assert.deepEqual(res, { backedUp: true, deletedPrevious: false });
+    assert.equal(Object.keys(docs).length, 2, 'the old document survived the failed delete');
+    writeFeedSync(rotState('u1', newSecret, '2026-11-29T02:00:00.000Z'));
+    const before = fs.readFileSync(FEED_FILE, 'utf8');
+
+    let keySet = false;
+    assert.equal(await loadFeedForSecret(oldSecret, { setUserKey: () => { keySet = true; } }), null);
+    assert.equal(fs.readFileSync(FEED_FILE, 'utf8'), before, 'feed.json keeps the new secret');
+    assert.equal(keySet, false, 'the old backup does not restore a key either');
+    assert.equal((await loadFeedForSecret(newSecret))?.secret, newSecret);
+  } finally {
+    (globalThis as any).fetch = realFetch;
+    if (saved) fs.writeFileSync(FEED_FILE, saved);
+    else fs.rmSync(FEED_FILE, { force: true });
+  }
+});
+
+test('isSupersededByLocalFeed: only a different secret of the same uid synced later counts', () => {
+  const saved = fs.existsSync(FEED_FILE) ? fs.readFileSync(FEED_FILE) : null;
+  try {
+    const a = 'a'.repeat(48);
+    const b = 'b'.repeat(48);
+    fs.rmSync(FEED_FILE, { force: true });
+    assert.equal(isSupersededByLocalFeed(rotState('u1', a, '2026-11-29T01:00:00.000Z')), false, 'no local feed');
+    writeFeedSync(rotState('u1', b, '2026-11-29T02:00:00.000Z'));
+    assert.equal(isSupersededByLocalFeed(rotState('u1', a, '2026-11-29T01:00:00.000Z')), true, 'older backup, other secret');
+    assert.equal(isSupersededByLocalFeed(rotState('u1', a, '2026-11-29T03:00:00.000Z')), false, 'backup is newer than local');
+    assert.equal(isSupersededByLocalFeed(rotState('u1', a, 'not-a-date')), true, 'unparseable backup time loses');
+    assert.equal(isSupersededByLocalFeed(rotState('u2', a, '2026-11-29T01:00:00.000Z')), false, 'other uid');
+    assert.equal(isSupersededByLocalFeed(rotState('u1', b, '2026-11-29T01:00:00.000Z')), false, 'same secret');
+  } finally {
+    if (saved) fs.writeFileSync(FEED_FILE, saved);
+    else fs.rmSync(FEED_FILE, { force: true });
   }
 });

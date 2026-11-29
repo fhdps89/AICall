@@ -7,6 +7,7 @@ import {
   LiveTranscriptItem,
 } from "./types";
 import { authFetch } from "../api/authFetch";
+import { fetchWsTicket } from "../api/wsTicket";
 import { auth } from "../firebase/config";
 import { decodeLiveMessage, createSerialQueue } from "./liveMessage";
 import { createLiveUsageAccumulator, LiveUsageTotals } from "./liveUsage";
@@ -513,12 +514,16 @@ export class GeminiLiveProvider implements LiveProvider {
   private async connectViaServerProxy(): Promise<void> {
     const PROXY_READY_TIMEOUT_MS = 20000;
     const gen = this.connectionGeneration;
-    // Server proxy requires the signed-in user's Firebase ID token (browsers can't set WS headers).
+    // Server proxy auth: a one-time ticket per connection (CL-11). Only when the ticket cannot be had, fall back to
+    // the Firebase ID token in ?token= (browsers can't set WS headers); the server still accepts it for one release.
+    const ticket = await fetchWsTicket();
     let idToken = "";
-    try {
-      idToken = (await auth.currentUser?.getIdToken()) || "";
-    } catch (e) {
-      console.warn("[Live] stage=id_token_failed", e);
+    if (!ticket) {
+      try {
+        idToken = (await auth.currentUser?.getIdToken()) || "";
+      } catch (e) {
+        console.warn("[Live] stage=id_token_failed", e);
+      }
     }
     if (gen !== this.connectionGeneration) {
       throw createConnectCancelledError();
@@ -530,7 +535,9 @@ export class GeminiLiveProvider implements LiveProvider {
       const baseUrl = `${protocol}//${host}/api/gemini/live`;
       console.log("[Live] stage=proxy_open", baseUrl);
 
-      const wsUrl = `${baseUrl}?token=${encodeURIComponent(idToken)}`;
+      const wsUrl = ticket
+        ? `${baseUrl}?ticket=${encodeURIComponent(ticket)}`
+        : `${baseUrl}?token=${encodeURIComponent(idToken)}`;
       const socket = new WebSocket(wsUrl);
       const c: LiveConn = {
         socket,

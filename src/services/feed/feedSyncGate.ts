@@ -7,6 +7,8 @@ export interface FeedSyncOptions {
   secretOverride?: string;
   previousSecret?: string;
   autoRegenerate?: boolean;
+  /** Secret rotation: fail unless the server confirms the previous secret's backup is gone (deletedPrevious). */
+  requireDeletedPrevious?: boolean;
 }
 
 export interface FeedSyncGateDeps<R = unknown> {

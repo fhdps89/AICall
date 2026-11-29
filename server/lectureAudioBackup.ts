@@ -6,7 +6,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import { AUDIO_CHUNK_MAX } from './lectureAudioError.ts';
-import { feedDocId, feedCipherKey } from './feedStore.ts';
+import { feedDocId, feedCipherKey, feedCipherKeys } from './feedStore.ts';
 import { mimeForAudioFile } from './lectureAudioEncode.ts';
 import { firestoreDocName, firestoreDocUrl } from './userKey.ts';
 import type { LectureState } from './lecture.ts';
@@ -54,11 +54,24 @@ export function decryptLectureAudio(
 ): { header: LectureAudioBackupHeader; audio: Buffer } | null {
   if (!Buffer.isBuffer(blob) || blob.length < 36) return null;
   if (!blob.subarray(0, 4).equals(MAGIC)) return null;
+  // Current key first; the legacy (pre-FEED_BACKUP_PEPPER) key only when a pepper is set.
+  for (const key of feedCipherKeys(secret)) {
+    const out = decryptLectureAudioWithKey(key, date, blob);
+    if (out) return out;
+  }
+  return null;
+}
+
+function decryptLectureAudioWithKey(
+  key: Buffer,
+  date: string,
+  blob: Buffer
+): { header: LectureAudioBackupHeader; audio: Buffer } | null {
   const iv = blob.subarray(4, 16);
   const tag = blob.subarray(blob.length - 16);
   const ct = blob.subarray(16, blob.length - 16);
   try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', feedCipherKey(secret), iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAAD(Buffer.from(`aicall-lecture-audio:${date}`, 'utf8'));
     decipher.setAuthTag(tag);
     const pt = Buffer.concat([decipher.update(ct), decipher.final()]);

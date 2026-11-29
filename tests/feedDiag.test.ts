@@ -73,7 +73,7 @@ test('1-3) buildFeedDiag matches exact allow-list, leaks no text/ids/secrets, an
   const uid = uidFor('allowlist');
   const date = '2026-11-24';
   const secret = 'secret_diag_marker_' + 'x'.repeat(30);
-  const now = Date.parse('2026-11-24T02:00:00.000Z');
+  const now = Date.parse('2026-11-23T22:00:00.000Z'); // 07:00 KST (before 07:30 delivery cutoff)
   const dir = path.join(DATA_DIR, 'lectures', uid);
 
   try {

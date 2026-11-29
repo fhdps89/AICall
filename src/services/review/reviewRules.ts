@@ -50,3 +50,71 @@ export function mergeMinuteTranscripts(finalByMinute: Array<string | null>, part
   });
   return { text: texts.join("\n"), source: usedBackup ? "sttPartial_fallback" : "sttFinal", missingMinutes };
 }
+
+/**
+ * Resolve the end timestamp (ms) for a session, using endedAt when present and falling back to
+ * lastChunkAt || lastTranscriptAt for recovered sessions before falling back to nowMs.
+ */
+export function resolveSessionEndMs(
+  session: { endedAt?: string; lastChunkAt?: string; lastTranscriptAt?: string } | null | undefined,
+  nowMs: number = Date.now()
+): number {
+  for (const raw of [session?.endedAt, session?.lastChunkAt, session?.lastTranscriptAt]) {
+    if (!raw) continue;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return nowMs;
+}
+
+/**
+ * Resolve the goal for reviewing a session without silently substituting goals[0].
+ * When the session's goalId is missing from the user's goals, canAdvanceGoal is false.
+ */
+export function resolveReviewSessionGoal<
+  G extends {
+    id: string;
+    title: string;
+    type: string;
+    why: string;
+    priority: number;
+    tutorPrompt: string;
+    lessons: { index: number; title: string; completed?: boolean }[];
+    nextLessonIndex: number;
+    status: "active" | "paused" | "done";
+    updatedAt: string;
+  },
+>(
+  goals: G[],
+  session: { goalId?: string; lessonIndex: number },
+  nowIso: string = new Date().toISOString()
+): { goal: G; canAdvanceGoal: boolean } {
+  const found = goals.find((g) => g.id === session.goalId);
+  if (found) {
+    return { goal: found, canAdvanceGoal: true };
+  }
+  const fallback = {
+    id: session.goalId || "opic",
+    title: session.goalId?.toUpperCase() || "영어 회화",
+    type: "opic",
+    why: "",
+    priority: 1,
+    tutorPrompt: "",
+    lessons: [{ index: session.lessonIndex, title: `${session.lessonIndex}과` }],
+    nextLessonIndex: session.lessonIndex,
+    status: "active",
+    updatedAt: nowIso,
+  } as G;
+  return { goal: fallback, canAdvanceGoal: false };
+}
+
+/**
+ * Exclude unverified mistakes when passing knownPhrases to the supplement pass so an
+ * unverified primary item cannot suppress a real mistake in the transcript.
+ */
+export function knownPhrasesForSupplement<T extends { myPhrase?: string; unverified?: boolean }>(
+  mistakes: readonly T[] | null | undefined
+): T[] {
+  if (!Array.isArray(mistakes)) return [];
+  return mistakes.filter((m): m is T => Boolean(m) && m.unverified !== true);
+}
