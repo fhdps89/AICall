@@ -27,7 +27,7 @@
 - **배포 순서**: 서버 먼저 → 클라이언트. 서버만 먼저 나가면 옛 클라이언트는 `sessionId`를 안 보내므로 직접 연결 실패 뒤 프록시 폴백 때 한 번 더 차감될 수 있다(한도 안에서만, 한도에 더 빨리 닿을 뿐). 옛 클라이언트의 `/api/lecture/audio/rebuild`는 `ignoreCooldown`이 없어 이제 쿨다운을 따른다(재생 경로뿐이라 의도한 변화). 클라이언트가 먼저 나가면 옛 서버는 `sessionId`를 무시하고(이전 동작) 새 필드(`droppedIds`)는 없어 이월이 없다.
 - **새 환경변수**: `LIVE_COMPRESSION_PROFILE`, `LIVE_COMPRESSION_TRIGGER_TOKENS`, `LIVE_COMPRESSION_TARGET_TOKENS`(서버), `VITE_LIVE_COMPRESSION_PROFILE`·`VITE_LIVE_COMPRESSION_TRIGGER_TOKENS`·`VITE_LIVE_COMPRESSION_TARGET_TOKENS`(빌드), localStorage `onecall.liveCompression`. 모두 미설정이 기본(12k/6k).
 - **선행 PR**: PR-01·PR-04·PR-08(PR-10 위에 쌓았다). PR-01~PR-10을 먼저 머지한다.
-
+- **알려진 한계**: 직접 연결의 압축 플래그(localStorage·빌드 변수)는 직접 연결에만 적용되고 서버 프록시 경로는 서버 환경변수를 따른다(A/B 때 두 경로가 갈리지 않게 서버도 같은 값으로 두어야 한다). `sttUsageRecordedAt`은 `usageRecordedAt`(복구된 통화 분)과 별도 필드다(복구 집계를 건너뛰게 만들지 않으려고, 지시서는 `usageRecordedAt`이라 적었다). 세션 문서 읽기 한 번이 실패하면 청크 목록·부분 전사 폴백도 비어 라이브 전사 폴백으로 간다(이전에는 단계마다 다시 읽음). `/feed/*` 분당 30회는 같은 IP(프록시 뒤 `trust proxy` 1단계)를 쓰는 다른 사용자와 버킷을 나눈다(공개 라우트라 IP 외 키가 없음).
 - **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
 
 ---
@@ -49,7 +49,7 @@
 - **배포 순서**: 서버 PR-10 먼저 → 박스 B-02 적용(`collab/onecall_workorder_20261129/b02/README_B-02.md`) → 클라이언트. 서버만 나가면 박스가 아직 보고하지 않으므로 `delivered`는 항상 빈 목록이고 달라지는 것이 없다. 클라이언트가 먼저 나가도 옛 서버는 `delivered`를 주지 않아 무동작이다.
 - **선행 PR**: PR-01·PR-02·PR-05. 피드 체인(PR-01 → PR-02 → PR-08 → PR-09)과 클라이언트 체인(PR-03 → PR-04 → PR-05 → PR-06 → PR-07)을 합친 커밋 위에 쌓았다. PR-01~09를 먼저 머지한다.
 - **B-02 패치 위치**: `/workspace/collab/onecall_workorder_20261129/b02/`(`deliver_lock.py`, 패치 4개, 완성본, `test_b02.py`, `README_B-02.md`). Grok Bot이 만들었고 이 PR에서는 읽기만 했으며 라이브 `/workspace/routinize/`는 건드리지 않았다.
-- **알려진 한계**: 영어학습봇 루틴 원문을 구하지 못해 `DL-08`(10분 반복 확인 폐지)·`DL-11`(128kbps 재인코딩 제거)은 README의 변경안(루틴 원문 수정)으로만 남아 있고 코드로 검증하지 못했다. 앱이 그날 강의 문서를 아직 만들지 않았다면 승급은 앱이 문서를 받은 뒤 다음 sync로 미뤄지고, 서버는 3일치만 내려준다. 컨테이너 재시작 뒤 아직 복원되지 않은 지난 날짜(오늘 이전)는 sync `delivered` 목록에 빠질 수 있다(오늘 강의는 복원 때 백업에서 되살아남). 텔레그램 발송 뒤 재생성돼 `createdAt`이 바뀐 강의는 박스 보고(409)도, 앱 승급도 하지 않는다. `tests/lectureFailedScriptBackup.test.ts`의 `same server after TIMED_OUT` 1건은 PR-10 이전 커밋에서도 실패한다(실제 시계를 써서 05:00 KST 전에 돌리면 피드 시작 전 `waiting`이 돼 실패하는 시간 의존 테스트, main에서도 같음, 범위 밖이라 두었다).
+- **알려진 한계**: 영어학습봇 루틴 원문을 구하지 못해 `DL-08`(10분 반복 확인 폐지)·`DL-11`(128kbps 재인코딩 제거)은 README의 변경안(루틴 원문 수정)으로만 남아 있고 코드로 검증하지 못했다. 앱이 그날 강의 문서를 아직 만들지 않았다면 승급은 앱이 문서를 받은 뒤 다음 sync로 미뤄지고, 서버는 3일치만 내려준다. 컨테이너 재시작 뒤 아직 복원되지 않은 지난 날짜(오늘 이전)는 sync `delivered` 목록에 빠질 수 있다(오늘 강의는 복원 때 백업에서 되살아남). 텔레그램 발송 뒤 재생성돼 `createdAt`이 바뀐 강의는 박스 보고(409)도, 앱 승급도 하지 않는다. `tests/lectureFailedScriptBackup.test.ts`의 `same server after TIMED_OUT`은 main부터 05:00 KST 전에 돌리면 실패하던 시간 의존 테스트라(야간 CI 실패), 테스트에만 05:00 KST 이후 시계를 넘겨 결정론적으로 만들었다(코드 변경 없음).
 - **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
 
 ---
