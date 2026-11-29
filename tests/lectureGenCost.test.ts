@@ -728,7 +728,7 @@ test('4) daily cap exceeded skips script/TTS (0 calls), preserves ready lecture/
   }
 });
 
-test('5) 429 & AUTH fail immediately with 0 retries, set 30m/6h cooldown in state and gen file, block buildFeedToday, allow ignoreCooldown', async () => {
+test('5) 429 & AUTH fail immediately with 0 retries, set 2m/6h cooldown in state and gen file, block buildFeedToday, allow ignoreCooldown', async () => {
   const uid429 = uidFor('cd_429');
   const uidAuth = uidFor('cd_auth');
   const date = '2026-11-25';
@@ -760,7 +760,7 @@ test('5) 429 & AUTH fail immediately with 0 retries, set 30m/6h cooldown in stat
   }
 
   try {
-    // Job path: 429 on TTS -> 30m cooldown
+    // Job path: 429 on TTS -> 2 min cooldown
     let synth429 = 0;
     startLectureJob(ai, uid429, date, inputs, [], {
       generateScriptFn: async () => ({ title: '429 테스트', items, coachNote: '첫 문장. 둘째 문장.' }),
@@ -778,7 +778,8 @@ test('5) 429 & AUTH fail immediately with 0 retries, set 30m/6h cooldown in stat
     );
     assert.equal(gen429.cooldownUntil, st429?.audioRetryAfter);
     const retry429Ms = Date.parse(st429!.audioRetryAfter!) - Date.parse(st429!.updatedAt);
-    assert.ok(retry429Ms >= 29 * 60 * 1000 && retry429Ms <= 31 * 60 * 1000);
+    // per-minute 429 without a server hint: short cooldown (2 min), not 30 min (2026-11-29 redesign)
+    assert.ok(retry429Ms >= 115 * 1000 && retry429Ms <= 125 * 1000);
 
     // Job path: 403 AUTH on script -> 6h cooldown
     startLectureJob(ai, uidAuth, date, inputs, [], {

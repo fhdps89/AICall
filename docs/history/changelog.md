@@ -4,6 +4,15 @@
 
 ---
 
+### [2026-11-29 KST] 아침 복습강의: 일일 상한·락·쿨다운 재설계 (복습강의 근본 원인 분석 권고 3)
+- **배경**: 11/26은 일시적인 `STEP_TIMEOUT` 두 번이 `LECTURE_DAILY_GEN_CAP`(2회)을 다 써서 그날 강의가 끝내 안 만들어졌고, 11/27은 재배포로 죽은 서버의 31분 리스가 새 서버를 막았고, 11/29는 `STEP_TIMEOUT` 한 번 뒤 30분을 기다렸다. 일시 실패가 하루 장애가 되는 구조였다. 찬식님이 권고 3을 승인했다(11/29 12:33 KST).
+- **수정**: ① 상한은 대본 생성(`job`)만 센다. 대본을 재사용하는 음성 다시 만들기(`rebuild`)는 `rebuildCount`(하루 8회)로 따로 세고, `startLectureJob`의 위임 재시도도 rebuild로 조회한다. ② 비용 보호막으로 하루 과금 호출 합계(`callCount`)가 상한×40이면 종류와 무관하게 막는다. ③ 쿨다운 사다리: 일시 오류 30초 → 5분 → 30분, 분당 429는 1~5분, 일 한도·인증·잘못된 요청은 6시간 그대로. ④ 리스 하트비트(60초)와 150초 정지 시 인수, 인수당한 잡은 스스로 중단(펜싱). ⑤ `peekGenGate`의 리스 스킵 기억은 30초 뒤 재확인. ⑥ `diag.json`에 `dailyRebuildCount`·`dailyCallCount`.
+- **그대로 둔 것**: 대본 상한의 의미(`LECTURE_DAILY_GEN_CAP`, 기본 2), 15분 작업·30분 재생성 상한, 리스 TTL, `firestore.rules`(변경 없음), `feed.ts`의 재시도 판정.
+- **바뀐 기존 테스트 3개**: `feedStore.test.ts` 2개(rebuild는 `genCount`를 올리지 않음, 인수당한 release가 새 보유자 쿨다운을 건드리지 않음), `lectureGenCost.test.ts` 5번(분당 429 쿨다운 30분 → 2분).
+- **테스트**: `tests/lectureCapRedesign.test.ts` 10개(쿨다운 사다리, 11/26 상한 소진 재현과 회복, 비용 보호막, 11/29 30초 재시도, 위임 재시도 게이트, 11/27 죽은 리스 인수·옛 리스 호환, 펜싱, 하트비트 끝에서 끝까지, 리스 스킵 재확인).
+
+---
+
 ### [2026-11-29 KST] 아침 복습강의: 긴 TTS 조각을 쪼개서 읽힌다 (11/29 `GENERATION_FAILED` 대응)
 - **증상**: 11/29 06:01:59 KST 생성이 시작돼 06:07:23 `failed`/`GENERATION_FAILED`(피드 `status=nothing`, `quizCount=10`, 오디오 없음). 읽기 전용 `today/diag.json`: `audioError` = `stage=tts`, `code=STEP_TIMEOUT`, `segIndex=2`(본문), `segChars=1395`, `attempts=3`, `completed=3/4`, `attemptMs=[91000, 92099, 90500]`, `elapsedMs=300100`, `errName=TimeoutError`, `dailyGenCount=1/3`, `audioRetryAfter` 06:37 KST.
 - **원인**: 항목이 1개라 2인 본문이 한 조각(1,395자, 약 140초 분량)이었고, Gemini TTS가 이 호출을 일반 등급으로 3번 시도해 모두 90초 제한(`LECTURE_STEP_TIMEOUT_MS`)을 넘겼다. 조각 소요 300.1초 = Flex 20초 + 90초 3번 + 재시도 대기 4.5초로 맞아떨어진다. Flex는 설계대로 20초 만에 포기하고 일반 등급으로 넘어갔으므로 원인이 아니다(Flex 코드는 11/27 `32ff932`, PR #69, 11/28 15:36 KST 배포). 같은 종류의 `STEP_TIMEOUT`은 11/26에도 있었다. 90초를 넘긴 이유가 Gemini 지연인지 서버 CPU 제한인지는 서버 로그가 없어 확인하지 못했다.

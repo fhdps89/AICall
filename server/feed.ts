@@ -431,7 +431,8 @@ async function ensureTodayLectureOnce(
     return;
   }
 
-  if (peekLectureGenGate(st.uid, date, now, { ignoreCooldown: false })) {
+  // Restoring a ready lecture's audio reuses the saved script: it is an audio rebuild, not a new generation.
+  if (peekLectureGenGate(st.uid, date, now, { ignoreCooldown: false, kind: 'rebuild' })) {
     installWithoutAudio(cand);
     return;
   }

@@ -477,7 +477,9 @@ test('gen lease: concurrent acquire of two owners lets one succeed and preserves
     const dec = decryptLectureBackup(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue) as any;
     assert.equal(dec.title, '기존 준비된 강의');
     assert.equal(dec.script.length, 1);
-    assert.equal(dec.genControl.genCount, 1);
+    // A rebuild reuses the saved script: it takes the lease and counts as a rebuild, not a new generation.
+    assert.equal(dec.genControl.genCount ?? 0, 0);
+    assert.equal(dec.genControl.rebuildCount, 1);
   } finally {
     (globalThis as any).fetch = realFetch;
   }
@@ -537,7 +539,8 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
       ignoreCooldown: false,
     });
 
-    // Release with wrong token -> lease remains, refund and cooldown apply
+    // Release with wrong token (fenced) -> lease remains and the refund applies, but the stale
+    // holder's cooldown must not poison the live holder's state
     const cdIso = new Date(t0 + 1800_000).toISOString();
     await releaseLectureGenLease(secret, date, {
       token: 'tok-wrong',
@@ -550,7 +553,7 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
     const dec = decryptLectureBackup(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue) as any;
     assert.equal(dec.genControl.genCount, 0);
     assert.equal(dec.genControl.lease.token, 'tok-1');
-    assert.equal(dec.genControl.cooldownUntil, cdIso);
+    assert.equal(dec.genControl.cooldownUntil, undefined);
 
     // Expired foreign lease (now = t0 + 120s > t0 + 60s) can be taken over (with ignoreCooldown)
     const takeover = await acquireLectureGenLease(secret, date, {

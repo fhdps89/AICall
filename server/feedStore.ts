@@ -33,12 +33,14 @@ import {
 } from './lectureAudioError.ts';
 import {
   applyGenRelease,
+  applyGenRenew,
   decideGenAcquire,
   sanitizeGenControl,
   type GenAcquireReq,
   type GenControl,
   type GenReleaseReq,
   type GenRemote,
+  type GenRenewReq,
   type GenSkip,
 } from './lectureGenGuard.ts';
 
@@ -604,12 +606,27 @@ export async function releaseLectureGenLease(
   }
 }
 
+export async function renewLectureGenLease(
+  secret: string,
+  date: string,
+  req: GenRenewReq
+): Promise<'ok' | 'lost' | 'unavailable'> {
+  const cas = await casDaysDoc<boolean>(secret, date, (_raw, gc) => {
+    const r = applyGenRenew(gc, req);
+    return r.ok ? { write: true, next: r.next, result: true } : { write: false, result: false };
+  });
+  if (cas.ok === 'unavailable') return 'unavailable';
+  if (!cas.ok) return 'unavailable'; // CAS conflict after retries: do not fence on a guess
+  return cas.result ? 'ok' : 'lost';
+}
+
 export function createFeedGenRemote(secret: string): GenRemote | null {
   if (!secret || process.env.LECTURE_GEN_LEASE === 'off') return null;
   if (!firestoreDocUrl(`feeds/${feedDocId(secret)}/days/2000-01-01`)) return null;
   return {
     acquire: (date, req) => acquireLectureGenLease(secret, date, req),
     release: (date, rel) => releaseLectureGenLease(secret, date, rel),
+    renew: (date, req) => renewLectureGenLease(secret, date, req),
   };
 }
 

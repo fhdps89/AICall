@@ -385,7 +385,32 @@ export function sanitizeAudioBackupResult(raw: unknown): AudioBackupResult | und
   };
 }
 
-export function cooldownMsFor(code: AudioErrorCode): number {
+/** Retry ladder for transient failures: 30 s, then 5 min, then the default 30 min (2026-11-29). */
+export const AUDIO_COOLDOWN_LADDER_MS = [30_000, 300_000] as const;
+export const AUDIO_COOLDOWN_QUOTA_MIN_MS = 60_000;
+export const AUDIO_COOLDOWN_QUOTA_MAX_MS = 300_000;
+export const AUDIO_COOLDOWN_QUOTA_DEFAULT_MS = 120_000;
+
+const LADDER_CODES: ReadonlySet<AudioErrorCode> = new Set<AudioErrorCode>([
+  'STEP_TIMEOUT',
+  'UNAVAILABLE',
+  'NETWORK',
+  'NO_AUDIO',
+  'UNKNOWN',
+]);
+
+/**
+ * How long to wait before the next automatic attempt.
+ * - QUOTA_DAILY/AUTH/MODEL_NOT_FOUND/BAD_REQUEST: 6 h (retrying cannot help).
+ * - QUOTA (per-minute 429): the server's retry delay clamped to 1–5 min (default 2 min).
+ * - STEP_TIMEOUT/UNAVAILABLE/NETWORK/NO_AUDIO/UNKNOWN: ladder by consecutive failures
+ *   (`failStreak`, 1-based): 30 s, 5 min, then 30 min.
+ * - anything else (REBUILD_TIMEOUT, DISK, FIT_NO_CONVERGE): 30 min.
+ */
+export function cooldownMsFor(
+  code: AudioErrorCode,
+  opts: { failStreak?: number; retryDelaySec?: number | null } = {}
+): number {
   if (
     code === 'QUOTA_DAILY' ||
     code === 'AUTH' ||
@@ -393,6 +418,18 @@ export function cooldownMsFor(code: AudioErrorCode): number {
     code === 'BAD_REQUEST'
   ) {
     return AUDIO_COOLDOWN_LONG_MS;
+  }
+  const streak = Math.max(1, Math.trunc(opts.failStreak ?? 1));
+  if (code === 'QUOTA') {
+    if (streak >= 3) return AUDIO_COOLDOWN_DEFAULT_MS;
+    const hinted =
+      typeof opts.retryDelaySec === 'number' && opts.retryDelaySec > 0
+        ? opts.retryDelaySec * 1000
+        : AUDIO_COOLDOWN_QUOTA_DEFAULT_MS;
+    return Math.min(AUDIO_COOLDOWN_QUOTA_MAX_MS, Math.max(AUDIO_COOLDOWN_QUOTA_MIN_MS, hinted));
+  }
+  if (LADDER_CODES.has(code)) {
+    return AUDIO_COOLDOWN_LADDER_MS[streak - 1] ?? AUDIO_COOLDOWN_DEFAULT_MS;
   }
   return AUDIO_COOLDOWN_DEFAULT_MS;
 }
