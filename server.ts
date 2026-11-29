@@ -43,7 +43,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, writeFeedSync, loadFeedForSecret, feedForUid, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, feedForUid, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1532,11 +1532,8 @@ function feedBaseUrl(req: Request): string {
 app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForSecret(String(req.params.secret));
-  if (!st) {
-    res.status(404).send('Not found');
-    return;
-  }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   const date = kstToday();
   const ai = createGenAI();
   let skipStart = false;
@@ -1554,21 +1551,19 @@ app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request
 app.get('/feed/:secret/today/diag.json', async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForSecret(String(req.params.secret));
-  if (!st) {
-    res.status(404).send('Not found');
-    return;
-  }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   res.json(buildFeedDiag(st, { date: kstToday() }));
 });
 
 app.get('/feed/:secret/audio/:file', async (req: Request, res: Response) => {
-  const st = await loadFeedForSecret(String(req.params.secret));
   const m = /^(\d{4}-\d{2}-\d{2})\.(wav|m4a|mp3)$/.exec(String(req.params.file));
-  if (!st || !m) {
+  if (!m) {
     res.status(404).send('Not found');
     return;
   }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   const date = m[1];
   if (date === kstToday()) {
     try {

@@ -53,10 +53,15 @@ export function firestoreCommitUrl(): string | null {
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:commit`;
 }
 
+const USER_KEY_FETCH_TIMEOUT_MS = 5000;
+
 async function fetchKey(idToken: string, uid: string): Promise<string | null> {
   const url = firestoreDocUrl(`users/${uid}/private/gemini`);
   if (!url) return null;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${idToken}` } });
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(USER_KEY_FETCH_TIMEOUT_MS),
+  });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Firestore ${res.status}`);
   const json: any = await res.json();

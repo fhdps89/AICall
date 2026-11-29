@@ -25,11 +25,13 @@ function readProjectId(): string {
 }
 const PROJECT_ID = readProjectId();
 
+const AUTH_FETCH_TIMEOUT_MS = 5000;
+
 let jwkCache: { keys: Record<string, crypto.KeyObject>; expiresAt: number } | null = null;
 
 async function getKeys(): Promise<Record<string, crypto.KeyObject>> {
   if (jwkCache && jwkCache.expiresAt > Date.now()) return jwkCache.keys;
-  const res = await fetch(JWKS_URL);
+  const res = await fetch(JWKS_URL, { signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
   const json: any = await res.json();
   const keys: Record<string, crypto.KeyObject> = {};

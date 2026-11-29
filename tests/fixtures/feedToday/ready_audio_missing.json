@@ -1,0 +1,16 @@
+{
+  "date": "2026-11-29",
+  "status": "ready",
+  "title": "오늘의 복습 강의",
+  "itemCount": 2,
+  "coachNote": "오늘도 잘했어요. 내일도 이어가요.",
+  "audioUrl": null,
+  "audioRestoring": false,
+  "quizCount": 10,
+  "error": "GENERATION_FAILED",
+  "audioRetryAfter": "2026-11-28T22:30:00.000Z",
+  "genBlockedUntil": "2026-11-28T22:30:00.000Z",
+  "genSkipReason": "cooldown",
+  "dailyGenCount": 1,
+  "dailyGenCap": 2
+}

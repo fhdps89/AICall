@@ -631,6 +631,8 @@ export function createFeedGenRemote(secret: string): GenRemote | null {
   };
 }
 
+export const FEED_FETCH_TIMEOUT_MS = 5000;
+
 /** Read and verify a ready lecture backup for the requested date without login. */
 export async function loadLectureBackup(secret: string, date: string): Promise<LectureState | null> {
   if (!secret || !DATE_RE.test(date)) return null;
@@ -638,7 +640,7 @@ export async function loadLectureBackup(secret: string, date: string): Promise<L
   if (!url) return null;
   let res: Response;
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS) });
   } catch (err: any) {
     throw new Error(err?.name ? `Firestore fetch ${err.name}` : 'Firestore fetch failed');
   }
@@ -675,6 +677,7 @@ export async function saveFeedBackup(idToken: string, backup: FeedBackup): Promi
         updatedAt: { stringValue: backup.state.syncedAt },
       },
     }),
+    signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Firestore ${res.status}`);
 }
@@ -683,7 +686,11 @@ export async function saveFeedBackup(idToken: string, backup: FeedBackup): Promi
 export async function deleteFeedBackup(idToken: string, secret: string): Promise<void> {
   const url = firestoreDocUrl(`feeds/${feedDocId(secret)}`);
   if (!url) return;
-  const res = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${idToken}` } });
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS),
+  });
   if (!res.ok && res.status !== 404) throw new Error(`Firestore ${res.status}`);
 }
 
@@ -691,7 +698,7 @@ export async function deleteFeedBackup(idToken: string, secret: string): Promise
 export async function loadFeedBackup(secret: string): Promise<FeedBackup | null> {
   const url = firestoreDocUrl(`feeds/${feedDocId(secret)}`);
   if (!url) return null;
-  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const res = await fetch(url, { signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS) });
   if (res.status === 404 || res.status === 403) return null;
   if (!res.ok) throw new Error(`Firestore ${res.status}`);
   const json: any = await res.json();
