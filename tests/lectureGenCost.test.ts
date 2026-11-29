@@ -1128,6 +1128,33 @@ test('LG-14 slot.renew: sends the calls made so far to the remote, flags overBud
   }
 });
 
+test('LG-14 (gate r1): a release during a slow renew waits for it and never sends the same calls twice', async () => {
+  const uid = uidFor('renew_race');
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  const date = '2026-11-25';
+  const T0 = Date.parse('2026-11-25T01:00:00.000Z');
+  const mem = renewRemote();
+  const slowRenew = mem.remote.renew!;
+  let releaseRenew: () => void = () => {};
+  const gate = new Promise<void>((r) => { releaseRenew = r; });
+  // the remote applies the renew at once, but its answer is slow (the release starts before it arrives)
+  (mem.remote as any).renew = async (d: string, req: any) => { const r = await slowRenew(d, req); await gate; return r; };
+  try {
+    const a = await acquireGenSlot(dir, date, { kind: 'job', ttlMs: 60_000, remote: mem.remote, now: T0 });
+    assert.ok(a.ok);
+    if (!a.ok) return;
+    a.slot.billable.calls = 10;
+    const renewing = a.slot.renew(T0 + 60_000);
+    const releasing = a.slot.release({ success: true, now: T0 + 61_000 });
+    await new Promise((r) => setTimeout(r, 10));
+    releaseRenew();
+    await Promise.all([renewing, releasing]);
+    assert.equal(mem.get().callCount, 10, 'the 10 calls are counted once on the remote');
+  } finally {
+    cleanup(uid);
+  }
+});
+
 test('LG-14 slot.renew: other calls of the day count too (a nearly used budget stops the job at the first heartbeat)', async () => {
   const uid = uidFor('renew_other');
   const dir = path.join(DATA_DIR, 'lectures', uid);

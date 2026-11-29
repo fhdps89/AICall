@@ -420,7 +420,8 @@ export function readLectureState(uid: string, date: string, now = Date.now()): L
   // "generating" with no in-memory job (server restarted mid-job): INTERRUPTED, even
   // if the wall-clock cap has also passed — the home card should say the server restarted.
   // "generating" past the wall-clock cap while `running` is still set (CPU-throttled
-  // timers never fired): TIMED_OUT. The feed retries both immediately.
+  // timers never fired): TIMED_OUT. The feed retries only INTERRUPTED immediately; TIMED_OUT (JOB_TIMEOUT) follows
+  // the cooldown ladder (LG-12).
   const key = `${uid}:${date}`;
   if (state.status === 'generating') {
     if (!running.has(key)) {

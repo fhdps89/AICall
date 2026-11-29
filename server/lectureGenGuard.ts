@@ -482,6 +482,7 @@ function makeSlot(
   // Calls already added to callCount by heartbeats, per store: release adds only the rest (LG-14).
   let localReported = 0;
   let remoteReported = 0;
+  let renewInFlight: Promise<void> | null = null;
   const until = new Date(req.now + req.ttlMs).toISOString();
   const budget = genCallBudget(req);
   const slot: GenSlot = {
@@ -508,17 +509,25 @@ function makeSlot(
       }
       let remoteLost = false;
       if (remote?.renew) {
-        try {
-          const raw = await remote.renew(date, { ...rr, calls: total - remoteReported });
-          const status = typeof raw === 'string' ? raw : raw.status;
-          if (status === 'ok') {
-            remoteReported = total;
-            if (typeof raw === 'object' && typeof raw.callCount === 'number') dayCalls = Math.max(dayCalls, raw.callCount);
+        const renewRemote = remote.renew;
+        // Gate r1: release() awaits this whole step (including the remoteReported update), so it never sends the
+        // same call increment to the remote counter a second time.
+        const step = (async () => {
+          try {
+            const raw = await renewRemote(date, { ...rr, calls: total - remoteReported });
+            const status = typeof raw === 'string' ? raw : raw.status;
+            if (status === 'ok') {
+              remoteReported = total;
+              if (typeof raw === 'object' && typeof raw.callCount === 'number') dayCalls = Math.max(dayCalls, raw.callCount);
+            }
+            remoteLost = status === 'lost';
+          } catch (err: any) {
+            console.warn('[lecture] remote gen renew failed:', err?.name || 'error');
           }
-          remoteLost = status === 'lost';
-        } catch (err: any) {
-          console.warn('[lecture] remote gen renew failed:', err?.name || 'error');
-        }
+        })();
+        renewInFlight = step;
+        await step;
+        if (renewInFlight === step) renewInFlight = null;
       }
       // Local file is only authoritative without a remote lease (it may hold a stale copy otherwise).
       if (remoteLost || (!remote?.renew && !localRes.ok)) {
@@ -559,6 +568,7 @@ function makeSlot(
       writeLocalGenFile(dir, date, nextLocal);
 
       if (remote) {
+        if (renewInFlight) await renewInFlight; // a renew in flight may still move remoteReported
         const remoteRel = { ...rel, calls: Math.max(0, calls - remoteReported) };
         try {
           await remote.release(date, remoteAcquired ? { ...remoteRel, expectLease: true } : remoteRel);
