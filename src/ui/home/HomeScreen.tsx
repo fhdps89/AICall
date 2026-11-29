@@ -19,6 +19,14 @@ import {
   DEFAULT_WEEKLY_PATTERN,
 } from "../../services/firebase/db";
 import { WEEKLY_ROUTINE, getTodayRoutine } from "../../data/defaultGoals";
+import { isTrackComplete } from "../../data/lessonPace";
+import {
+  diffDaysKst,
+  deadlineKstDay,
+  hasOpicMockProposal,
+  isInOpicMockWindow,
+  opicMockSystemKey,
+} from "../../data/opicMockProposal";
 import { PromptPlaceholders, hydrateTutorPrompt } from "../../data/promptCustomizer";
 import {
   Settings,
@@ -92,6 +100,8 @@ interface HomeScreenProps {
   focus?: "lecture" | null;
   onFocusHandled?: () => void;
   onUpdateGoalProgress: (goalId: string, nextLessonIndex: number) => Promise<void>;
+  /** 「1과부터 다시 시작」 on a finished track. Only ever called from the learner's own button press. */
+  onRestartTrack?: (goalId: string) => Promise<void>;
   /** Re-read goals from Firestore (after the coach changed a deadline / lesson / status). */
   onGoalsChanged?: () => Promise<void>;
   onStartCall: (goal: GoalData, lessonIndex: number) => void;
@@ -109,6 +119,9 @@ interface HomeScreenProps {
 
 const EMPTY_MISTAKES: MistakeData[] = [];
 
+/** Mock-exam proposals being created right now, so a double mount cannot create two. */
+const opicMockInFlight = new Set<string>();
+
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   user,
   goals,
@@ -116,6 +129,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   focus = null,
   onFocusHandled,
   onUpdateGoalProgress,
+  onRestartTrack,
   onGoalsChanged,
   onStartCall,
   onOpenSettings,
@@ -357,9 +371,28 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const activeOverrideGoalId = overrideGoal ? overrideGoal.id : null;
   const resolvedGoalId = activeOverrideGoalId || routineGoalId;
   const todayGoal = resolvedGoalId ? goals.find((g) => g.id === resolvedGoalId) : null;
-  const currentLesson = todayGoal?.lessons.find(
-    (l) => l.index === (todayGoal.nextLessonIndex || 1)
-  );
+  // PG-01: a finished track has no "next lesson"; the card offers restart / another track instead
+  // of waiting for a lesson that does not exist.
+  const todayTrackComplete = Boolean(todayGoal && isTrackComplete(todayGoal));
+  const currentLesson = todayTrackComplete
+    ? undefined
+    : todayGoal?.lessons.find((l) => l.index === (todayGoal.nextLessonIndex || 1));
+  const [restartingGoalId, setRestartingGoalId] = useState<string | null>(null);
+  const [restartError, setRestartError] = useState<string | null>(null);
+  // The one allowed way for progress to go back (see lessonPace.ts: progress never moves backwards
+  // on its own): the learner pressing 「1과부터 다시 시작」 themselves.
+  const handleRestartTrack = async (goalId: string) => {
+    if (!onRestartTrack || goalsSyncing || restartingGoalId) return;
+    setRestartingGoalId(goalId);
+    setRestartError(null);
+    try {
+      await onRestartTrack(goalId);
+    } catch (err) {
+      setRestartError(friendlyError(err, "다시 시작하지 못했어요. 잠시 뒤 다시 눌러 주세요."));
+    } finally {
+      setRestartingGoalId(null);
+    }
+  };
   const trackOptionsResult = buildTrackOptions({
     goals,
     routineGoalId,
@@ -383,29 +416,33 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 // B-9 Requirement 2: OPIc 시험 날짜(deadline) 1~2주 전 모의고사 배치 자동 제안 (승인 전엔 plan/goals 미반영)
 async function checkOpicDeadlineMockProposal(userId: string, currentGoals: GoalData[], plan: UserPlanData) {
   const opicGoal = currentGoals.find((g) => g.id === "opic" || g.type === "opic");
-  if (!opicGoal?.deadline) return;
+  const deadline = opicGoal?.deadline;
+  if (!opicGoal || !deadline) return;
 
-  const examTime = new Date(opicGoal.deadline).getTime();
-  const nowKst = Date.now() + 9 * 3600000;
-  const diffDays = Math.round((examTime - nowKst) / (24 * 3600000));
+  // NEW-06: a pure KST calendar-date difference (no UTC-midnight vs "now + 9h" mix).
+  const diffDays = diffDaysKst(deadline, Date.now());
+  const examDay = deadlineKstDay(deadline);
 
   // 시험 1~2주 전 구간 (7일 ~ 14일 전)
-  if (diffDays >= 7 && diffDays <= 14) {
+  if (examDay && isInOpicMockWindow(diffDays)) {
+    // Two mounts at once (or a quick remount) must not both pass the duplicate check.
+    const inFlightKey = `${userId}:${opicMockSystemKey(deadline)}`;
+    if (opicMockInFlight.has(inFlightKey)) return;
+    opicMockInFlight.add(inFlightKey);
     try {
       const existingChanges = await getPlanChanges(userId);
+      // PG-04: one proposal per exam (systemKey), whatever its text or state.
       const alreadyProposed = existingChanges.some(
-        (c) =>
-          !c.qaPreview &&
-          (c.requestedText.includes("OPIc 시험") || c.summary.includes("모의고사"))
+        (c) => !c.qaPreview && hasOpicMockProposal([c], deadline)
       );
       if (!alreadyProposed) {
         // Propose placing mock exam (14과) into Mon & Sat OPIc slots
         await createPlanChange(userId, {
-          requestedText: `OPIc 시험일(${opicGoal.deadline}) D-${diffDays} 대비 1~2주 전 실전 모의고사 집중 배치 제안`,
-          summary: `OPIc 시험(${opicGoal.deadline}) 대비 실전 모의고사(14과) 집중 배치`,
+          requestedText: `OPIc 시험일(${examDay}) D-${diffDays} 대비 1~2주 전 실전 모의고사 집중 배치 제안`,
+          summary: `OPIc 시험(${examDay}) 대비 실전 모의고사(14과) 집중 배치`,
           before: {
             plan: { weeklyPattern: plan.weeklyPattern, minutesPerDay: plan.minutesPerDay },
-            goals: { opic: { nextLessonIndex: opicGoal.nextLessonIndex, deadline: opicGoal.deadline, status: opicGoal.status } },
+            goals: { opic: { nextLessonIndex: opicGoal.nextLessonIndex, deadline, status: opicGoal.status } },
           },
           after: {
             plan: {
@@ -418,17 +455,24 @@ async function checkOpicDeadlineMockProposal(userId: string, currentGoals: GoalD
             goals: {
               opic: {
                 nextLessonIndex: 14, // 14과: 실전 모의고사
-                deadline: opicGoal.deadline,
+                deadline: deadline,
                 status: "active",
               },
             },
           },
           status: "proposed", // MUST be proposed, NOT applied until approved
           at: new Date().toISOString(),
+          // The app, not the coach, makes this one: it has no 10-minute reply window and stays
+          // approvable until the exam day.
+          source: "system",
+          systemKey: opicMockSystemKey(deadline),
+          expiresAt: examDay,
         });
       }
     } catch (e) {
       console.warn("[HomeScreen] checkOpicDeadlineMockProposal error:", e);
+    } finally {
+      opicMockInFlight.delete(inFlightKey);
     }
   }
 }
@@ -640,6 +684,40 @@ async function checkOpicDeadlineMockProposal(userId: string, currentGoals: GoalD
               >
                 코치와 대화하기
               </button>
+            </div>
+          ) : todayGoal && todayTrackComplete ? (
+            <div data-testid="track-complete-card" className="relative z-10 py-4 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-xl font-bold text-white">트랙 완료 · {todayGoal.title}</h2>
+                <p className="text-xs text-slate-400 max-w-md mx-auto">
+                  이 트랙의 {todayGoal.lessons.length}개 과를 모두 마쳤어요. 1과부터 다시 해도 되고, 다른 트랙으로 오늘 수업을 이어 가도 돼요.
+                </p>
+              </div>
+              {restartError && (
+                <p role="alert" className="text-xs text-rose-300">
+                  {restartError}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={goalsSyncing || !onRestartTrack || restartingGoalId !== null}
+                  onClick={() => handleRestartTrack(todayGoal.id)}
+                  className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 text-xs font-black transition-colors cursor-pointer"
+                >
+                  {restartingGoalId === todayGoal.id ? "다시 시작하는 중…" : "1과부터 다시 시작"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTrackPickerMode("switchTrack")}
+                  className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  다른 트랙 선택
+                </button>
+              </div>
             </div>
           ) : todayGoal && currentLesson ? (
             <div className="relative z-10 space-y-5">

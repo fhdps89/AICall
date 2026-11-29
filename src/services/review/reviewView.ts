@@ -81,6 +81,19 @@ export function shouldShowLessonAdvanced(
   return review?.lessonAdvanced === true && review?.qaCall !== true;
 }
 
+/** PG-02: shown on the review when a short call kept the same lesson. */
+export const SHORT_CALL_NOTICE = "짧은 통화라 같은 과를 유지했어요";
+
+/** Text for the 「같은 과 유지」 notice, or null (QA calls and calls that counted show nothing). */
+export function shortCallNotice(
+  review: { advanceSkippedReason?: string; lessonAdvanced?: boolean; qaCall?: boolean } | null | undefined
+): string | null {
+  if (!review || review.qaCall === true) return null;
+  return review.advanceSkippedReason === "short_call" && review.lessonAdvanced !== true
+    ? SHORT_CALL_NOTICE
+    : null;
+}
+
 export interface ReviewSaveNotice {
   tone: "info" | "warn" | "ok";
   text: string;

@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  countUserTurns,
+  shouldAdvanceLesson,
+  MIN_ADVANCE_CALL_SEC,
+  MIN_ADVANCE_USER_TURNS,
   keepKnownIds,
   knownPhrasesForSupplement,
   mergeMinuteTranscripts,
@@ -143,4 +147,64 @@ test('PR-03: knownPhrasesForSupplement excludes unverified items and keeps verif
     { myPhrase: 'She like coffee' },
   ]);
   assert.deepEqual(knownPhrasesForSupplement(undefined), []);
+});
+
+// PR-06 (PG-02): a short call keeps the same lesson.
+
+test('shouldAdvanceLesson: 179 s and 2 turns does not advance', () => {
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 179, userTurnCount: 2 }), false);
+});
+
+test('shouldAdvanceLesson: 180 s with 0 turns advances (duration alone is enough)', () => {
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 180, userTurnCount: 0 }), true);
+});
+
+test('shouldAdvanceLesson: 60 s with 4 turns advances (turns alone are enough)', () => {
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 60, userTurnCount: 4 }), true);
+});
+
+test('shouldAdvanceLesson: sourceStt "none" never advances, however long the call was', () => {
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'none', callDurationSec: 900, userTurnCount: 30 }), false);
+  assert.equal(shouldAdvanceLesson({ sourceStt: undefined, callDurationSec: 900, userTurnCount: 30 }), false);
+});
+
+test('shouldAdvanceLesson: boundaries are 180 s and 4 turns (inclusive), constants match', () => {
+  assert.equal(MIN_ADVANCE_CALL_SEC, 180);
+  assert.equal(MIN_ADVANCE_USER_TURNS, 4);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 179, userTurnCount: 3 }), false);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 179, userTurnCount: 4 }), true);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 180, userTurnCount: 3 }), true);
+  // every non-"none" source counts
+  for (const src of ['sttFinal', 'sttPartial_fallback', 'liveTranscript_fallback']) {
+    assert.equal(shouldAdvanceLesson({ sourceStt: src, callDurationSec: 200, userTurnCount: 0 }), true);
+  }
+});
+
+test('shouldAdvanceLesson: unknown duration / turns (undefined, NaN) count as not met', () => {
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal' }), false);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: Number.NaN, userTurnCount: Number.NaN }), false);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: undefined, userTurnCount: 4 }), true);
+  assert.equal(shouldAdvanceLesson({ sourceStt: 'sttFinal', callDurationSec: 180, userTurnCount: undefined }), true);
+});
+
+test('countUserTurns counts only non-empty learner turns', () => {
+  assert.equal(
+    countUserTurns([
+      { role: 'user', text: 'hi' },
+      { role: 'model', text: 'hello' },
+      { role: 'user', text: '   ' },
+      { role: 'user', text: 'I went there' },
+    ]),
+    2
+  );
+  assert.equal(countUserTurns(undefined), 0);
+  assert.equal(countUserTurns([]), 0);
+});
+
+test('reviewPipeline wires shouldAdvanceLesson with the real call duration and learner turn count', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'src/services/review/reviewPipeline.ts'), 'utf8');
+  assert.match(src, /export \{ shouldAdvanceLesson \} from "\.\/reviewRules"/);
+  assert.match(src, /advanceEligible: shouldAdvanceLesson\(\{ sourceStt, callDurationSec, userTurnCount \}\)/);
+  assert.match(src, /countUserTurns\(liveTranscript\)/);
+  assert.match(src, /countUserTurns\(sess\?\.liveTranscript\)/);
 });

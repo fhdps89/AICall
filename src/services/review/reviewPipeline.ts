@@ -47,11 +47,20 @@ import { PromptPlaceholders } from "../../data/promptCustomizer";
 import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
 import { mergeChunksToWav, groupChunks } from "../recording/audioMerge";
 import { isQaCall, isQaMode } from "../../data/qaMode";
-import { mergeMinuteTranscripts, MinutePartial, resolveSessionEndMs } from "./reviewRules";
+import {
+  countUserTurns,
+  mergeMinuteTranscripts,
+  MinutePartial,
+  resolveSessionEndMs,
+  shouldAdvanceLesson,
+} from "./reviewRules";
 import { decideSttSource } from "./speechCheck";
 import { createStepTimer, ReviewTiming } from "./reviewTiming";
 import { persistReviewOutcome } from "./persistReview";
 import { buildUserCorpus } from "../lecture/lectureSource";
+
+// PG-02: the rule itself is a pure function (reviewRules.ts, testable without Firebase).
+export { shouldAdvanceLesson } from "./reviewRules";
 import {
   createChunkDownloadTracker,
   failureReasonForStatus,
@@ -382,6 +391,9 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
         ? Math.round((endMs - startMs) / 1000)
         : undefined;
 
+    // The learner's turns, from the live log passed in or the one saved on the session.
+    const userTurnCount = Math.max(countUserTurns(liveTranscript), countUserTurns(sess?.liveTranscript));
+
     timer.start("review");
     try {
       const todayLessonPrompt = buildTodayLessonSystemPrompt(goal, lessonIndex, placeholders, []);
@@ -477,6 +489,8 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           }),
           isQa,
           canAdvanceGoal: params.canAdvanceGoal ?? true,
+          // PG-02: a short call (< 180 s and < 4 learner turns) keeps the same lesson.
+          advanceEligible: shouldAdvanceLesson({ sourceStt, callDurationSec, userTurnCount }),
           session: sess ? { b5AppliedAt: sess.b5AppliedAt, advancePending: sess.advancePending } : undefined,
           tomorrow,
           nowIso,

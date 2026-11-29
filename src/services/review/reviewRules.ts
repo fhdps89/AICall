@@ -11,6 +11,34 @@ export function keepKnownIds(ids: unknown, allowed: Iterable<string | undefined>
   return Array.from(new Set(ids.filter((id): id is string => typeof id === "string" && known.has(id))));
 }
 
+/** A call must last this long (seconds) ... */
+export const MIN_ADVANCE_CALL_SEC = 180;
+/** ... or the learner must have spoken in at least this many turns, before the lesson counts as done. */
+export const MIN_ADVANCE_USER_TURNS = 4;
+
+/**
+ * PG-02: whether a finished call moves the learner on to the next lesson. Only the learner's own
+ * speech was recorded (`sourceStt !== "none"`) AND the call was long enough (>= 180 s) or the
+ * learner spoke enough (>= 4 turns). A call hung up after one sentence keeps the same lesson.
+ * An unknown duration / turn count (undefined, NaN) counts as not met.
+ */
+export function shouldAdvanceLesson(o: {
+  sourceStt: string | undefined;
+  callDurationSec?: number;
+  userTurnCount?: number;
+}): boolean {
+  if (!o.sourceStt || o.sourceStt === "none") return false;
+  const sec = typeof o.callDurationSec === "number" && Number.isFinite(o.callDurationSec) ? o.callDurationSec : 0;
+  const turns = typeof o.userTurnCount === "number" && Number.isFinite(o.userTurnCount) ? o.userTurnCount : 0;
+  return sec >= MIN_ADVANCE_CALL_SEC || turns >= MIN_ADVANCE_USER_TURNS;
+}
+
+/** Number of non-empty learner turns in a live transcript (each item is one merged turn). */
+export function countUserTurns(transcript: ReadonlyArray<{ role?: string; text?: string }> | null | undefined): number {
+  if (!Array.isArray(transcript)) return 0;
+  return transcript.filter((t) => t && t.role === "user" && typeof t.text === "string" && t.text.trim() !== "").length;
+}
+
 export interface MinutePartial {
   minuteIndex: number;
   transcript: string;

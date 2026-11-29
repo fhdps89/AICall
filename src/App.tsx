@@ -20,6 +20,8 @@ import {
   markSessionUsageRecorded,
   checkAndMarkInterruptedSessions,
   advanceGoalAfterCompletedCall,
+  restartGoalTrack,
+  saveGoalsProgress,
   setSessionAdvancePending,
   updateSessionReviewFields,
   getKSTToday,
@@ -48,6 +50,7 @@ import { NewCallScreen } from "./ui/call/NewCallScreen";
 import { PreCallScreen } from "./ui/call/PreCallScreen";
 import { UnfinishedSessionModal } from "./ui/call/UnfinishedSessionModal";
 import { InitialProgressModal } from "./ui/onboarding/InitialProgressModal";
+import { changedProgress } from "./ui/onboarding/initialProgress";
 import { SettingsModal } from "./ui/settings/SettingsModal";
 import { ReviewModal } from "./ui/review/ReviewModal";
 import { ReviewFlowScreen } from "./ui/review/ReviewFlowScreen";
@@ -130,6 +133,10 @@ export const App: React.FC = () => {
 
   // Modals
   const [showInitialProgressModal, setShowInitialProgressModal] = useState<boolean>(false);
+  // "reset" = reopened from settings (shows current lessons, can be cancelled); "onboarding" = first run.
+  const [initialProgressMode, setInitialProgressMode] = useState<"onboarding" | "reset">("onboarding");
+  const initialProgressModeRef = useRef<"onboarding" | "reset">("onboarding");
+  initialProgressModeRef.current = initialProgressMode;
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
 
   // Unfinished session state (B-3 & B-4 requirement 0)
@@ -270,7 +277,11 @@ export const App: React.FC = () => {
           });
 
           // 더 새로운 프로필이 이미 설정을 끝냈으면 일찍 연 창을 닫는다.
-          setShowInitialProgressModal(!profile.initialProgressConfigured);
+          // (A reset the learner opened from settings stays open.)
+          setShowInitialProgressModal((open) =>
+            !profile.initialProgressConfigured || (open && initialProgressModeRef.current === "reset")
+          );
+          if (!profile.initialProgressConfigured) setInitialProgressMode("onboarding");
         }
 
         if (goalsCommitGateRef.current.claim(readStartedAt)) {
@@ -335,14 +346,15 @@ export const App: React.FC = () => {
     load();
   };
 
-  // Handle Initial Progress Save
+  // Handle Initial Progress Save (first run) and 「진도 다시 설정」 (reset from settings).
+  // Only the goals whose lesson changed are written, in one batch (all or nothing). Errors are
+  // thrown so the modal can show them; the modal stays open until the save worked (PG-03).
   const handleSaveInitialProgress = async (updatedProgress: Record<string, number>) => {
     if (!user) return;
     const uid = user.uid;
+    const isOnboarding = initialProgressModeRef.current === "onboarding";
 
-    for (const [goalId, lessonIndex] of Object.entries(updatedProgress)) {
-      await updateGoalProgress(uid, goalId, lessonIndex);
-    }
+    await saveGoalsProgress(uid, changedProgress(goalsRef.current, updatedProgress));
 
     // Refresh goals
     const readStartedAt = Date.now();
@@ -355,10 +367,12 @@ export const App: React.FC = () => {
       commitBootGoals(defaultBootStore(), uid, updatedGoals, Date.now(), readStartedAt);
     }
 
-    // Mark as configured in userProfile
-    await saveUserProfile(uid, { initialProgressConfigured: true });
-    if (activeUidRef.current !== uid) return;
-    setUserProfile((prev) => (prev ? { ...prev, initialProgressConfigured: true } : null));
+    // Mark as configured in userProfile (first run only; a reset leaves the profile alone)
+    if (isOnboarding) {
+      await saveUserProfile(uid, { initialProgressConfigured: true });
+      if (activeUidRef.current !== uid) return;
+      setUserProfile((prev) => (prev ? { ...prev, initialProgressConfigured: true } : null));
+    }
     setShowInitialProgressModal(false);
   };
 
@@ -466,6 +480,24 @@ export const App: React.FC = () => {
     // await 동안 바뀌었을 수 있는 최신 목록(goalsRef)에서 다음 목록을 계산한다.
     const updatedGoals = goalsRef.current.map((g) =>
       g.id === goalId ? { ...g, nextLessonIndex } : g
+    );
+    goalsRef.current = updatedGoals;
+    setGoals(updatedGoals);
+    commitBootGoals(defaultBootStore(), uid, updatedGoals, readStartedAt, readStartedAt);
+  };
+
+  // 「1과부터 다시 시작」 on a finished track: the learner's own button press is the only thing
+  // that moves progress backwards (see lessonPace.ts). The goal list is updated from what was
+  // written, the same way handleUpdateGoalProgress does.
+  const handleRestartTrack = async (goalId: string) => {
+    if (!user) return;
+    const uid = user.uid;
+    const first = await restartGoalTrack(uid, goalId);
+    if (activeUidRef.current !== uid) return;
+    const readStartedAt = Date.now();
+    if (!goalsCommitGateRef.current.claim(readStartedAt)) return;
+    const updatedGoals = goalsRef.current.map((g) =>
+      g.id === goalId ? { ...g, nextLessonIndex: first, status: "active" as const } : g
     );
     goalsRef.current = updatedGoals;
     setGoals(updatedGoals);
@@ -593,9 +625,13 @@ export const App: React.FC = () => {
           await setSessionAdvancePending(user.uid, session.id, false).catch((err) => {
             console.warn("[App] Failed to clear advancePending:", err);
           });
-          if (advResult === "advanced") {
-            reviewToShow = { ...reviewToShow, lessonAdvanced: true };
-            await updateSessionReviewFields(user.uid, session.id, { lessonAdvanced: true }).catch((err) => {
+          if (advResult === "advanced" || advResult === "completed") {
+            const completed = advResult === "completed";
+            reviewToShow = { ...reviewToShow, lessonAdvanced: true, ...(completed ? { trackCompleted: true } : {}) };
+            await updateSessionReviewFields(user.uid, session.id, {
+              lessonAdvanced: true,
+              ...(completed ? { trackCompleted: true } : {}),
+            }).catch((err) => {
               console.warn("[App] Failed to update lessonAdvanced on session:", err);
             });
           }
@@ -744,6 +780,7 @@ export const App: React.FC = () => {
         focus={pendingHomeFocus}
         onFocusHandled={() => setPendingHomeFocus(null)}
         onUpdateGoalProgress={handleUpdateGoalProgress}
+        onRestartTrack={handleRestartTrack}
         onGoalsChanged={refreshGoals}
         onStartCall={handleStartCall}
         onOpenSettings={() => setShowSettingsModal(true)}
@@ -785,6 +822,8 @@ export const App: React.FC = () => {
               activeReviewData.canAdvanceGoal !== false &&
               savedReview.qaCall !== true &&
               savedReview.lessonAdvanced !== true &&
+              // PG-02: a short call stays on the same lesson; saving it again must not advance it.
+              savedReview.advanceSkippedReason !== "short_call" &&
               !isEmptyReview(savedReview, activeReviewData.sttFinal?.sourceStt, activeReviewData.sttFinal?.transcript)
             ) {
               try {
@@ -793,9 +832,13 @@ export const App: React.FC = () => {
                   activeReviewData.goalId,
                   activeReviewData.lessonIndex
                 );
-                if (advResult === "advanced") {
-                  finalReview = { ...savedReview, lessonAdvanced: true };
-                  await updateSessionReviewFields(user.uid, activeReviewData.sessionId, { lessonAdvanced: true }).catch(() => {});
+                if (advResult === "advanced" || advResult === "completed") {
+                  const completed = advResult === "completed";
+                  finalReview = { ...savedReview, lessonAdvanced: true, ...(completed ? { trackCompleted: true } : {}) };
+                  await updateSessionReviewFields(user.uid, activeReviewData.sessionId, {
+                    lessonAdvanced: true,
+                    ...(completed ? { trackCompleted: true } : {}),
+                  }).catch(() => {});
                 }
                 await refreshGoals();
               } catch (advErr) {
@@ -833,8 +876,10 @@ export const App: React.FC = () => {
       {/* Initial Progress Modal on First Run */}
       {showInitialProgressModal && (
         <InitialProgressModal
+          mode={initialProgressMode}
           goals={goals}
           onSave={handleSaveInitialProgress}
+          onCancel={() => setShowInitialProgressModal(false)}
         />
       )}
 
@@ -845,7 +890,10 @@ export const App: React.FC = () => {
         onClose={() => setShowSettingsModal(false)}
         placeholders={placeholders}
         onSavePlaceholders={handleSavePlaceholders}
-        onResetProgressRequest={() => setShowInitialProgressModal(true)}
+        onResetProgressRequest={() => {
+          setInitialProgressMode("reset");
+          setShowInitialProgressModal(true);
+        }}
       />
     </>
   );
