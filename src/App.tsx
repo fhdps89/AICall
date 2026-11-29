@@ -52,7 +52,7 @@ import { SettingsModal } from "./ui/settings/SettingsModal";
 import { ReviewModal } from "./ui/review/ReviewModal";
 import { ReviewFlowScreen } from "./ui/review/ReviewFlowScreen";
 import { LiveTranscriptItem } from "./services/providers/types";
-import { syncFeedNow } from "./services/feed/feedService";
+import { syncFeedNow, isAfterFeedDeliveryCutoffKst } from "./services/feed/feedService";
 import { loadProfileAndGoals } from "./services/session/bootLoad";
 import {
   clearBootCache,
@@ -546,7 +546,10 @@ export const App: React.FC = () => {
         // Send tonight's new mistakes to the morning-lecture feed now. Before, this only
         // happened when the home screen was shown again, so closing the app on the review
         // screen left the 6:40 bot with yesterday's list.
-        syncFeedNow(sessionUser.uid).catch((e) => console.warn("[App] feed sync after review failed:", e));
+        syncFeedNow(
+          sessionUser.uid,
+          isAfterFeedDeliveryCutoffKst() ? { autoRegenerate: false } : undefined
+        ).catch((e) => console.warn("[App] feed sync after review failed:", e));
         await refreshGoals();
         setActiveReviewData({
           review: result.review,
@@ -641,7 +644,10 @@ export const App: React.FC = () => {
           liveTranscript: session.liveTranscript,
           onProgress: (step) => setReviewProgressStep(step),
         });
-        syncFeedNow(sessionUser.uid).catch((e) => console.warn("[App] feed sync after review failed:", e));
+        syncFeedNow(
+          sessionUser.uid,
+          isAfterFeedDeliveryCutoffKst() ? { autoRegenerate: false } : undefined
+        ).catch((e) => console.warn("[App] feed sync after review failed:", e));
         await refreshGoals();
 
         setActiveReviewData({

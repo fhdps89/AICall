@@ -13,12 +13,17 @@
  * The user's Gemini key from Settings rides along inside the ciphertext (user's choice,
  * 2026-10-19), so a fresh server can make the morning lecture before anyone signs in.
  * Whoever holds the feed secret can therefore recover that key.
+ *
+ * FEED_BACKUP_PEPPER (server-only env, optional): when set, the key also mixes in the pepper, so the
+ * feed secret alone no longer opens the ciphertext (CL-12). Reads try the pepper key first and then the
+ * legacy key once, so ciphertext written before the pepper existed still opens (no downtime); new writes
+ * always use the pepper key, and the next /api/feed/sync re-encrypts the feed document. Unset = unchanged.
  */
 import crypto from 'crypto';
 import fs from 'fs';
 import { firestoreCommitUrl, firestoreDocName, firestoreDocUrl } from './userKey.ts';
 import type { FeedSyncState } from './feed.ts';
-import { lectureAudioPath, replaceLectureAudioWithMp3, type LectureState } from './lecture.ts';
+import { lectureAudioPath, readLectureState, replaceLectureAudioWithMp3, type LectureState } from './lecture.ts';
 import { transcodeWavToMp3 } from './lectureAudioEncode.ts';
 import {
   AUDIO_BACKUP_COMMIT_TIMEOUT_MS,
@@ -61,8 +66,26 @@ function gcCacheKey(secret: string, date: string): string {
   return `${feedDocId(secret)}:${date}`;
 }
 
-export function feedCipherKey(secret: string): Buffer {
+function feedBackupPepper(): string {
+  return (process.env.FEED_BACKUP_PEPPER || '').trim();
+}
+
+/** Key derived from the feed secret alone: what every backup written before FEED_BACKUP_PEPPER used. */
+export function legacyFeedCipherKey(secret: string): Buffer {
   return sha256(`aicall-feed-key:${secret}`);
+}
+
+/** Key for new writes: pepper-mixed when FEED_BACKUP_PEPPER is set, otherwise the legacy key. */
+export function feedCipherKey(secret: string): Buffer {
+  const pepper = feedBackupPepper();
+  return pepper ? sha256(`aicall-feed-key:${secret}:${pepper}`) : legacyFeedCipherKey(secret);
+}
+
+/** Keys to try when reading, in order: the current key, then (only with a pepper set) the legacy key. */
+export function feedCipherKeys(secret: string): Buffer[] {
+  const keys = [feedCipherKey(secret)];
+  if (feedBackupPepper()) keys.push(legacyFeedCipherKey(secret));
+  return keys;
 }
 
 function encryptJson<T>(secret: string, payload: T): { iv: string; data: string } {
@@ -74,10 +97,18 @@ function encryptJson<T>(secret: string, payload: T): { iv: string; data: string 
 
 function decryptJson<T>(secret: string, iv: string, data: string): T {
   const raw = Buffer.from(data, 'base64');
-  const d = crypto.createDecipheriv('aes-256-gcm', feedCipherKey(secret), Buffer.from(iv, 'base64'));
-  d.setAuthTag(raw.subarray(raw.length - 16));
-  const json = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString('utf8');
-  return JSON.parse(json) as T;
+  let lastErr: unknown = new Error('decrypt failed');
+  for (const key of feedCipherKeys(secret)) {
+    try {
+      const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64'));
+      d.setAuthTag(raw.subarray(raw.length - 16));
+      const json = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString('utf8');
+      return JSON.parse(json) as T;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 export function encryptFeed(secret: string, backup: FeedBackup): { iv: string; data: string } {
@@ -304,57 +335,87 @@ export async function persistLectureBackups(
       at: nowIso,
     };
   }
-  await ensureGenControlCache(secret, clean.date);
-  const cached = genControlCache.get(gcCacheKey(secret, clean.date));
-  const { iv, data } = encryptJson(secret, cached ? { ...clean, genControl: cached } : clean);
-  if (!isCurrent()) return notCurrentResult();
-
-  let failResult: AudioBackupResult;
-  try {
-    const res = await fetch(commitUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        writes: [
-          ...chunkWrites,
-          {
-            update: {
-              name: daysDocName,
-              fields: {
-                iv: { stringValue: iv },
-                data: { stringValue: data },
-                updatedAt: { stringValue: clean.updatedAt },
-              },
-            },
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(AUDIO_BACKUP_COMMIT_TIMEOUT_MS),
-    });
-    if (res.ok) {
-      return isCurrent() ? okResult : { ...okResult, result: 'not_current', httpStatus: null };
+  // The days doc also holds genControl (daily cap, lease, cooldown). Read it fresh and commit with an updateTime
+  // precondition, so a backup can never write back an old copy of it. No read, or a lost race that keeps
+  // happening: nothing is written here, and the pointer-free fallback below (also CAS) defers instead of overwriting.
+  let failResult: AudioBackupResult = {
+    target: 'firestore',
+    result: 'http_error',
+    httpStatus: 409,
+    chunks: prep.chunks.length,
+    bytes: prep.bytes,
+    at: nowIso,
+  };
+  for (let attempt = 0; attempt < GEN_CAS_MAX_ATTEMPTS; attempt++) {
+    const read = await readDaysDoc(secret, clean.date);
+    if (!read.ok) {
+      failResult = {
+        target: 'firestore',
+        result: 'network',
+        httpStatus: null,
+        chunks: prep.chunks.length,
+        bytes: prep.bytes,
+        at: nowIso,
+      };
+      break;
     }
-    console.warn('[lecture] audio backup commit failed', res.status);
-    failResult = {
-      target: 'firestore',
-      result: res.status === 401 || res.status === 403 ? 'denied' : 'http_error',
-      httpStatus: res.status,
-      chunks: prep.chunks.length,
-      bytes: prep.bytes,
-      at: nowIso,
-    };
-  } catch (err: any) {
-    console.warn('[lecture] audio backup commit failed', err?.name || 'error');
-    const kind =
-      err?.name === 'TimeoutError' || err?.name === 'AbortError' ? 'timeout' : 'network';
-    failResult = {
-      target: 'firestore',
-      result: kind,
-      httpStatus: null,
-      chunks: prep.chunks.length,
-      bytes: prep.bytes,
-      at: nowIso,
-    };
+    const gc = sanitizeGenControl(read.raw.genControl);
+    genControlCache.set(gcCacheKey(secret, clean.date), gc);
+    const { iv, data } = encryptJson(secret, { ...clean, genControl: gc });
+    if (!isCurrent()) return notCurrentResult();
+    try {
+      const res = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [
+            ...chunkWrites,
+            {
+              update: {
+                name: daysDocName,
+                fields: {
+                  iv: { stringValue: iv },
+                  data: { stringValue: data },
+                  updatedAt: { stringValue: clean.updatedAt },
+                },
+              },
+              currentDocument: read.updateTime ? { updateTime: read.updateTime } : { exists: read.exists },
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(AUDIO_BACKUP_COMMIT_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        // The days doc now holds this lecture with its audio pointers: an older retry still waiting (a failed
+        // script backup or a pointer-less fallback) must not run later and write the pointers away.
+        clearLectureBackupRetry(secret, workState.date);
+        return isCurrent() ? okResult : { ...okResult, result: 'not_current', httpStatus: null };
+      }
+      console.warn('[lecture] audio backup commit failed', res.status);
+      failResult = {
+        target: 'firestore',
+        result: res.status === 401 || res.status === 403 ? 'denied' : 'http_error',
+        httpStatus: res.status,
+        chunks: prep.chunks.length,
+        bytes: prep.bytes,
+        at: nowIso,
+      };
+      if (await isCasConflict(res)) continue;
+      break;
+    } catch (err: any) {
+      console.warn('[lecture] audio backup commit failed', err?.name || 'error');
+      const kind =
+        err?.name === 'TimeoutError' || err?.name === 'AbortError' ? 'timeout' : 'network';
+      failResult = {
+        target: 'firestore',
+        result: kind,
+        httpStatus: null,
+        chunks: prep.chunks.length,
+        bytes: prep.bytes,
+        at: nowIso,
+      };
+      break;
+    }
   }
 
   return saveWithoutPointers(failResult);
@@ -406,50 +467,129 @@ export function failedJobScriptBackup(state: LectureState): LectureState | null 
   return next;
 }
 
+const GEN_CAS_TIMEOUT_MS = 5000;
+const GEN_CAS_MAX_ATTEMPTS = 3;
+
+/** A backup that could not be written (store unreachable, or the days doc kept changing) is retried later. */
+export const LECTURE_BACKUP_RETRY_DELAYS_MS = [15_000, 60_000, 180_000];
+const backupRetries = new Map<string, { timer: ReturnType<typeof setTimeout>; state: LectureState }>();
+
+export function cancelLectureBackupRetries(): void {
+  for (const r of backupRetries.values()) clearTimeout(r.timer);
+  backupRetries.clear();
+}
+
+export function pendingLectureBackupRetries(): number {
+  return backupRetries.size;
+}
+
+/** Drops a waiting retry for this day (a newer write already landed). */
+export function clearLectureBackupRetry(secret: string, date: string): void {
+  const key = gcCacheKey(secret, date);
+  const prev = backupRetries.get(key);
+  if (prev) {
+    clearTimeout(prev.timer);
+    backupRetries.delete(key);
+  }
+}
+
+function scheduleLectureBackupRetry(secret: string, clean: LectureState, attempt = 0): void {
+  const key = gcCacheKey(secret, clean.date);
+  const prev = backupRetries.get(key);
+  if (prev) clearTimeout(prev.timer);
+  if (attempt >= LECTURE_BACKUP_RETRY_DELAYS_MS.length) {
+    backupRetries.delete(key);
+    console.warn('[lecture] days backup retries exhausted');
+    return;
+  }
+  const timer = setTimeout(() => {
+    void runLectureBackupRetry(secret, clean, attempt);
+  }, LECTURE_BACKUP_RETRY_DELAYS_MS[attempt]);
+  timer.unref?.();
+  backupRetries.set(key, { timer, state: clean });
+}
+
+async function runLectureBackupRetry(secret: string, clean: LectureState, attempt: number): Promise<void> {
+  const key = gcCacheKey(secret, clean.date);
+  if (backupRetries.get(key)?.state !== clean) return; // replaced by a newer backup, or cancelled
+  backupRetries.delete(key);
+  // The lecture was regenerated since: this copy is stale, the new one has its own backup.
+  const local = readLectureState(clean.uid, clean.date);
+  if (local && local.createdAt !== clean.createdAt) return;
+  let outcome: Awaited<ReturnType<typeof writeLectureBackupCas>>;
+  try {
+    outcome = await writeLectureBackupCas(secret, clean, true);
+  } catch {
+    outcome = 'unavailable';
+  }
+  if (outcome !== 'ok') scheduleLectureBackupRetry(secret, clean, attempt + 1);
+}
+
+/**
+ * Replaces the lecture part of the days doc inside casDaysDoc: the raw lecture fields change, genControl is
+ * carried over from the doc just read, and the PATCH carries its updateTime. Never a blind overwrite.
+ * `skipIfNewer` (retries only) leaves a doc whose lecture is newer than ours alone.
+ */
+async function writeLectureBackupCas(
+  secret: string,
+  clean: LectureState,
+  skipIfNewer = false
+): Promise<'ok' | 'unavailable' | 'conflict'> {
+  const cas = await casDaysDoc<boolean>(secret, clean.date, (raw, gc) => {
+    if (skipIfNewer) {
+      const existingMs = Date.parse(typeof raw.createdAt === 'string' ? raw.createdAt : '');
+      const ourMs = Date.parse(clean.createdAt || '');
+      if (Number.isFinite(existingMs) && Number.isFinite(ourMs) && existingMs > ourMs) {
+        return { write: false, result: false };
+      }
+      // Same lecture, but the doc already carries audio pointers (an audio backup landed after this retry was
+      // queued) or a later update: a late retry must not replace it with an older, pointer-less copy.
+      if (Number.isFinite(existingMs) && Number.isFinite(ourMs) && existingMs === ourMs) {
+        const existingHasPointers =
+          (typeof raw.audioBackupId === 'string' && raw.audioBackupId !== '') ||
+          (typeof raw.audioChunks === 'number' && raw.audioChunks > 0);
+        const oursHasPointers = Boolean(clean.audioBackupId) || (typeof clean.audioChunks === 'number' && clean.audioChunks > 0);
+        const existingUpd = Date.parse(typeof raw.updatedAt === 'string' ? raw.updatedAt : '');
+        const ourUpd = Date.parse(clean.updatedAt || '');
+        if (
+          (existingHasPointers && !oursHasPointers) ||
+          (Number.isFinite(existingUpd) && Number.isFinite(ourUpd) && existingUpd > ourUpd)
+        ) {
+          return { write: false, result: false };
+        }
+      }
+    }
+    return { write: true, next: gc, raw: clean as unknown as Record<string, unknown>, result: true };
+  });
+  if (cas.ok === 'unavailable') return 'unavailable';
+  if (!cas.ok) return 'conflict';
+  return 'ok';
+}
+
 /**
  * Write (or replace) a ready lecture script/state backup without user login.
  * Firestore rules gate writes on a valid parent feed doc and strictly typed {iv, data, updatedAt}.
+ * The doc is shared with the generation gate (genControl): this write is a CAS that keeps genControl, and when
+ * the store is unreachable or the doc keeps changing it writes nothing, schedules a later retry and throws.
  */
-async function ensureGenControlCache(secret: string, date: string): Promise<void> {
-  if (genControlCache.has(gcCacheKey(secret, date))) return;
-  await casDaysDoc(secret, date, (_raw, _gc) => ({ write: false, result: undefined }));
-}
-
 export async function saveLectureBackup(secret: string, state: LectureState): Promise<void> {
   if (!secret) return;
   const clean = sanitizeReadyLectureForBackup(state);
   if (!clean) return;
-  const url = firestoreDocUrl(`feeds/${feedDocId(secret)}/days/${clean.date}`);
-  if (!url) return;
-  await ensureGenControlCache(secret, clean.date);
-  const cached = genControlCache.get(gcCacheKey(secret, clean.date));
-  const { iv, data } = encryptJson(secret, cached ? { ...clean, genControl: cached } : clean);
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: {
-          iv: { stringValue: iv },
-          data: { stringValue: data },
-          updatedAt: { stringValue: clean.updatedAt },
-        },
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch (err: any) {
-    throw new Error(err?.name ? `Firestore fetch ${err.name}` : 'Firestore fetch failed');
+  if (!firestoreDocUrl(`feeds/${feedDocId(secret)}/days/${clean.date}`)) return;
+  const outcome = await writeLectureBackupCas(secret, clean);
+  if (outcome === 'ok') {
+    clearLectureBackupRetry(secret, clean.date);
+    return;
   }
-  if (!res.ok) throw new Error(`Firestore ${res.status}`);
+  scheduleLectureBackupRetry(secret, clean);
+  throw new Error(outcome === 'conflict' ? 'Firestore days backup conflict' : 'Firestore days backup unavailable');
 }
-
-const GEN_CAS_TIMEOUT_MS = 5000;
-const GEN_CAS_MAX_ATTEMPTS = 3;
 
 type CasMutateResult<T> =
   | { write: false; result: T }
-  | { write: true; next: GenControl; result: T };
+  /** `raw` replaces the lecture fields of the doc; genControl is always written from `next`. */
+  | { write: true; next: GenControl; raw?: Record<string, unknown>; result: T };
 
 async function isCasConflict(res: Response): Promise<boolean> {
   if (res.status === 409 || res.status === 412) return true;
@@ -463,6 +603,47 @@ async function isCasConflict(res: Response): Promise<boolean> {
   }
 }
 
+type DaysDocRead =
+  | { ok: true; exists: boolean; updateTime?: string; raw: Record<string, unknown> }
+  | { ok: false };
+
+/**
+ * One consistent read of the days doc: decrypted fields plus the updateTime a later write can be conditioned on.
+ * `ok: false` = the store could not be read (network, non-404 error, undecodable doc); a missing doc is `exists: false`.
+ */
+async function readDaysDoc(secret: string, date: string): Promise<DaysDocRead> {
+  if (!secret || !DATE_RE.test(date)) return { ok: false };
+  const baseUrl = firestoreDocUrl(`feeds/${feedDocId(secret)}/days/${date}`);
+  if (!baseUrl) return { ok: false };
+  let getRes: Response;
+  try {
+    getRes = await fetch(baseUrl, { signal: AbortSignal.timeout(GEN_CAS_TIMEOUT_MS) });
+  } catch {
+    return { ok: false };
+  }
+  if (getRes.status === 404) return { ok: true, exists: false, raw: { date } };
+  if (!getRes.ok) return { ok: false };
+  let json: any;
+  try {
+    json = await getRes.json();
+  } catch {
+    return { ok: false };
+  }
+  const updateTime = typeof json?.updateTime === 'string' && json.updateTime ? json.updateTime : undefined;
+  const iv = String(json?.fields?.iv?.stringValue || '');
+  const data = String(json?.fields?.data?.stringValue || '');
+  if (!iv || !data) return { ok: false };
+  let dec: unknown;
+  try {
+    dec = decryptJson<Record<string, unknown>>(secret, iv, data);
+  } catch {
+    return { ok: false };
+  }
+  if (!dec || typeof dec !== 'object') return { ok: false };
+  const decObj = dec as Record<string, unknown>;
+  return { ok: true, exists: true, ...(updateTime ? { updateTime } : {}), raw: decObj.date === date ? decObj : { date } };
+}
+
 async function casDaysDoc<T>(
   secret: string,
   date: string,
@@ -473,43 +654,9 @@ async function casDaysDoc<T>(
   if (!baseUrl) return { ok: 'unavailable' };
 
   for (let attempt = 0; attempt < GEN_CAS_MAX_ATTEMPTS; attempt++) {
-    let getRes: Response;
-    try {
-      getRes = await fetch(baseUrl, { signal: AbortSignal.timeout(GEN_CAS_TIMEOUT_MS) });
-    } catch {
-      return { ok: 'unavailable' };
-    }
-
-    let exists = false;
-    let updateTime: string | undefined;
-    let raw: Record<string, unknown> = { date };
-
-    if (getRes.status === 404) {
-      exists = false;
-    } else if (!getRes.ok) {
-      return { ok: 'unavailable' };
-    } else {
-      exists = true;
-      let json: any;
-      try {
-        json = await getRes.json();
-      } catch {
-        return { ok: 'unavailable' };
-      }
-      updateTime = typeof json?.updateTime === 'string' && json.updateTime ? json.updateTime : undefined;
-      const iv = String(json?.fields?.iv?.stringValue || '');
-      const data = String(json?.fields?.data?.stringValue || '');
-      if (!iv || !data) return { ok: 'unavailable' };
-      let dec: unknown;
-      try {
-        dec = decryptJson<Record<string, unknown>>(secret, iv, data);
-      } catch {
-        return { ok: 'unavailable' };
-      }
-      if (!dec || typeof dec !== 'object') return { ok: 'unavailable' };
-      const decObj = dec as Record<string, unknown>;
-      raw = decObj.date === date ? decObj : { date };
-    }
+    const read = await readDaysDoc(secret, date);
+    if (!read.ok) return { ok: 'unavailable' };
+    const { exists, updateTime, raw } = read;
 
     const gc = sanitizeGenControl(raw.genControl);
     const mut = mutate(raw, gc);
@@ -518,7 +665,7 @@ async function casDaysDoc<T>(
       return { ok: true, gc, result: mut.result };
     }
 
-    const nextPayload = { ...raw, genControl: mut.next };
+    const nextPayload = { ...(mut.raw ?? raw), genControl: mut.next };
     const { iv, data } = encryptJson(secret, nextPayload);
     const nowIso = new Date().toISOString();
     const precond = updateTime
@@ -631,6 +778,8 @@ export function createFeedGenRemote(secret: string): GenRemote | null {
   };
 }
 
+export const FEED_FETCH_TIMEOUT_MS = 5000;
+
 /** Read and verify a ready lecture backup for the requested date without login. */
 export async function loadLectureBackup(secret: string, date: string): Promise<LectureState | null> {
   if (!secret || !DATE_RE.test(date)) return null;
@@ -638,7 +787,7 @@ export async function loadLectureBackup(secret: string, date: string): Promise<L
   if (!url) return null;
   let res: Response;
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS) });
   } catch (err: any) {
     throw new Error(err?.name ? `Firestore fetch ${err.name}` : 'Firestore fetch failed');
   }
@@ -675,6 +824,7 @@ export async function saveFeedBackup(idToken: string, backup: FeedBackup): Promi
         updatedAt: { stringValue: backup.state.syncedAt },
       },
     }),
+    signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Firestore ${res.status}`);
 }
@@ -683,15 +833,57 @@ export async function saveFeedBackup(idToken: string, backup: FeedBackup): Promi
 export async function deleteFeedBackup(idToken: string, secret: string): Promise<void> {
   const url = firestoreDocUrl(`feeds/${feedDocId(secret)}`);
   if (!url) return;
-  const res = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${idToken}` } });
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS),
+  });
   if (!res.ok && res.status !== 404) throw new Error(`Firestore ${res.status}`);
+}
+
+export interface BackupRetireResult {
+  /** The new secret's backup document was written. */
+  backedUp: boolean;
+  /**
+   * The previous secret's backup is gone (deleted, or already absent), or there was nothing to retire.
+   * Only this lets the client move users/{uid}.feedSecret to the new secret (DL-04, X-13).
+   */
+  deletedPrevious: boolean;
+}
+
+/**
+ * Two-step secret rotation on the server: write the new secret's backup first, and only then delete the old
+ * one, so a failure never leaves the user with no backup. Never throws; failures only show in the result.
+ */
+export async function backupAndRetirePrevious(
+  idToken: string,
+  backup: FeedBackup,
+  previousSecret: string | undefined,
+  deps: {
+    save?: (idToken: string, backup: FeedBackup) => Promise<void>;
+    remove?: (idToken: string, secret: string) => Promise<void>;
+  } = {}
+): Promise<BackupRetireResult> {
+  const hasPrevious = !!previousSecret && previousSecret !== backup.state.secret;
+  const result: BackupRetireResult = { backedUp: false, deletedPrevious: !hasPrevious };
+  try {
+    await (deps.save || saveFeedBackup)(idToken, backup);
+    result.backedUp = true;
+    if (hasPrevious) {
+      await (deps.remove || deleteFeedBackup)(idToken, previousSecret!);
+      result.deletedPrevious = true;
+    }
+  } catch (err: any) {
+    console.warn('[feed] Firestore backup failed:', String(err?.name || 'Error'));
+  }
+  return result;
 }
 
 /** Read the backup with no login (the feed URL has only the secret). */
 export async function loadFeedBackup(secret: string): Promise<FeedBackup | null> {
   const url = firestoreDocUrl(`feeds/${feedDocId(secret)}`);
   if (!url) return null;
-  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const res = await fetch(url, { signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS) });
   if (res.status === 404 || res.status === 403) return null;
   if (!res.ok) throw new Error(`Firestore ${res.status}`);
   const json: any = await res.json();

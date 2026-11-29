@@ -8,7 +8,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
 import { requireAuth, verifyFirebaseIdToken, setAfterAuthHook } from './server/auth.ts';
 import { ensureUserGeminiKey, getUserSuppliedKey } from './server/userKey.ts';
-import { saveFeedBackup, deleteFeedBackup, persistLectureBackups, saveLectureFailureBackup, createFeedGenRemote } from './server/feedStore.ts';
+import { backupAndRetirePrevious, persistLectureBackups, saveLectureFailureBackup, createFeedGenRemote } from './server/feedStore.ts';
+import { issueWsTicket, authenticateWsUpgrade } from './server/wsTicket.ts';
 import { getFeedSegStore } from './server/lectureSegStore.ts';
 import { geminiLimit, clusterLimit, checkLiveSessionStart } from './server/rateLimit.ts';
 import { DATA_DIR, startLectureJob, startLectureAudioRebuild, readLectureState, lectureAudioPath, lectureHasLocalScript, lectureStatusPayload, recordLectureBackupResult, kstToday, LECTURE_AUDIO_MISSING, LECTURE_AUDIO_SCRIPT_MISSING, LECTURE_AUDIO_REBUILD_TIMED_OUT, LECTURE_GEN_SKIPPED } from './server/lecture.ts';
@@ -44,7 +45,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, writeFeedSync, loadFeedForSecret, feedForUid, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -318,6 +319,17 @@ app.post('/api/gemini/key-refresh', requireAuth, async (req: Request, res: Respo
   if (m && needsUserKey()) await ensureUserGeminiKey(m[1].trim(), res.locals.user.uid, true);
   const key = resolveGeminiApiKey();
   res.json({ ok: true, hasServerKey: isUsableKey(key), keySource: lastKeySource });
+});
+
+// One-time WebSocket ticket (CL-11): keeps the Firebase ID token out of the WS URL query (and access logs).
+app.post('/api/ws-ticket', requireAuth, (req: Request, res: Response) => {
+  const token = bearerToken(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: '로그인이 필요합니다.' });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, ...issueWsTicket(res.locals.user.uid as string, token) });
 });
 
 // Ephemeral token endpoint for browser-direct Gemini Live connection (B-2 requirement 3 & 2-1)
@@ -1274,6 +1286,11 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
 
 
 
+/** The caller's Firebase ID token (already verified by requireAuth); only handed to Firestore reads. */
+function bearerToken(req: Request): string | undefined {
+  return /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1]?.trim();
+}
+
 // Health check endpoints for Cloud Run container probes
 // B-7 Morning Lecture (auth required: Firebase ID token of the single allowed user)
 app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request, res: Response) => {
@@ -1290,7 +1307,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
     return;
   }
   const isForce = Boolean(force);
-  const feed = feedForUid(uid);
+  const feed = await feedForUidRestoring(uid, bearerToken(req));
   if (!isForce && feed) {
     try {
       await ensureTodayLecture(ai, feed, day);
@@ -1307,7 +1324,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
       segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s: LectureState, isCurrent: () => boolean) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           const result = await persistLectureBackups(f.secret, s, isCurrent);
@@ -1319,7 +1336,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
         }
       },
       onFailed: async (s: LectureState, isCurrent: () => boolean) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           await saveLectureFailureBackup(f.secret, s, isCurrent);
@@ -1381,7 +1398,7 @@ app.get('/api/lecture/audio', requireAuth, (req: Request, res: Response) => {
 });
 
 
-app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, res: Response) => {
+app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, async (req: Request, res: Response) => {
   const uid = res.locals.user.uid as string;
   const {
     date,
@@ -1429,13 +1446,13 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, 
           itemCount,
         }
       : undefined;
-    const feed = feedForUid(uid);
+    const feed = await feedForUidRestoring(uid, bearerToken(req));
     const state = startLectureAudioRebuild(ai, uid, day, payload, {
       ignoreCooldown: true,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
       segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s, isCurrent) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           const result = await persistLectureBackups(f.secret, s, isCurrent);
@@ -1447,7 +1464,7 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, 
         }
       },
       onFailed: async (s, isCurrent) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           await saveLectureFailureBackup(f.secret, s, isCurrent);
@@ -1510,17 +1527,16 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
   }
   // Firestore backup so the feed URL survives a fresh server (see server/feedStore.ts).
   const idToken = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-  let backedUp = false;
-  try {
-    // Back up the user's Settings key too, but only when it is the key this server runs on.
-    const apiKey = resolveGeminiApiKey() && lastKeySource === 'firestore:user-settings' ? getUserSuppliedKey() : undefined;
-    await saveFeedBackup(idToken, { state, apiKey });
-    if (isValidFeedSecret(previousSecret) && previousSecret !== secret) await deleteFeedBackup(idToken, previousSecret);
-    backedUp = true;
-  } catch (err: any) {
-    console.warn('[feed] Firestore backup failed:', err?.message || err);
-  }
-  res.json({ ok: true, backedUp });
+  // Back up the user's Settings key too, but only when it is the key this server runs on.
+  const apiKey = resolveGeminiApiKey() && lastKeySource === 'firestore:user-settings' ? getUserSuppliedKey() : undefined;
+  // New backup first, then the previous secret's backup is deleted. The client switches users/{uid}.feedSecret
+  // only after deletedPrevious is true (two-step rotation, DL-04/X-13).
+  const { backedUp, deletedPrevious } = await backupAndRetirePrevious(
+    idToken,
+    { state, apiKey },
+    isValidFeedSecret(previousSecret) ? previousSecret : undefined
+  );
+  res.json({ ok: true, backedUp, deletedPrevious });
 });
 
 function feedBaseUrl(req: Request): string {
@@ -1536,11 +1552,8 @@ function feedBaseUrl(req: Request): string {
 app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForSecret(String(req.params.secret));
-  if (!st) {
-    res.status(404).send('Not found');
-    return;
-  }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   const date = kstToday();
   const ai = createGenAI();
   let skipStart = false;
@@ -1558,21 +1571,19 @@ app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request
 app.get('/feed/:secret/today/diag.json', async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForSecret(String(req.params.secret));
-  if (!st) {
-    res.status(404).send('Not found');
-    return;
-  }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   res.json(buildFeedDiag(st, { date: kstToday() }));
 });
 
 app.get('/feed/:secret/audio/:file', async (req: Request, res: Response) => {
-  const st = await loadFeedForSecret(String(req.params.secret));
   const m = /^(\d{4}-\d{2}-\d{2})\.(wav|m4a|mp3)$/.exec(String(req.params.file));
-  if (!st || !m) {
+  if (!m) {
     res.status(404).send('Not found');
     return;
   }
+  const st = await loadFeedForRoute(String(req.params.secret), res);
+  if (!st) return;
   const date = m[1];
   if (date === kstToday()) {
     try {
@@ -1753,11 +1764,11 @@ async function startServer() {
       const pathname = new URL(request.url || '/', 'http://localhost').pathname;
       const isCascade = pathname === POC_WS_PATH;
       if (pathname === '/live' || pathname === '/api/gemini/live' || isCascade) {
-        // Auth: Firebase ID token in ?token= (browsers cannot set headers on WebSocket).
-        const token = new URL(request.url || '/', 'http://localhost').searchParams.get('token') || '';
-        verifyFirebaseIdToken(token)
+        // Auth (browsers cannot set headers on WebSocket): one-time ?ticket= from POST /api/ws-ticket first,
+        // the old ?token= Firebase ID token only as the transition fallback (see server/wsTicket.ts).
+        authenticateWsUpgrade(request.url || '/', { verifyIdToken: verifyFirebaseIdToken })
           .then(async (user) => {
-            if (needsUserKey()) await ensureUserGeminiKey(token, user.uid).catch(() => {});
+            if (needsUserKey()) await ensureUserGeminiKey(user.idToken, user.uid).catch(() => {});
             const lim = checkLiveSessionStart(user.uid);
             if (!lim.ok) {
               console.warn('[Gemini Live] stage=ws_rate_limited', user.uid);

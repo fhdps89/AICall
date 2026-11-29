@@ -17,7 +17,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { feedCipherKey, feedDocId } from './feedStore.ts';
+import { feedCipherKey, feedCipherKeys, feedDocId } from './feedStore.ts';
 import { firestoreDocUrl } from './userKey.ts';
 
 export const SEG_SLOT_MAX = 64;
@@ -87,8 +87,21 @@ export function decryptSegment(
   blob: Buffer
 ): { pcm: Buffer; rate: number } | null {
   if (!Buffer.isBuffer(blob) || blob.length < 36 || !blob.subarray(0, 4).equals(MAGIC)) return null;
+  // Current key first; the legacy (pre-FEED_BACKUP_PEPPER) key only when a pepper is set.
+  for (const key of feedCipherKeys(secret)) {
+    const out = decryptSegmentWithKey(key, expect, blob);
+    if (out) return out;
+  }
+  return null;
+}
+
+function decryptSegmentWithKey(
+  key: Buffer,
+  expect: { date: string; fp: string; segKey: string; textHash: string },
+  blob: Buffer
+): { pcm: Buffer; rate: number } | null {
   try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', feedCipherKey(secret), blob.subarray(4, 16));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, blob.subarray(4, 16));
     decipher.setAAD(Buffer.from(`aicall-lecture-seg:${expect.date}:${expect.fp}:${expect.segKey}`, 'utf8'));
     decipher.setAuthTag(blob.subarray(blob.length - 16));
     const pt = Buffer.concat([decipher.update(blob.subarray(16, blob.length - 16)), decipher.final()]);

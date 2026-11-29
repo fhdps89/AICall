@@ -13,6 +13,7 @@ import { authJson } from "../api/authFetch";
 import { pickLectureMistakes } from "../lecture/lectureService";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
 import { createFeedSyncGate, type FeedSyncOptions } from "./feedSyncGate";
+export { isAfterFeedDeliveryCutoffKst } from "./feedCutoff";
 
 export function generateFeedSecret(): string {
   const bytes = new Uint8Array(24);
@@ -27,6 +28,14 @@ export async function ensureFeedSecret(uid: string): Promise<string> {
   const secret = generateFeedSecret();
   await saveUserProfile(uid, { feedSecret: secret });
   return secret;
+}
+
+/** The server could not confirm that the previous feed secret was deleted, so the rotation is not final. */
+export class FeedRotationIncompleteError extends Error {
+  constructor() {
+    super("이전 비밀키를 서버에서 지우지 못했어요. 기존 키는 그대로 유지돼요. 잠시 뒤 다시 시도해 주세요.");
+    this.name = "FeedRotationIncompleteError";
+  }
 }
 
 export interface SyncFeedDeps {
@@ -47,20 +56,23 @@ export async function syncFeedWith(
   uid: string,
   secretOverride?: string,
   previousSecret?: string,
-  opts: { autoRegenerate?: boolean; mistakes?: MistakeData[] } = {}
+  opts: { autoRegenerate?: boolean; mistakes?: MistakeData[]; requireDeletedPrevious?: boolean } = {}
 ): Promise<string> {
   const secret = secretOverride || (await deps.ensureFeedSecret(uid));
   const all = opts.mistakes ?? (await deps.getUserMistakes(uid));
   const today = deps.today();
   const picked = await deps.pickLectureMistakes(uid, today, undefined, { all });
   const due = selectDueMistakes(all, today);
-  await deps.authJson("/api/feed/sync", {
+  const res = (await deps.authJson("/api/feed/sync", {
     secret,
     previousSecret,
     quizCount: Math.min(due.length, 10),
     autoRegenerate: opts.autoRegenerate !== false,
     ...picked,
-  });
+  })) as { deletedPrevious?: boolean } | undefined;
+  if (opts.requireDeletedPrevious && res?.deletedPrevious !== true) {
+    throw new FeedRotationIncompleteError();
+  }
   return secret;
 }
 
@@ -68,7 +80,7 @@ export async function syncFeed(
   uid: string,
   secretOverride?: string,
   previousSecret?: string,
-  opts: { autoRegenerate?: boolean; mistakes?: MistakeData[] } = {}
+  opts: { autoRegenerate?: boolean; mistakes?: MistakeData[]; requireDeletedPrevious?: boolean } = {}
 ): Promise<string> {
   return syncFeedWith(
     {
@@ -90,6 +102,7 @@ const defaultFeedSyncGate = createFeedSyncGate<string>({
     syncFeed(u, opts.secretOverride, opts.previousSecret, {
       mistakes: opts.mistakes,
       autoRegenerate: opts.autoRegenerate,
+      requireDeletedPrevious: opts.requireDeletedPrevious,
     }),
   now: () => Date.now(),
   today: getKSTToday,
@@ -107,13 +120,45 @@ export function invalidateHomeFeedSync(uid: string): void {
   defaultFeedSyncGate.invalidate(uid);
 }
 
-/** 설정에서 비밀키 새로 바꾸기: old URL stops working immediately after sync. */
-export async function rotateFeedSecret(uid: string): Promise<string> {
-  const previous = (await getUserProfile(uid))?.feedSecret;
-  const secret = generateFeedSecret();
-  await saveUserProfile(uid, { feedSecret: secret });
-  await syncFeedNow(uid, { secretOverride: secret, previousSecret: previous });
+export interface RotateFeedSecretDeps {
+  getProfileSecret: (uid: string) => Promise<string | undefined>;
+  generateSecret: () => string;
+  /** Resolves only when the server confirmed the previous secret's backup is deleted; rejects otherwise. */
+  syncNow: (uid: string, opts: FeedSyncOptions) => Promise<string>;
+  saveProfileSecret: (uid: string, secret: string) => Promise<void>;
+}
+
+/**
+ * 설정에서 비밀키 새로 바꾸기, two steps (DL-04, X-13): 1) the server writes the new secret's backup and deletes the
+ * old one; 2) only after it confirmed that, users/{uid}.feedSecret changes. If step 1 fails the profile keeps
+ * the old secret (the URL the user has keeps working) and the call throws, so the user can retry. The best-effort
+ * re-sync afterwards puts the server back on the old secret and asks it to drop the half-made new backup.
+ */
+export async function rotateFeedSecretWith(deps: RotateFeedSecretDeps, uid: string): Promise<string> {
+  const previous = await deps.getProfileSecret(uid);
+  const secret = deps.generateSecret();
+  try {
+    await deps.syncNow(uid, { secretOverride: secret, previousSecret: previous, requireDeletedPrevious: true });
+  } catch (err) {
+    if (previous) {
+      await deps.syncNow(uid, { secretOverride: previous, previousSecret: secret }).catch(() => {});
+    }
+    throw err;
+  }
+  await deps.saveProfileSecret(uid, secret);
   return secret;
+}
+
+export async function rotateFeedSecret(uid: string): Promise<string> {
+  return rotateFeedSecretWith(
+    {
+      getProfileSecret: async (u) => (await getUserProfile(u))?.feedSecret,
+      generateSecret: generateFeedSecret,
+      syncNow: (u, opts) => syncFeedNow(u, opts),
+      saveProfileSecret: (u, secret) => saveUserProfile(u, { feedSecret: secret }).then(() => undefined),
+    },
+    uid
+  );
 }
 
 export function feedUrls(secret: string) {
