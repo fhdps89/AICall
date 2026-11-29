@@ -4,6 +4,7 @@
  */
 
 import type { LiveUsageTotals } from "./liveUsage";
+import type { CallCorrection } from "../call/correctionMemo";
 
 export type LiveCommand = "Done" | "Feedback" | "Model answer" | "Pause" | "Slow";
 
@@ -37,6 +38,8 @@ export interface LiveSessionOptions {
   /** Skip microphone capture (text-only fallback mode; tutor audio still plays). */
   skipMic?: boolean;
   onTranscriptLogged?: (item: LiveTranscriptItem, allTranscripts: LiveTranscriptItem[]) => void;
+  /** Failed reconnect rounds since the last good connection (0 = connected again). The call screen offers 「끝내고 복기」 after a few (CL-13). */
+  onReconnectRound?: (failedRounds: number) => void;
 }
 
 export interface LiveProvider {
@@ -59,6 +62,8 @@ export interface LiveProvider {
   /** Whether this call's Live connection(s) used contextWindowCompression. */
   getLiveContextCompression?(): "on" | "off" | "unknown";
   getCorrectionMemoStats?(): { memoItems: number; memoInjects: number; memoChars: number };
+  /** The in-call correction memo as it stands (X-10: saved on the session for the post-call review). */
+  getCorrectionMemo?(): CallCorrection[];
   disconnect(): Promise<void>;
 }
 

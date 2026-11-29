@@ -18,12 +18,14 @@ import { formatLiveUsageLog } from "../../services/providers/liveUsage";
 import React, { useState, useEffect, useRef } from "react";
 import { useDevMode } from "../../data/devMode";
 import { isQaMode } from "../../data/qaMode";
+import { withCoachWeakPoints } from "../../data/weakPoints";
 import {
   GoalData,
   createCallSession,
   finalizeCallSession,
   updateSessionLiveTranscript,
   getDueMistakes,
+  getCoachMemory,
   MistakeData,
 } from "../../services/firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
@@ -33,7 +35,8 @@ import { LiveCommand, LiveProvider, LiveTranscriptItem } from "../../services/pr
 import { LIVE_STATUS_TEXT } from "../../services/providers/liveStatusText";
 import { getChunkRecorder } from "../../services/recording/chunkRecorder";
 import { formatWrittenAnswer, WRITTEN_ANSWER_MAX_LENGTH } from "./micCheck";
-import { RECONNECT_NOTICE_DELAY_MS, resolveReconnectUiState } from "./reconnectNotice";
+import { RECONNECT_NOTICE_DELAY_MS, reconnectCopy, resolveReconnectUiState } from "./reconnectNotice";
+import { RECONNECT_END_OFFER_ROUNDS } from "../../services/providers/liveReconnect";
 import { createLatestDebouncer, type LatestDebouncer } from "../../services/session/latestDebouncer";
 import { getPreferredVoice } from "../../services/settings/voicePreferenceDefault";
 import {
@@ -108,6 +111,8 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
   const [writtenText, setWrittenText] = useState<string>("");
   const [writtenSendError, setWrittenSendError] = useState<string | null>(null);
   const [noticeVisible, setNoticeVisible] = useState(false);
+  // CL-13: failed reconnect rounds since the last good connection; drives the notice wording and 「끝내고 복기」.
+  const [reconnectFailedRounds, setReconnectFailedRounds] = useState(0);
   useEffect(() => {
     if (status !== "reconnecting") {
       setNoticeVisible(false);
@@ -121,8 +126,13 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
     status,
     noticeVisible,
   }); // displayStatus는 표시 전용
+  const reconnectUi = reconnectCopy(reconnectFailedRounds, RECONNECT_END_OFFER_ROUNDS);
+  // X-10: ids of the due mistakes put into this call's prompt (across "다시 시도" reconnects), saved on the session.
+  const injectedMistakeIdsRef = useRef<string[]>([]);
   const sessionCreatedRef = useRef<boolean>(false);
   const sessionCreatePromiseRef = useRef<Promise<void> | null>(null);
+  // The end-and-review offer does not wait for the 1.5 s notice delay: after failed rounds the wait is already long.
+  const offerEndAndReview = status === "reconnecting" && reconnectUi.offerEndAndReview && sessionCreatedRef.current;
   const qaCallRef = useRef<boolean>(false);
   const hasMicRecordingRef = useRef<boolean>(false);
   // Guards 통화 종료 against a double tap (it would finalize and review the call twice).
@@ -154,6 +164,7 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         lessonIndex,
         connectionPath: "direct",
         ...(isQa ? { source: "qa" as const } : {}),
+        injectedMistakeIds: injectedMistakeIdsRef.current,
       }).catch((err) => console.warn("[NewCallScreen] createCallSession error:", err));
     }
     return sessionCreatePromiseRef.current || Promise.resolve();
@@ -242,15 +253,31 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         ])
       : Promise.resolve([]);
 
+    // PG-09: what the learner told the coach (weak points) goes into the tutor's weak points too. Same 3 s bound.
+    const coachWeakPoints: Promise<string[]> = userId
+      ? Promise.race([
+          getCoachMemory(userId).then((m) => m.weakPoints || []).catch(() => [] as string[]),
+          new Promise<string[]>((r) => setTimeout(() => r([]), 3000)),
+        ])
+      : Promise.resolve([]);
+
     const preferredVoice = getPreferredVoice(userId);
 
-    Promise.all([dueMistakes, preferredVoice])
-      .then(([due, voiceName]) => {
+    Promise.all([dueMistakes, preferredVoice, coachWeakPoints])
+      .then(([due, voiceName, coachWeak]) => {
         if (isCancelled) return;
         const reviewTargets = (due || [])
           .slice(0, 3)
           .map((m) => ({ id: m.id, myPhrase: m.myPhrase, naturalPhrase: m.naturalPhrase, reason: m.reason }));
-        const systemPrompt = buildTodayLessonSystemPrompt(goal, lessonIndex, placeholders, reviewTargets);
+        injectedMistakeIdsRef.current = Array.from(
+          new Set([...injectedMistakeIdsRef.current, ...reviewTargets.map((t) => t.id).filter((id): id is string => Boolean(id))])
+        );
+        const systemPrompt = buildTodayLessonSystemPrompt(
+          goal,
+          lessonIndex,
+          withCoachWeakPoints(placeholders, goal.id, coachWeak),
+          reviewTargets
+        );
         const sameCall = connectCountRef.current > 0;
         connectCountRef.current += 1;
         return provider.connect({
@@ -315,6 +342,9 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         },
         onTurnComplete: () => {
           if (!isCancelled) void transcriptWriterRef.current?.flush();
+        },
+        onReconnectRound: (rounds) => {
+          if (!isCancelled) setReconnectFailedRounds(rounds);
         },
         onStatusChange: (newStatus, msg) => {
           if (isCancelled) return;
@@ -483,6 +513,9 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         liveTranscript: finalTranscripts,
         connectionPath: stats.connectionPath,
         directFailCount: stats.directFailCount,
+        // X-10: what the post-call review needs to know about this call.
+        injectedMistakeIds: injectedMistakeIdsRef.current,
+        inCallMemo: providerRef.current.getCorrectionMemo?.() ?? [],
       }).catch((err) => console.warn("[NewCallScreen] finalizeCallSession error:", err));
       // B-10 usage: call minutes, measured Live tokens & completed calls (>= 10s), skipping learning counts for QA calls
       // Test-mode (PoC) calls go to poc* fields only, never to liveMinutes.
@@ -612,9 +645,12 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         )}
 
         {/* Reconnect notice banner */}
-        {showReconnectNotice && (
-          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs text-center font-medium animate-pulse">
-            연결이 잠깐 끊겨 다시 잇는 중이에요. 대화는 그대로 이어져요.
+        {(showReconnectNotice || offerEndAndReview) && (
+          <div
+            data-testid="reconnect-banner"
+            className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs text-center font-medium animate-pulse"
+          >
+            {reconnectUi.banner}
           </div>
         )}
 
@@ -699,9 +735,22 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
           {/* 5 Core Control Buttons: Done / Feedback / Model answer / Pause / Slow
               Shown only once connected; before that, explain why. */}
           {status !== "connected" ? (
-            <p className="text-center text-[11px] text-slate-400 py-1">
-              {status === "reconnecting" ? "다시 연결되면 버튼을 쓸 수 있어요." : "튜터와 연결되면 답변 끝·피드백·모범답 버튼이 나와요."}
-            </p>
+            <div className="space-y-2">
+              <p className="text-center text-[11px] text-slate-400 py-1">
+                {status === "reconnecting" ? reconnectUi.footerHint : "튜터와 연결되면 답변 끝·피드백·모범답 버튼이 나와요."}
+              </p>
+              {offerEndAndReview && (
+                <button
+                  type="button"
+                  data-testid="end-and-review"
+                  onClick={handleHangUp}
+                  disabled={hangingUp}
+                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-bold text-xs cursor-pointer"
+                >
+                  끝내고 복기
+                </button>
+              )}
+            </div>
           ) : (
           <div className="space-y-2.5">
             <div className="grid grid-cols-5 gap-2">

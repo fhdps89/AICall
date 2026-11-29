@@ -83,7 +83,8 @@ test("buildLiveConfigAttempts preserves attempt 1 resumption/compression and att
     triggerTokens: "12000",
     slidingWindow: { targetTokens: "6000" },
   });
-  assert.equal("sessionResumption" in attempts[1].config, false);
+  // PR-12 (CL-05): the plain fallback keeps sessionResumption (same handle); only compression is dropped.
+  assert.deepEqual(attempts[1].config.sessionResumption, { handle: "h-1" });
   assert.equal("contextWindowCompression" in attempts[1].config, false);
 });
 

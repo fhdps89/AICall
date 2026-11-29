@@ -14,6 +14,8 @@ export interface LiveConfigAttempt {
   lock: string | null;
   /** True when this attempt sends contextWindowCompression (reported to the client in 'ready'). */
   contextCompression: boolean;
+  /** True when this attempt asks the server to resume a session (a resume handle was sent); reported in 'ready' (CL-05). */
+  resumed: boolean;
 }
 
 /**
@@ -137,6 +139,7 @@ export function buildLiveConfigAttempts({
   systemInstruction,
   resumeHandle,
 }: LiveConfigAttemptInput): LiveConfigAttempt[] {
+  const resumed = Boolean(resumeHandle);
   return [
     {
       desc: 'gemini-3.8-live with session resumption & context compression',
@@ -153,18 +156,25 @@ export function buildLiveConfigAttempts({
       },
       lock: LIVE_LANGUAGE_CODE,
       contextCompression: true,
+      resumed,
     },
     {
-      desc: 'gemini-3.8-live standard audio session',
+      // Without compression, but still resumable: the plain fallback must not turn a resume into a silent fresh
+      // session, and a session opened here still hands out new resume handles for the next reconnect (CL-05).
+      desc: 'gemini-3.8-live standard audio session (session resumption)',
       config: {
         responseModalities: [Modality.AUDIO],
         inputAudioTranscription: {},
         outputAudioTranscription: {},
+        sessionResumption: {
+          handle: resumeHandle || undefined,
+        },
         speechConfig: buildSpeechConfig(voiceName),
         systemInstruction,
       },
       lock: LIVE_LANGUAGE_CODE,
       contextCompression: false,
+      resumed,
     },
   ];
 }

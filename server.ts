@@ -34,6 +34,9 @@ import { userRecordingPath as userRecordingPathIn } from './server/recordingPath
 import { apiError, noKey, NO_KEY_MESSAGE } from './server/errors.ts';
 import { buildProgressProposal, finalizeCoachProgressResponse, sanitizeTodayGoalId, type CoachProgressChatOut } from './src/data/progressAdjust.ts';
 import { sanitizePlanChangeAfter, isEmptyPlanChange, normalizeLessonsPerCall } from './src/data/planValidation.ts';
+import { normalizeTimeZone, zonedDateKey } from './src/data/timeZone.ts';
+import { isSetupRejection } from './src/services/providers/liveReconnect.ts';
+import { sanitizeRecentSessions } from './src/data/coachContext.ts';
 import {
   MAX_STORAGE_FILE_BYTES,
   STORAGE_FETCH_TIMEOUT_MS,
@@ -47,7 +50,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, handleFeedDelivered, listRecentDelivered, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, sanitizeNextLesson, writeFeedSync, loadFeedForRoute, handleFeedDelivered, listRecentDelivered, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -695,6 +698,8 @@ app.post('/api/review', requireAuth, geminiLimit, async (req: Request, res: Resp
     callDurationSec,
     qa,
     skipSupplement,
+    inCallMemo = [], // X-10: corrections the tutor made during the call (heuristic, hints only)
+    injectedMistakeIds = [], // X-10: due mistakes that were put into this call's prompt
   } = req.body || {};
 
   const ai = createGenAI();
@@ -716,6 +721,18 @@ app.post('/api/review', requireAuth, geminiLimit, async (req: Request, res: Resp
       ? graduatedMistakes.map((m: any) => `ID: ${m.id} | Awkward: "${m.myPhrase}" -> Natural: "${m.naturalPhrase}"`).join('\n')
       : '(None)';
 
+    const clipMemo = (v: unknown) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const formattedCallMemo = Array.isArray(inCallMemo) && inCallMemo.length > 0
+      ? inCallMemo.slice(0, 8).map((c: any) => `"${clipMemo(c?.myPhrase)}" -> "${clipMemo(c?.naturalPhrase)}"`).join('\n')
+      : '(None)';
+    const knownReviewingIds = new Set(
+      Array.isArray(reviewingMistakes) ? reviewingMistakes.map((m: any) => String(m?.id ?? '')) : []
+    );
+    const injectedIds = Array.isArray(injectedMistakeIds)
+      ? Array.from(new Set(injectedMistakeIds.map((id: any) => String(id ?? '')).filter((id: string) => id && knownReviewingIds.has(id)))).slice(0, 3)
+      : [];
+    const formattedInjectedIds = injectedIds.length > 0 ? injectedIds.join(', ') : '(None)';
+
     const systemInstruction = `You are an expert 1:1 English speaking coach and post-call review analyst.
 Analyze this completed call session to produce a structured review report.
 
@@ -734,6 +751,14 @@ ${formattedReviewingMistakes}
 
 5. [이미 졸업한 실수 목록 (Graduated Mistakes)]:
 ${formattedGraduatedMistakes}
+
+6. [통화 중 튜터 교정 메모 (In-call correction memo, auto-extracted hints)]:
+${formattedCallMemo}
+   These pairs were picked up heuristically from the live log while the call ran, so some may be wrong. Use them only as hints for where the learner was corrected: a pair becomes a mistake only if its "myPhrase" really appears in the learner's own speech in [기록용 받아쓰기 (VERBATIM sttFinal)]. Never copy a pair that cannot be found there.
+
+7. [이번 통화 프롬프트에 넣은 복습 실수 ID (Injected due mistakes)]:
+${formattedInjectedIds}
+   The tutor was told to create chances for the learner to use these mistakes from list 4 correctly. Check these IDs first for usedCorrectly (same evidence rule); do not mark one as used unless the learner's own correct sentence is in the transcript.
 
 STRICT ANALYSIS RULES (Part B-4):
 1. mistakes[]: Identify grammatical errors, awkward collocations, word choice blunders, or unnatural patterns made by the learner.
@@ -1042,7 +1067,7 @@ app.post('/api/quiz/meaning-ko', requireAuth, geminiLimit, (req: Request, res: R
 
 // B-9 Requirement 4: Coach LLM chat endpoint (gemini-3.8-flash + function calling)
 app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: Response) => {
-  const { text, plan, goals, mistakeStats, recentSessions, memory, history = [], todayGoalId: rawTodayGoalId } = req.body || {};
+  const { text, plan, goals, mistakeStats, recentSessions: rawRecentSessions, memory, history = [], todayGoalId: rawTodayGoalId, timeZone: rawTimeZone } = req.body || {};
 
   if (!text || typeof text !== 'string' || !text.trim()) {
     res.status(400).json({ ok: false, error: '메시지를 입력해 주세요.' });
@@ -1073,6 +1098,10 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
           }))
       : [];
     const todayGoalId = sanitizeTodayGoalId(rawTodayGoalId, safeGoals.map((g) => g.id));
+    // PG-10/PG-11: "today" follows the learner's profile time zone; the last-7-days list comes from the client (untrusted).
+    const learnerTimeZone = normalizeTimeZone(typeof rawTimeZone === 'string' ? rawTimeZone : undefined);
+    const todayKey = zonedDateKey(Date.now(), learnerTimeZone);
+    const recentSessions = sanitizeRecentSessions(rawRecentSessions);
 
     const systemInstruction = `당신은 '찬식'님(episode.kim@gmail.com)의 전담 1:1 영어 학습 스케줄/목표 코치입니다.
 [코칭 원칙 - 절대 규칙]:
@@ -1091,13 +1120,15 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
    - 되묻기에 대한 답이면 이전 대화의 트랙과 과 수를 goalId·days에 명시한다.
    - "시험"이 나오면 goalId는 opic, "전부"는 all, 트랙이 불분명하면 today. 진도는 통화를 마칠 때 트랙별 페이스만큼 오르고 요일 패턴은 바꾸지 않는다.
 8. 앱은 구글 캘린더를 바꾸지 않는다.
+9. 진도·복습 통계·최근 세션 질문은 아래 [현재 사용자 상태]에 있는 값으로 바로 답한다(조회 도구는 없다). 값이 비어 있으면 "아직 기록이 없어요"라고 말한다.
 
 [현재 사용자 상태]:
 - 현재 주간 계획(plan.weeklyPattern): ${JSON.stringify(plan?.weeklyPattern || { mon:['opic'], tue:['philly'], wed:['bluey'], thu:['philly'], fri:['travel'], sat:['opic'], sun:[] })}
 - 목표별 진도: ${JSON.stringify((goals || []).map((g: any) => ({ id: g.id, title: g.title, nextLessonIndex: g.nextLessonIndex, lessonsPerCall: g.lessonsPerCall ?? 1, status: g.status, deadline: g.deadline || null })))}
+- 오늘 날짜(${learnerTimeZone}): ${todayKey}
 - 오늘 고른 트랙: ${todayGoalId || '없음(요일 패턴대로)'}
 - 복습 통계: ${JSON.stringify(mistakeStats || { reviewing: 0, graduated: 0, dueToday: 0 })}
-- 최근 7일 세션: ${JSON.stringify(recentSessions || [])}
+- 최근 7일 세션(날짜는 ${learnerTimeZone} 기준): ${JSON.stringify(recentSessions)}
 - 코치 메모리: ${JSON.stringify(memory || { constraints: [], preferences: [], weakPoints: [] })}`;
 
     const proposePlanChangeDeclaration: any = {
@@ -1125,18 +1156,6 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
         },
         required: ['summary'],
       },
-    };
-
-    const getProgressDeclaration: any = {
-      name: 'get_progress',
-      description: '목표별 nextLessonIndex, status, deadline 및 최근 7일 세션 요약을 확인합니다.',
-      parameters: { type: Type.OBJECT, properties: {} },
-    };
-
-    const getMistakeStatsDeclaration: any = {
-      name: 'get_mistake_stats',
-      description: '복습 중, 보류, 졸업 실수 수 및 오늘 due 수를 확인합니다.',
-      parameters: { type: Type.OBJECT, properties: {} },
     };
 
     const proposeProgressAdjustDeclaration: any = {
@@ -1189,7 +1208,7 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
       contents,
       config: {
         systemInstruction,
-        tools: [{ functionDeclarations: [proposePlanChangeDeclaration, proposeProgressAdjustDeclaration, getProgressDeclaration, getMistakeStatsDeclaration] }],
+        tools: [{ functionDeclarations: [proposePlanChangeDeclaration, proposeProgressAdjustDeclaration] }],
       },
     });
 
@@ -1236,7 +1255,7 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
         const progressResult = buildProgressProposal((progressCall.args as any) || {}, {
           goals: safeGoals,
           weeklyPattern: plan?.weeklyPattern,
-          todayKst: kstToday(),
+          todayKst: todayKey,
           userText: text,
           todayGoalId,
         });
@@ -1489,7 +1508,7 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, async (req: Req
 // B-8 Grok Bot feed: app syncs secret + candidates (auth), feed URLs need only the secret
 app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
   const uid = res.locals.user.uid as string;
-  const { secret, previousSecret, quizCount, newMistakes, reviewMistakes, autoRegenerate } = req.body || {};
+  const { secret, previousSecret, quizCount, newMistakes, reviewMistakes, autoRegenerate, nextLesson } = req.body || {};
   if (!isValidFeedSecret(secret)) {
     res.status(400).json({ ok: false, error: 'feed secret 형식 오류' });
     return;
@@ -1503,6 +1522,7 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
     reviewMistakes: reviewList,
     syncedAt: new Date().toISOString(),
     autoRegenerate: autoRegenerate !== false,
+    ...(sanitizeNextLesson(nextLesson) ? { nextLesson: sanitizeNextLesson(nextLesson) } : {}),
   };
   writeFeedSync(state);
   feedMissCache.delete(secret); // a secret that was a miss a minute ago is a real feed now (DL-05)
@@ -1942,6 +1962,7 @@ async function startServer() {
               if (serverMsg.goAway) {
                 clientWs.send(JSON.stringify({
                   type: 'go_away',
+                  timeLeft: serverMsg.goAway.timeLeft,
                   timeLimit: serverMsg.goAway.timeLimit,
                 }));
               }
@@ -1973,6 +1994,7 @@ async function startServer() {
           let activeLock: string | null = LIVE_LANGUAGE_CODE;
           let activeModel = NATIVE_AUDIO_MODEL;
           let activeCompression = false;
+          let activeResumed = false;
           let connectError: any = null;
 
           for (const modelToTry of LIVE_MODELS) {
@@ -2010,6 +2032,7 @@ async function startServer() {
                 activeLock = attempt.lock;
                 activeModel = modelToTry;
                 activeCompression = attempt.contextCompression;
+                activeResumed = attempt.resumed;
                 console.log(`[Gemini Live] Successfully connected with ${modelToTry}: ${attempt.desc} (languageLock: ${activeLock})`);
                 break;
               } catch (err: any) {
@@ -2032,12 +2055,17 @@ async function startServer() {
               languageLock: activeLock,
               // false = the compression attempt was rejected and the plain fallback config is in use.
               contextCompression: activeCompression,
+              // true = this session was opened with the client's resume handle (CL-05); the client restarts from a
+              // conversation summary when it sent a handle and this is false.
+              resumed: activeResumed,
             }));
           } else {
             console.error('Failed to establish Gemini Live session across all configurations:', connectError);
             clientWs.send(JSON.stringify({
               type: 'fallback_required',
               error: 'live_connect_failed',
+              // Only a refused setup (expired / invalid handle, bad config) makes the client drop its resume handle (CL-05).
+              setupRejected: isSetupRejection({ reason: String(connectError?.message ?? ''), code: Number(connectError?.code) || undefined }),
               userMessage: /timeout/i.test(String(connectError?.message))
                 ? '튜터 연결이 너무 오래 걸려요. 잠시 후 다시 시도해 주세요.'
                 : '튜터 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.',

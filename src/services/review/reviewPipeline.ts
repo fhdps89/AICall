@@ -44,8 +44,10 @@ import {
   saveSessionSttFinalDraft,
   setSessionAdvancePending,
   updateSessionReviewFields,
+  saveAutoWeakPoints,
 } from "../firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
+import type { WeakPointField } from "../../data/weakPoints";
 import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
 import { mergeChunksToWav, groupChunksByMinute } from "../recording/audioMerge";
 import { deleteRelayKeptChunks } from "../recording/chunkIndexedDb";
@@ -61,6 +63,7 @@ import {
   transcribeStopReason,
   type TranscribeStopReason,
   shouldAdvanceLesson,
+  reviewCallContext,
   TRANSCRIBE_CONCURRENCY,
 } from "./reviewRules";
 import { decideSttSource } from "./speechCheck";
@@ -106,6 +109,8 @@ export interface ReviewPipelineResult {
   sttFinal: SttFinalData;
   mistakes: MistakeData[];
   timing?: ReviewTiming;
+  /** PG-09: the weak points written to the profile by this review (absent for QA calls or when the learner has their own text). */
+  weakPointsUpdate?: { field: WeakPointField; text: string };
 }
 
 /**
@@ -504,6 +509,8 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           // every call the user has ever made.
           reviewingMistakes: reviewingMistakes.map(slimMistake),
           graduatedMistakes: graduatedMistakes.map(slimMistake),
+          // X-10: what the tutor corrected during the call, and which due mistakes were put into its prompt.
+          ...reviewCallContext(sess),
         }),
         });
       } catch (reqErr: any) {
@@ -538,6 +545,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
 
     const isQa = isQaCall(sess, isQaMode());
     let mistakeDocs: MistakeData[] = [];
+    let weakPointsUpdate: { field: WeakPointField; text: string } | undefined;
     let sttFinalData!: SttFinalData;
     timer.start("save");
     try {
@@ -560,6 +568,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           markSessionB5Applied,
           setSessionAdvancePending,
           updateSessionReviewFields,
+          saveAutoWeakPoints,
         },
         {
           userId,
@@ -589,6 +598,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       );
       review = persisted.review;
       mistakeDocs = persisted.mistakeDocs;
+      weakPointsUpdate = persisted.weakPointsUpdate;
       if (review.reviewSaved !== false) releaseRelayKeptChunks(sessionId);
     } finally {
       timer.end("save");
@@ -599,6 +609,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       review,
       sttFinal: sttFinalData,
       mistakes: mistakeDocs,
+      ...(weakPointsUpdate ? { weakPointsUpdate } : {}),
     };
     return pendingResult;
   } finally {

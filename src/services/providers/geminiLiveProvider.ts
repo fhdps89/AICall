@@ -29,6 +29,7 @@ import {
   describeClientMessage,
   redactSocketUrl,
 } from "./liveWire";
+import { decideGoAwayReconnect, isSetupRejection, parseGoAwayTimeLeftMs } from "./liveReconnect";
 import { MAX_KICKOFF_ATTEMPTS, keepsCallState, shouldSendKickoff, isTutorOutput } from "./liveKickoff";
 import { isCorrectionMemoEnabled } from "../settings/correctionMemoSetting";
 import {
@@ -120,6 +121,8 @@ export class GeminiLiveProvider implements LiveProvider {
   private isReconnecting = false;
   /** Failed reconnect rounds since the last successful connection. */
   private reconnectFailures = 0;
+  /** A GoAway is waiting for the tutor's turn to end or for the deadline (CL-06). Cleared on every new connection generation. */
+  private goAwayWait: { gen: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private static readonly MAX_RECONNECT_FAILURES = 5;
   private resumeHandle: string | null = null;
   /** 프로바이더 단위 메시지 처리 직렬 큐(비동기 Blob 디코딩 시 프레임 순서 보존). */
@@ -264,6 +267,13 @@ export class GeminiLiveProvider implements LiveProvider {
     micPromise.catch(() => {});
   }
 
+  /** Failed reconnect rounds; the call screen shows a different notice and offers 「끝내고 복기」 after a few (CL-13). */
+  private setReconnectFailures(n: number): void {
+    if (this.reconnectFailures === n) return;
+    this.reconnectFailures = n;
+    this.options?.onReconnectRound?.(n);
+  }
+
   private async establishConnection(): Promise<boolean> {
     this.liveUsage.commitTurn();
     const startGen = this.connectionGeneration;
@@ -272,6 +282,7 @@ export class GeminiLiveProvider implements LiveProvider {
     this.liveAttemptId = newLiveAttemptId();
     // 1. Try Ephemeral Token direct connection (2-1 requirement 1, 2, 3)
     let directSucceeded = false;
+    let directSetupRejected = false;
     console.log("[Live] stage=token_fetch");
     this.options?.onStatusChange("connecting", LIVE_STATUS_TEXT.preparing);
 
@@ -298,6 +309,7 @@ export class GeminiLiveProvider implements LiveProvider {
           if (this.connectionGeneration !== startGen || isConnectCancelledError(directErr)) {
             return false;
           }
+          directSetupRejected = Boolean((directErr as any)?.setupRejected);
           console.warn("[GeminiLiveProvider] Direct connection failed, switching to server proxy:", directErr);
         }
       } else {
@@ -321,6 +333,8 @@ export class GeminiLiveProvider implements LiveProvider {
         if (this.connectionGeneration !== startGen || isConnectCancelledError(proxyErr)) {
           return false;
         }
+        // The direct socket was refused at setup and the relay failed too: the setup (handle) is what is wrong (CL-05).
+        if (directSetupRejected && proxyErr && typeof proxyErr === "object") (proxyErr as any).setupRejected = true;
         throw proxyErr;
       }
     }
@@ -453,7 +467,7 @@ export class GeminiLiveProvider implements LiveProvider {
                 this.conn = c;
                 this.isConnected = true;
                 this.isReconnecting = false;
-                this.reconnectFailures = 0;
+                this.setReconnectFailures(0);
                 this.connectionPath = "direct";
                 this.contextCompression = mergeLiveContextCompression(this.contextCompression, "on");
                 console.log("[Live] path=direct (setupComplete received)");
@@ -520,7 +534,9 @@ export class GeminiLiveProvider implements LiveProvider {
           `[Live] ws_close wire=${c.wire} phase=${c.ready ? "open" : "pre_ready"} code=${event.code} reason=${event.reason || "-"} clean=${event.wasClean ?? false} lastSent=${c.lastSent ?? "-"} sent=${c.sentCount}`
         );
         if (!setupCompleted) {
-          failPreReady(new Error(`Direct WebSocket closed before setupComplete (${event.code})`));
+          const closed: any = new Error(`Direct WebSocket closed before setupComplete (${event.code})`);
+          closed.setupRejected = isSetupRejection({ code: event.code, reason: event.reason });
+          failPreReady(closed);
         } else {
           this.handleDisconnect("direct close");
         }
@@ -594,7 +610,9 @@ export class GeminiLiveProvider implements LiveProvider {
       };
       this.cancelPendingConnect = rejectCancelled;
 
-      const fail = (reason: string, userMessage: string) => {
+      // Did this connection send a resume handle? Then `ready.resumed` must be true (CL-05).
+      const sentHandle = Boolean(this.resumeHandle);
+      const fail = (reason: string, userMessage: string, setupRejected = false) => {
         if (settled || failed) return;
         failed = true;
         settled = true;
@@ -607,6 +625,7 @@ export class GeminiLiveProvider implements LiveProvider {
         this.detachAndCloseSocket(socket);
         const e: any = new Error(reason);
         e.userMessage = userMessage;
+        e.setupRejected = setupRejected;
         reject(e);
       };
 
@@ -680,19 +699,28 @@ export class GeminiLiveProvider implements LiveProvider {
             this.wireWebSocketEvents(c);
             this.isConnected = true;
             this.isReconnecting = false;
-            this.reconnectFailures = 0;
+            this.setReconnectFailures(0);
             this.connectionPath = "proxy";
             this.contextCompression = mergeLiveContextCompression(
               this.contextCompression,
               compressionFromReady(data.contextCompression)
             );
-            console.log("[Live] path=proxy model=" + (data.model || "?"));
+            console.log("[Live] path=proxy model=" + (data.model || "?") + " resumed=" + String(data.resumed));
             this.options?.onStatusChange("connected", LIVE_STATUS_TEXT.connected);
             resolve();
+            if (sentHandle && data.resumed === false) {
+              // The relay opened a fresh session although we sent a handle: the context is gone. Reconnect once without
+              // the handle, from a conversation summary (no loop: the next connection sends no handle).
+              console.warn("[Live] ready.resumed=false although a resume handle was sent; restarting from a summary");
+              this.resumeHandle = null;
+              this.activeSystemPrompt = this.buildConversationSummaryPrompt();
+              this.handleDisconnect("resume not honored");
+            }
           } else if (data.type === "fallback_required" || data.type === "error") {
             fail(
               `server: ${data.type} ${data.error || ""}`,
-              data.userMessage || "튜터 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요."
+              data.userMessage || "튜터 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.",
+              data.setupRejected === true
             );
           } else {
             // Early audio/transcripts before ready are ignored.
@@ -911,6 +939,7 @@ export class GeminiLiveProvider implements LiveProvider {
           );
           this.options?.onTurnComplete?.();
           this.onTutorTurnCompleteForMemo();
+          this.onTurnCompleteForGoAway();
         }
       }
 
@@ -924,8 +953,8 @@ export class GeminiLiveProvider implements LiveProvider {
 
       // GoAway message (2-1 requirement 4)
       if (msg.goAway) {
-        console.warn("[GeminiLiveProvider] Direct GoAway received. Triggering auto-reconnect...");
-        this.triggerReconnection();
+        console.warn("[GeminiLiveProvider] Direct GoAway received.");
+        this.onGoAway(msg.goAway.timeLeft ?? msg.goAway.timeLimit);
       }
     } else {
       // Proxy messages from server.ts
@@ -953,16 +982,57 @@ export class GeminiLiveProvider implements LiveProvider {
         );
         this.options?.onTurnComplete?.();
         this.onTutorTurnCompleteForMemo();
+        this.onTurnCompleteForGoAway();
       } else if (msg.type === "session_resumption_update" && msg.handle) {
         this.resumeHandle = msg.handle;
         console.log("[GeminiLiveProvider] Proxy session resume handle updated:", this.resumeHandle);
       } else if (msg.type === "go_away") {
-        console.warn("[GeminiLiveProvider] Proxy GoAway received. Triggering auto-reconnect...");
-        this.triggerReconnection();
+        console.warn("[GeminiLiveProvider] Proxy GoAway received.");
+        this.onGoAway(msg.timeLeft ?? msg.timeLimit);
       } else if (msg.type === "error" || msg.type === "sessionClosed") {
         this.handleDisconnect(msg.type);
       }
     }
+  }
+
+  /**
+   * CL-06: a GoAway used to cut the socket at once, in the middle of the tutor's sentence. Now the reconnect waits for
+   * the tutor's turn to end or for `timeLeft - 2 s`, whichever comes first. The reconnect itself is the existing
+   * one (generation checks, attempt ids): the old socket is closed first and the new one opened, so there is
+   * still a short gap; opening the new socket first and swapping would need two live generations at once.
+   */
+  private onGoAway(rawTimeLeft: unknown): void {
+    if (this.isReconnecting || this.goAwayWait) return;
+    const nowMs = Date.now();
+    const decision = decideGoAwayReconnect({
+      nowMs,
+      goAwayAtMs: nowMs,
+      timeLeftMs: parseGoAwayTimeLeftMs(rawTimeLeft),
+      turnComplete: false,
+    });
+    if (decision.reconnectNow) {
+      this.triggerReconnection();
+      return;
+    }
+    const gen = this.connectionGeneration;
+    console.log(`[Live] goaway_deferred wait<=${decision.waitMs}ms (turnComplete or deadline)`);
+    this.goAwayWait = { gen, timer: setTimeout(() => this.finishGoAway(gen, "deadline"), decision.waitMs) };
+  }
+
+  private onTurnCompleteForGoAway(): void {
+    if (this.goAwayWait) this.finishGoAway(this.goAwayWait.gen, "turnComplete");
+  }
+
+  private clearGoAwayWait(): void {
+    if (this.goAwayWait) clearTimeout(this.goAwayWait.timer);
+    this.goAwayWait = null;
+  }
+
+  private finishGoAway(gen: number, why: "turnComplete" | "deadline"): void {
+    this.clearGoAwayWait();
+    if (gen !== this.connectionGeneration || !this.isConnected) return;
+    console.log(`[Live] goaway_reconnect why=${why}`);
+    this.triggerReconnection();
   }
 
   private handleDisconnect(reason: string): void {
@@ -980,6 +1050,7 @@ export class GeminiLiveProvider implements LiveProvider {
     this.liveUsage.commitTurn();
     this.isReconnecting = true;
     this.isConnected = false;
+    this.clearGoAwayWait();
     const reconnectGen = ++this.connectionGeneration;
     this.cancelPendingConnect?.();
     this.cancelPendingConnect = null;
@@ -1004,9 +1075,11 @@ export class GeminiLiveProvider implements LiveProvider {
       } catch (err) {
         if (reconnectGen !== this.connectionGeneration) return;
         console.error("[Live] Reconnection attempt failed with handle:", this.resumeHandle, err);
-        // B-3 Requirement 3: If session resumption fails, summarize dialogue so far and inject into new session system prompt
-        if (this.resumeHandle) {
-          console.warn("[Live] Session resumption failed. Rebuilding session prompt with conversation summary...");
+        // B-3 Requirement 3 / CL-05: only when the server REFUSED the setup (expired or invalid handle) is the handle dropped
+        // and the session rebuilt from a conversation summary. A timeout, an offline phone or a failed token request
+        // keeps the handle: the next round resumes the same session instead of silently starting a fresh one.
+        if (this.resumeHandle && (err as any)?.setupRejected === true) {
+          console.warn("[Live] Session resumption refused. Rebuilding session prompt with conversation summary...");
           this.resumeHandle = null;
           this.activeSystemPrompt = this.buildConversationSummaryPrompt();
           try {
@@ -1021,7 +1094,7 @@ export class GeminiLiveProvider implements LiveProvider {
           }
         }
         this.isReconnecting = false;
-        this.reconnectFailures++;
+        this.setReconnectFailures(this.reconnectFailures + 1);
         // Stop after a few rounds: each attempt costs a token request and a Live session start
         // (daily limit), and a persistent failure (e.g. no server key) will not fix itself.
         if (this.reconnectFailures >= GeminiLiveProvider.MAX_RECONNECT_FAILURES) {
@@ -1121,6 +1194,10 @@ export class GeminiLiveProvider implements LiveProvider {
     };
   }
 
+
+  public getCorrectionMemo(): CallCorrection[] {
+    return this.correctionMemo.map((c) => ({ ...c }));
+  }
 
   private systemPromptForSetup(): string {
     const base = this.activeSystemPrompt || this.options?.systemPrompt || "";
@@ -1510,7 +1587,8 @@ export class GeminiLiveProvider implements LiveProvider {
     this.cancelPendingConnect = null;
     this.isConnected = false;
     this.isReconnecting = false;
-    this.reconnectFailures = 0;
+    this.clearGoAwayWait();
+    this.setReconnectFailures(0);
 
     if (this.conn) {
       this.conn.ready = false;

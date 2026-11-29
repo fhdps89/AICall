@@ -4,6 +4,7 @@ import { keepKnownIds } from "./reviewRules";
 import { outcomeItems } from "./reviewView";
 import { parseUsedCorrectly, verifiedUsedCorrectly } from "./usedCorrectly";
 import { mistakeDedupeKey } from "../mistakes/mistakeTransition";
+import { buildWeakPointLines, weakPointFieldForGoal, type WeakPointField } from "../../data/weakPoints";
 
 export interface PersistReviewDeps {
   deleteCallMistakesForSession(userId: string, sessionId: string): Promise<number>;
@@ -31,6 +32,15 @@ export interface PersistReviewDeps {
     sessionId: string,
     fields: { lessonAdvanced?: boolean; trackCompleted?: boolean }
   ) => Promise<void>;
+  /**
+   * PG-09: writes the track's recent weak-point lines to the profile. Returns null (and writes nothing) when the
+   * learner has their own text for that track: the manual value always wins.
+   */
+  saveAutoWeakPoints?: (
+    userId: string,
+    field: WeakPointField,
+    text: string
+  ) => Promise<{ field: WeakPointField; text: string } | null>;
 }
 
 export interface PersistReviewInput {
@@ -74,6 +84,7 @@ export async function persistReviewOutcome(
   mistakeDocs: MistakeData[];
   advancePending?: boolean;
   mergedMistakeIds?: string[];
+  weakPointsUpdate?: { field: WeakPointField; text: string };
 }> {
   const {
     userId,
@@ -190,6 +201,25 @@ export async function persistReviewOutcome(
     }
   } else {
     delete review.mistakesSaved;
+  }
+
+  // PG-09: the track's recent mistake patterns become the profile's weak points for the next call. Never for QA
+  // calls (they save no mistakes); a learner-written value is kept by the dep.
+  let weakPointsUpdate: { field: WeakPointField; text: string } | undefined;
+  const weakField = weakPointFieldForGoal(goalId);
+  if (effects.saveMistakes && review.mistakesSaved !== false && weakField && deps.saveAutoWeakPoints) {
+    const text = buildWeakPointLines({
+      goalId,
+      thisCall: review.mistakes || [],
+      recent: reviewingMistakes,
+    });
+    if (text) {
+      try {
+        weakPointsUpdate = (await deps.saveAutoWeakPoints(userId, weakField, text)) ?? undefined;
+      } catch (wpErr) {
+        console.warn("[ReviewPipeline] Could not update the weak points:", wpErr);
+      }
+    }
   }
 
   // B-5: filter model-returned IDs against known pools regardless of QA mode
@@ -311,5 +341,6 @@ export async function persistReviewOutcome(
     mistakeDocs,
     ...(advancePending ? { advancePending } : {}),
     ...(mergedMistakeIds.length > 0 ? { mergedMistakeIds } : {}),
+    ...(weakPointsUpdate ? { weakPointsUpdate } : {}),
   };
 }

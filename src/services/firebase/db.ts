@@ -23,11 +23,13 @@ import { QA_PREVIEW_APPLY_REPLY } from "../../data/coachProposalGate";
 import type { CoachInfoCard } from "../../data/progressAdjust";
 import { firstLessonIndex, goalAdvanceAfterCompletedCall, lastLessonIndex } from "../../data/lessonPace";
 import type { ReviewTiming } from "../review/reviewTiming";
+import type { CallCorrection } from "../call/correctionMemo";
 import {
   DEFAULT_STALE_SESSION_MS,
   isInterruptedSession,
 } from "../session/interruptedSession";
 import { kstDateStr } from "../usage/learningLog";
+import { isBlankWeakPoints, type WeakPointField } from "../../data/weakPoints";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
 import { applyMistakeOutcome, type MistakeEvent, type MistakeOutcome } from "../mistakes/mistakeTransition";
 
@@ -81,12 +83,29 @@ export interface UserProfileData {
   opicWeakPoints?: string;
   phillyWeakPoints?: string;
   travelWeakPoints?: string;
+  /**
+   * Weak points written automatically after a review (PG-09), one line per recent mistake. A non-empty value in the
+   * matching manual field above always wins; these are never shown as the learner's own input.
+   */
+  autoWeakPoints?: { opic?: string; philly?: string; travel?: string };
+  /** IANA time zone for weekday / date keys (PG-10). Missing = "Asia/Seoul". */
+  timeZone?: string;
   sttEngine: string;
   ttsEngine: string;
   lectureTime: string;
   feedSecret: string;
   initialProgressConfigured: boolean;
   updatedAt: string;
+}
+
+export interface GoalLesson {
+  index: number;
+  title: string;
+  completed?: boolean;
+  /** Episode/scene notes injected into the call prompt (PG-08), e.g. a Bluey episode summary. */
+  summary?: string;
+  /** Key lines or expressions of this lesson, injected with `summary`. */
+  keyLines?: string[];
 }
 
 export interface GoalData {
@@ -96,11 +115,17 @@ export interface GoalData {
   why: string;
   priority: number;
   tutorPrompt: string;
-  lessons: { index: number; title: string; completed?: boolean }[];
+  lessons: GoalLesson[];
   nextLessonIndex: number;
   lessonsPerCall?: number;
   status: "active" | "paused" | "done";
   deadline?: string; // ISO date string (e.g. OPIc test date)
+  /**
+   * Version of the default seed (tutorPrompt + lessons) this document was written from (PG-06). A document
+   * below the app's seed version gets only tutorPrompt/lessons/seedVersion refreshed at boot; progress
+   * fields are never touched. Missing = 0.
+   */
+  seedVersion?: number;
   updatedAt: string;
 }
 
@@ -218,6 +243,29 @@ export async function saveUserProfile(
 }
 
 /**
+ * PG-09: write the weak-point lines made from a review into the profile (`autoWeakPoints.<field>`). The learner's own
+ * text in the matching manual field always wins, so nothing is written (and null is returned) when there is one.
+ * Returns what is now stored, or null when nothing was written.
+ */
+export async function saveAutoWeakPoints(
+  userId: string,
+  field: WeakPointField,
+  text: string
+): Promise<{ field: WeakPointField; text: string } | null> {
+  const userRef = doc(db, "users", userId);
+  try {
+    const snap = await getDoc(userRef);
+    const profile = (snap.exists() ? snap.data() : {}) as UserProfileData;
+    const manual = field === "opic" ? profile.opicWeakPoints : field === "philly" ? profile.phillyWeakPoints : profile.travelWeakPoints;
+    if (!isBlankWeakPoints(manual)) return null;
+    await setDoc(userRef, { autoWeakPoints: { [field]: text } }, { merge: true });
+    return { field, text };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${userId}`);
+  }
+}
+
+/**
  * Fetch all goals for a user
  */
 export async function getUserGoals(userId: string): Promise<GoalData[]> {
@@ -287,6 +335,27 @@ export async function saveGoalsProgress(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals`);
+  }
+}
+
+/**
+ * PG-06: refresh only the seed-owned fields (tutorPrompt, lessons, seedVersion) of goal documents below the
+ * app's seed version. `update` writes just those fields, so nextLessonIndex / lessonsPerCall / deadline / status
+ * can never be rolled back by a stale read.
+ */
+export async function applyGoalSeedUpdates(
+  userId: string,
+  updates: ReadonlyArray<{ goalId: string; fields: Pick<GoalData, "tutorPrompt" | "lessons" | "seedVersion"> }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const batch = writeBatch(db);
+  for (const u of updates) {
+    batch.update(doc(db, "users", userId, "goals", u.goalId), u.fields);
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals (seed)`);
   }
 }
 
@@ -415,6 +484,10 @@ export interface SessionData {
   reviewTiming?: ReviewTiming;
   connectionPath?: "direct" | "proxy";
   directFailCount?: number;
+  /** Due mistakes (ids) put into this call's prompt, so the review can grade them (X-10). */
+  injectedMistakeIds?: string[];
+  /** The in-call correction memo (what the tutor corrected during the call), passed to the review (X-10). */
+  inCallMemo?: CallCorrection[];
   createdAt: string;
   updatedAt?: string;
   source?: "qa";
@@ -469,6 +542,7 @@ export async function createCallSession(
     lessonIndex: number;
     connectionPath?: "direct" | "proxy";
     source?: "qa";
+    injectedMistakeIds?: string[];
   }
 ): Promise<void> {
   const sessionRef = doc(db, "users", userId, "sessions", sessionId);
@@ -488,6 +562,9 @@ export async function createCallSession(
       createdAt: now,
       updatedAt: now,
       ...(data.source === "qa" ? { source: "qa" as const } : {}),
+      ...(data.injectedMistakeIds && data.injectedMistakeIds.length > 0
+        ? { injectedMistakeIds: data.injectedMistakeIds }
+        : {}),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${userId}/sessions/${sessionId}`);
@@ -571,6 +648,9 @@ export async function finalizeCallSession(
     connectionPath?: "direct" | "proxy";
     directFailCount?: number;
     archive?: boolean;
+    /** X-10: what the review needs to know about the call (omitted when empty). */
+    injectedMistakeIds?: string[];
+    inCallMemo?: CallCorrection[];
   }
 ): Promise<void> {
   const sessionRef = doc(db, "users", userId, "sessions", sessionId);
@@ -582,6 +662,10 @@ export async function finalizeCallSession(
       liveTranscript: data.liveTranscript,
       connectionPath: data.connectionPath || "direct",
       directFailCount: data.directFailCount ?? 0,
+      ...(data.injectedMistakeIds && data.injectedMistakeIds.length > 0
+        ? { injectedMistakeIds: data.injectedMistakeIds }
+        : {}),
+      ...(data.inCallMemo && data.inCallMemo.length > 0 ? { inCallMemo: data.inCallMemo } : {}),
       updatedAt: now,
     });
   } catch (error) {
@@ -605,6 +689,22 @@ export async function getUnfinishedSessions(userId: string): Promise<SessionData
       .slice(0, 5);
   } catch (error) {
     console.warn("[db] Failed to load unfinished sessions:", error);
+    return [];
+  }
+}
+
+/**
+ * Calls started at or after `sinceIso`, for the coach's "last 7 days" context (PG-11). One range filter on
+ * `startedAt`, so no composite index; failure gives an empty list (the coach still answers from the rest).
+ */
+export async function getSessionsSince(userId: string, sinceIso: string): Promise<SessionData[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, "users", userId, "sessions"), where("startedAt", ">=", sinceIso), limit(30))
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SessionData, "id">) }));
+  } catch (error) {
+    console.warn("[db] Failed to load recent sessions:", error);
     return [];
   }
 }

@@ -1,3 +1,5 @@
+import { effectiveWeakPoints } from "./weakPoints";
+
 export interface PromptPlaceholders {
   job: string;
   surveyTopics: string;
@@ -15,6 +17,31 @@ export const DEFAULT_PROMPT_PLACEHOLDERS: PromptPlaceholders = {
   phillyWeakPoints: "none yet",
   travelWeakPoints: "none yet",
 };
+
+/**
+ * The prompt placeholders for a stored profile. A weak-points text the learner wrote wins; otherwise the lines the
+ * app wrote after the reviews (`autoWeakPoints`, PG-09); otherwise "none yet".
+ */
+export function placeholdersFromProfile(profile: {
+  job?: string;
+  surveyTopics?: string;
+  phillyRole?: string;
+  opicWeakPoints?: string;
+  phillyWeakPoints?: string;
+  travelWeakPoints?: string;
+  autoWeakPoints?: { opic?: string; philly?: string; travel?: string };
+}): PromptPlaceholders {
+  const d = DEFAULT_PROMPT_PLACEHOLDERS;
+  const auto = profile.autoWeakPoints || {};
+  return {
+    job: profile.job || d.job,
+    surveyTopics: profile.surveyTopics || d.surveyTopics,
+    phillyRole: profile.phillyRole || d.phillyRole,
+    opicWeakPoints: effectiveWeakPoints(profile.opicWeakPoints, auto.opic) || d.opicWeakPoints,
+    phillyWeakPoints: effectiveWeakPoints(profile.phillyWeakPoints, auto.philly) || d.phillyWeakPoints,
+    travelWeakPoints: effectiveWeakPoints(profile.travelWeakPoints, auto.travel) || d.travelWeakPoints,
+  };
+}
 
 /**
  * Hydrates verbatim tutor prompt by replacing custom user placeholders
@@ -47,13 +74,13 @@ export function hydrateTutorPrompt(
   // Replace [복기 프롬프트 결과의 3줄. 처음이면 "none yet"]
   hydrated = hydrated.replace(
     /\[복기 프롬프트 결과의 3줄\.\s*처음이면 "none yet"\]/g,
-    merged.opicWeakPoints
+    () => merged.opicWeakPoints
   );
 
   // Replace [복기 프롬프트 결과 3줄 또는 "none yet"] (used by both the Philly and Travel prompts)
   hydrated = hydrated.replace(
     /\[복기 프롬프트 결과 3줄 또는 "none yet"\]/g,
-    goalId === "travel" ? merged.travelWeakPoints : merged.phillyWeakPoints
+    () => (goalId === "travel" ? merged.travelWeakPoints : merged.phillyWeakPoints)
   );
 
   return hydrated;

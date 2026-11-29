@@ -63,6 +63,22 @@ import {
   type PocTextVariant,
 } from "../../config/cascadePoc";
 import { Sparkles, Bell } from "lucide-react";
+import { deviceTimeZone, normalizeTimeZone } from "../../data/timeZone";
+
+const TIME_ZONE_CHOICES: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "Asia/Seoul", label: "한국 (Asia/Seoul)" },
+  { value: "America/New_York", label: "필라델피아·미국 동부 (America/New_York)" },
+  { value: "Australia/Sydney", label: "시드니 (Australia/Sydney)" },
+];
+
+/** The fixed choices plus the saved zone and this device's zone when they are something else. */
+function timeZoneChoices(saved: string | undefined): Array<{ value: string; label: string }> {
+  const list = [...TIME_ZONE_CHOICES];
+  for (const extra of [normalizeTimeZone(saved), deviceTimeZone()]) {
+    if (!list.some((c) => c.value === extra)) list.push({ value: extra, label: extra });
+  }
+  return list;
+}
 
 interface SettingsModalProps {
   userId?: string;
@@ -71,6 +87,9 @@ interface SettingsModalProps {
   placeholders: PromptPlaceholders;
   onSavePlaceholders: (updated: PromptPlaceholders) => Promise<void>;
   onResetProgressRequest: () => void;
+  /** Profile time zone (IANA) used for the weekday routine and "today" (PG-10); default Asia/Seoul. */
+  timeZone?: string;
+  onSaveTimeZone?: (timeZone: string) => Promise<void>;
 }
 
 type SettingsTabId = "prompts" | "voice" | "models" | "recordings" | "feed" | "usage" | "coach" | "geminiKey";
@@ -93,6 +112,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   placeholders,
   onSavePlaceholders,
   onResetProgressRequest,
+  timeZone,
+  onSaveTimeZone,
 }) => {
   const [formData, setFormData] = useState<PromptPlaceholders>(placeholders);
   const [saving, setSaving] = useState(false);
@@ -486,6 +507,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
               </div>
+
+              {onSaveTimeZone && (
+                <div>
+                  <label className="text-xs font-semibold text-slate-300 block mb-1">시간대 (요일 루틴·오늘 수업 기준)</label>
+                  <select
+                    value={normalizeTimeZone(timeZone)}
+                    onChange={(e) => {
+                      onSaveTimeZone(e.target.value).catch((err) => console.warn("[Settings] time zone save failed:", err));
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200"
+                  >
+                    {timeZoneChoices(timeZone).map((tz) => (
+                      <option key={tz.value} value={tz.value}>
+                        {tz.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    아침 강의 발송 시각은 한국 시간(KST) 기준 그대로예요.
+                  </p>
+                </div>
+              )}
 
               <div className="pt-2 flex items-center justify-between border-t border-slate-800">
                 <button

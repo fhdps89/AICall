@@ -1,4 +1,5 @@
 import { GoalData } from "../services/firebase/db";
+import { zonedWeekdayIndex } from "./timeZone";
 
 export const COMMON_PROFILE_PREFIX = `[공통 프로필]
 I am a Korean learner of English. Goals: OPIc AL; business communication as an expat at Hanwha Philly Shipyard in Philadelphia; travel in the USA and Australia; understanding Australian kids' cartoons like Bluey with my child without subtitles.
@@ -190,6 +191,13 @@ HOW THE CURRICULUM WORKS:
 - After the last lesson, start again from lesson 1 at Level 2: harder follow-up questions, faster speech, and more unexpected twists.
 Reply now only: "Curriculum saved. Say 'Next lesson' to begin."`;
 
+/**
+ * Version of the seed below (tutorPrompt + lessons). Raise it whenever a prompt or a lesson list changes: at boot,
+ * a stored goal with a lower `seedVersion` gets only tutorPrompt, lessons and seedVersion refreshed, and keeps its
+ * nextLessonIndex / lessonsPerCall / deadline / status (PG-06). 1 = Bluey episode notes + per-lesson accent rules (PG-08).
+ */
+export const GOAL_SEED_VERSION = 1;
+
 export const DEFAULT_GOALS: GoalData[] = [
   {
     id: "opic",
@@ -200,6 +208,7 @@ export const DEFAULT_GOALS: GoalData[] = [
     tutorPrompt: OPIC_PROMPT_VERBATIM,
     nextLessonIndex: 4, // 10/10 1과, 10/11 2과, 10/12 3과 진행 기준 기본값 4과
     status: "active",
+    seedVersion: GOAL_SEED_VERSION,
     updatedAt: new Date().toISOString(),
     lessons: [
       { index: 1, title: "Self-introduction (my job, Philly shipyard, family)" },
@@ -227,6 +236,7 @@ export const DEFAULT_GOALS: GoalData[] = [
     tutorPrompt: PHILLY_PROMPT_VERBATIM,
     nextLessonIndex: 1,
     status: "active",
+    seedVersion: GOAL_SEED_VERSION,
     updatedAt: new Date().toISOString(),
     lessons: [
       { index: 1, title: "First day: introducing myself to my US team and foreman" },
@@ -255,6 +265,7 @@ export const DEFAULT_GOALS: GoalData[] = [
     tutorPrompt: TRAVEL_PROMPT_VERBATIM,
     nextLessonIndex: 1,
     status: "active",
+    seedVersion: GOAL_SEED_VERSION,
     updatedAt: new Date().toISOString(),
     lessons: [
       { index: 1, title: "USA: immigration at Philadelphia airport" },
@@ -281,20 +292,81 @@ export const DEFAULT_GOALS: GoalData[] = [
     tutorPrompt: BLUEY_PROMPT_VERBATIM,
     nextLessonIndex: 1,
     status: "active",
+    seedVersion: GOAL_SEED_VERSION,
     updatedAt: new Date().toISOString(),
     lessons: [
-      { index: 1, title: "Episode 1: S1E01 Magic Xylophone" },
-      { index: 2, title: "Episode 2: S1E02 Hospital" },
-      { index: 3, title: "Episode 3: S1E03 Keepy Uppy" },
-      { index: 4, title: "Episode 4: S1E04 Daddy Robot" },
-      { index: 5, title: "Episode 5: S1E05 Shadowlands & 5-Episode Review Quiz" },
-      { index: 6, title: "Episode 6: S1E06 The Weekend" },
-      { index: 7, title: "Episode 7: S1E07 BBQ" },
-      { index: 8, title: "Episode 8: S1E08 Fruit Bat" },
-      { index: 9, title: "Episode 9: S1E09 Horsey Ride" },
-      { index: 10, title: "Episode 10: S1E10 Hotel & Review Quiz" },
-      { index: 11, title: "Episode 11: S1E11 Bike" },
-      { index: 12, title: "Episode 12: S1E12 Bob Bilby" },
+      {
+        index: 1,
+        title: "Episode 1: S1E01 Magic Xylophone",
+        summary: "freezing and unfreezing someone with a magic toy; giving playful commands",
+        keyLines: ["Freeze!", "You can't move!", "Unfreeze me", "It's my turn", "Hang on"],
+      },
+      {
+        index: 2,
+        title: "Episode 2: S1E02 Hospital",
+        summary: "pretend doctor and patient play; asking what hurts and what to do",
+        keyLines: ["Where does it hurt?", "Take a deep breath", "You'll be right", "Open wide", "I feel crook"],
+      },
+      {
+        index: 3,
+        title: "Episode 3: S1E03 Keepy Uppy",
+        summary: "keeping a balloon or ball in the air together; counting and cheering",
+        keyLines: ["Keepy uppy!", "Don't let it touch the ground", "Nice one", "One more go", "Heaps good"],
+      },
+      {
+        index: 4,
+        title: "Episode 4: S1E04 Daddy Robot",
+        summary: "a parent playing a robot that obeys commands; giving and following instructions",
+        keyLines: ["Do what I say", "Beep boop", "Yes, master", "Stop right there", "Whaddaya want me to do?"],
+      },
+      {
+        index: 5,
+        title: "Episode 5: S1E05 Shadowlands & 5-Episode Review Quiz",
+        summary: "a rule game about staying in the shade; talking about rules and who is out",
+        keyLines: ["Stay in the shade", "You're out", "That's not fair", "No worries", "Watch out"],
+      },
+      {
+        index: 6,
+        title: "Episode 6: S1E06 The Weekend",
+        summary: "what the family does on the weekend; plans, routines and small talk",
+        keyLines: ["What are we doing today?", "Can we go to the park?", "Sounds good", "Wait for me", "Let's get going"],
+      },
+      {
+        index: 7,
+        title: "Episode 7: S1E07 BBQ",
+        summary: "a family and friends barbecue; food, helping out and chatting with other parents",
+        keyLines: ["Who wants a snag?", "Pass the sauce", "Give us a hand", "Reckon it's ready?", "Thanks, mate"],
+      },
+      {
+        index: 8,
+        title: "Episode 8: S1E08 Fruit Bat",
+        summary: "kids' imagination play with an animal; making sounds and talking about animals",
+        keyLines: ["Look at that!", "It's flying", "Shh, be quiet", "Dunno", "That's so cool"],
+      },
+      {
+        index: 9,
+        title: "Episode 9: S1E09 Horsey Ride",
+        summary: "a parent giving the kids a pretend horse ride; asking for more and getting tired",
+        keyLines: ["Giddy up!", "Again, again!", "Go faster", "I'm out of puff", "Last one"],
+      },
+      {
+        index: 10,
+        title: "Episode 10: S1E10 Hotel & Review Quiz",
+        summary: "pretend hotel play; greeting guests, booking a room and asking for things",
+        keyLines: ["Welcome to the hotel", "Can I book a room?", "Here's your key", "Enjoy your stay", "How many nights?"],
+      },
+      {
+        index: 11,
+        title: "Episode 11: S1E11 Bike",
+        summary: "learning to ride and keep balance; encouraging someone and trying again",
+        keyLines: ["You can do it", "Keep pedalling", "Don't let go", "Try again", "Nearly there"],
+      },
+      {
+        index: 12,
+        title: "Episode 12: S1E12 Bob Bilby",
+        summary: "a bedtime-style story and stuffed-toy play; describing a character and a story",
+        keyLines: ["Once upon a time", "Tell me a story", "Is he real?", "Goodnight", "Sleep tight"],
+      },
     ],
   },
 ];
@@ -326,9 +398,9 @@ export const WEEKLY_ROUTINE: Record<number, RoutineDay> = {
 };
 
 /**
- * Get current day's assigned goal and routine info based on local time
+ * The routine entry for the day `nowMs` falls on in `timeZone` (profile time zone; default Asia/Seoul).
+ * Replaces the old device-local "today routine" lookup, which used the browser time zone (PG-10).
  */
-export function getTodayRoutine(): RoutineDay {
-  const day = new Date().getDay();
-  return WEEKLY_ROUTINE[day];
+export function routineForDay(nowMs: number, timeZone?: string | null): RoutineDay {
+  return WEEKLY_ROUTINE[zonedWeekdayIndex(nowMs, timeZone)];
 }

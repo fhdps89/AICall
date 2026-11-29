@@ -133,3 +133,46 @@ export function reviewSaveNotice(input: {
     showNextSteps: true,
   };
 }
+
+/** An extra (transcript-analysis) mistake with its position in `review.extraMistakes`. */
+export interface ExtraMistakeEntry {
+  index: number;
+  item: { id?: string; myPhrase: string; naturalPhrase: string; reason: string; sourceStt?: string };
+}
+
+/**
+ * QZ-12: the 「추가로 찾은 표현」 the review screen lists: extras that were found by the supplemental pass, are
+ * not unverified and were not reported yet. They are also in the quiz, so the learner must be able to see (and
+ * reject) them. `hiddenIndexes` are the ones reported in this screen session.
+ */
+export function visibleExtraMistakes(
+  review: { extraMistakes?: Array<{ myPhrase?: string; naturalPhrase?: string; hidden?: boolean; unverified?: boolean } & Record<string, any>> } | null | undefined,
+  hiddenIndexes: ReadonlySet<number> = new Set()
+): ExtraMistakeEntry[] {
+  const list = Array.isArray(review?.extraMistakes) ? review!.extraMistakes! : [];
+  const out: ExtraMistakeEntry[] = [];
+  list.forEach((m, index) => {
+    if (!m || m.hidden === true || m.unverified === true || hiddenIndexes.has(index)) return;
+    if (!m.myPhrase || !m.naturalPhrase) return;
+    out.push({ index, item: m as ExtraMistakeEntry["item"] });
+  });
+  return out;
+}
+
+/** Indexes of extras that are already hidden in the saved review (kept hidden when the review is reopened). */
+export function hiddenExtraIndexes(review: { extraMistakes?: Array<{ hidden?: boolean }> } | null | undefined): Set<number> {
+  const list = Array.isArray(review?.extraMistakes) ? review!.extraMistakes! : [];
+  return new Set(list.flatMap((m, i) => (m?.hidden === true ? [i] : [])));
+}
+
+/**
+ * Arguments for `hideReportedMistake` when the learner says 「내가 한 말이 아니에요」. The existing function matches
+ * extras by id or phrase; index -1 keeps it from touching a primary mistake that happens to sit at the same position.
+ */
+export function reportTarget(
+  kind: "primary" | "extra",
+  index: number,
+  m: { id?: string; myPhrase?: string }
+): { index: number; myPhrase: string; mistakeId?: string } {
+  return { index: kind === "extra" ? -1 : index, myPhrase: m.myPhrase || "", ...(m.id ? { mistakeId: m.id } : {}) };
+}
