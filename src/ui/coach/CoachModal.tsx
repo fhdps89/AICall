@@ -729,6 +729,7 @@ export const CoachModal: React.FC<CoachModalProps> = ({
                         ? buildProgressCardView(linkedChange, {
                             goals,
                             weeklyPattern: plan?.weeklyPattern,
+                            lessonTime: plan?.lessonTime,
                             todayKst: kstTodayStr(Date.now(), timeZone),
                           })
                         : null;

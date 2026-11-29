@@ -30,6 +30,7 @@ import {
 } from "../../services/firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
 import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
+import { pickReviewTargets } from "../../services/mistakes/mistakeLoadState";
 import { createLiveProvider } from "../../services/providers";
 import { LiveCommand, LiveProvider, LiveTranscriptItem } from "../../services/providers/types";
 import { LIVE_STATUS_TEXT } from "../../services/providers/liveStatusText";
@@ -266,8 +267,7 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
     Promise.all([dueMistakes, preferredVoice, coachWeakPoints])
       .then(([due, voiceName, coachWeak]) => {
         if (isCancelled) return;
-        const reviewTargets = (due || [])
-          .slice(0, 3)
+        const reviewTargets = pickReviewTargets(due || [], goal.id)
           .map((m) => ({ id: m.id, myPhrase: m.myPhrase, naturalPhrase: m.naturalPhrase, reason: m.reason }));
         injectedMistakeIdsRef.current = Array.from(
           new Set([...injectedMistakeIdsRef.current, ...reviewTargets.map((t) => t.id).filter((id): id is string => Boolean(id))])
@@ -284,6 +284,7 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         sessionId: currentSessionId,
         systemPrompt,
         voiceName,
+        goalType: goal.type || goal.id,
         sameCall,
         skipMic: textOnly,
         onMediaStreamReady: (stream) => {
@@ -469,6 +470,10 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
     // Stop first: stop() waits for the last (partial) chunk, so the final words are included.
     await chunkRecorder.stop();
     const recordedBlobs = hasMicRecordingRef.current ? chunkRecorder.getSessionRecordedBlobs() : [];
+    // CL-19: close the Live connection right after the recording stops, before the Firestore writes below.
+    // Otherwise the tutor keeps talking (and Live keeps counting tokens) while the call is being saved.
+    // Transcript, usage and memo stay readable on the provider after disconnect().
+    await providerRef.current.disconnect().catch(() => {});
 
     const finalTranscripts = providerRef.current.getLiveTranscript();
     const stats = providerRef.current.getConnectionStats();
@@ -527,7 +532,6 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
       );
     }
 
-    await providerRef.current.disconnect().catch(() => {});
     onEndCall(finalTranscripts, stats, sessionIdRef.current, recordedBlobs);
   };
 

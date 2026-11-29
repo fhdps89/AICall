@@ -206,7 +206,9 @@ export const DEFAULT_GOALS: GoalData[] = [
     why: "AL 등급 획득 및 유창한 영작·스피킹 강화",
     priority: 1,
     tutorPrompt: OPIC_PROMPT_VERBATIM,
-    nextLessonIndex: 4, // 10/10 1과, 10/11 2과, 10/12 3과 진행 기준 기본값 4과
+    // PG-17: a new account starts at lesson 1. Stored goals keep their own nextLessonIndex (seed refreshes never touch it, PG-06),
+    // and the first-run progress sheet still offers 4 for the owner's past 1~3 (initialProgress.ts).
+    nextLessonIndex: 1,
     status: "active",
     seedVersion: GOAL_SEED_VERSION,
     updatedAt: new Date().toISOString(),

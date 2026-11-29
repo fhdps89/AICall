@@ -54,6 +54,18 @@ export function selectDueMistakes(all: MistakeData[], today: string): MistakeDat
   return [...ordered.filter((m) => !failedToday(m)), ...ordered.filter(failedToday)];
 }
 
+/**
+ * Pick up to `limit` due mistakes to inject into a call (PG-14). Mistakes recorded under the
+ * current track come first so the tutor can set up chances to use them; the rest fill the
+ * remaining slots. Order inside each group is kept.
+ */
+export function pickReviewTargets(due: MistakeData[], goalId: string | undefined, limit = 3): MistakeData[] {
+  if (!goalId) return due.slice(0, limit);
+  const same = due.filter((m) => m.goalId === goalId);
+  const others = due.filter((m) => m.goalId !== goalId);
+  return [...same, ...others].slice(0, limit);
+}
+
 /** Derive the review card presentation state for the given KST date. */
 export function reviewCardView(s: MistakeLoadState, today: string): ReviewCardView {
   if (s.status === "loading") {

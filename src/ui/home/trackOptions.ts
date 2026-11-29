@@ -28,6 +28,25 @@ export type TrackPickAction =
   | { type: "startCall"; goalId: string; lessonIndex: number }
   | { type: "none" };
 
+/**
+ * PG-13: the goal the home card uses for today. A paused track is never picked: a stored override that points at
+ * one is ignored, and the day's plan falls through to its first non-paused track (an empty day = review day).
+ */
+export function resolveTodayGoalId(input: {
+  goals: readonly Pick<GoalData, "id" | "status">[];
+  dayAssignedGoals: readonly string[];
+  overrideGoalId: string | null;
+}): { routineGoalId: string | null; activeOverrideGoalId: string | null } {
+  const usable = (id: string | null | undefined) => {
+    if (!id) return false;
+    const g = input.goals.find((x) => x.id === id);
+    return Boolean(g && g.status !== "paused");
+  };
+  const routineGoalId = input.dayAssignedGoals.find((id) => usable(id)) ?? null;
+  const activeOverrideGoalId = usable(input.overrideGoalId) ? input.overrideGoalId : null;
+  return { routineGoalId, activeOverrideGoalId };
+}
+
 const NO_NEXT_LESSON_REASON = "진행할 과가 없어요";
 
 function sortablePriority(priority: unknown): number {
@@ -103,7 +122,9 @@ export function buildTrackOptions({
   const reviewDaySelected = Boolean(isPlanReviewDay && !overrideGoalId);
   const selectedGoalId = overrideGoalId || (isPlanReviewDay ? null : routineGoalId);
 
+  // PG-13: a paused track is not offered as a pick.
   const sortedGoals = goals
+    .filter((goal) => goal.status !== "paused")
     .map((goal, index) => ({ goal, index }))
     .sort((a, b) => {
       const diff = sortablePriority(a.goal.priority) - sortablePriority(b.goal.priority);

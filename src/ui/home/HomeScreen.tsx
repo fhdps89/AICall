@@ -82,6 +82,7 @@ import { TrackPickerSheet } from "./TrackPickerSheet";
 import {
   buildTrackOptions,
   resolveTrackPick,
+  resolveTodayGoalId,
   type TrackPickerMode,
 } from "./trackOptions";
 import { loadDailyOverride, saveDailyOverride } from "./dailyTrackOverride";
@@ -379,12 +380,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const currentPattern = userPlan?.weeklyPattern || DEFAULT_WEEKLY_PATTERN;
   const dayAssignedGoals = currentPattern[currentDayKey] || [];
   const isPlanReviewDay = dayAssignedGoals.length === 0;
-  const routineGoalId =
-    dayAssignedGoals.length > 0 ? dayAssignedGoals[0] : isPlanReviewDay ? null : todayRoutine.goalId;
-
-  // Resolved today goal ID (manual override if present in goals > plan assigned goal > fallback to default routine)
-  const overrideGoal = overrideGoalId ? goals.find((g) => g.id === overrideGoalId) : undefined;
-  const activeOverrideGoalId = overrideGoal ? overrideGoal.id : null;
+  // PG-13: an empty day is the review day, so there is no routine-goal fallback to reach; paused tracks are
+  // skipped both in the day's plan and in a stored override.
+  // Resolved today goal ID (manual override if present and not paused > first non-paused plan goal).
+  const { routineGoalId, activeOverrideGoalId } = resolveTodayGoalId({ goals, dayAssignedGoals, overrideGoalId });
   const resolvedGoalId = activeOverrideGoalId || routineGoalId;
   const todayGoal = resolvedGoalId ? goals.find((g) => g.id === resolvedGoalId) : null;
   // PG-01: a finished track has no "next lesson"; the card offers restart / another track instead
@@ -417,7 +416,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   });
 
   const handleLessonChange = async (goalId: string, newLessonIndex: number) => {
-    if (goalsSyncing) return;
+    // PG-15: throw instead of returning, so the sheet shows the error and stays open rather than
+    // closing as if the change was saved.
+    if (goalsSyncing) throw new Error("최신 진도를 확인하는 중이에요. 잠시 뒤 다시 눌러 주세요.");
     await onUpdateGoalProgress(goalId, newLessonIndex);
   };
 

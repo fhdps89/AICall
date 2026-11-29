@@ -14,6 +14,7 @@ import {
   where,
   orderBy,
   limit,
+  type DocumentReference,
 } from "firebase/firestore";
 import { db, auth } from "./config";
 import { DEFAULT_VOICE, normalizeVoiceName } from "../../config/voices";
@@ -32,6 +33,7 @@ import { kstDateStr } from "../usage/learningLog";
 import { isBlankWeakPoints, type WeakPointField } from "../../data/weakPoints";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
 import { applyMistakeOutcome, type MistakeEvent, type MistakeOutcome } from "../mistakes/mistakeTransition";
+import { hideMistakeReviewPatch } from "../mistakes/hideReported";
 
 export { isInterruptedSession };
 
@@ -146,6 +148,8 @@ export interface WeeklyPattern {
 export interface UserPlanData {
   weeklyPattern: WeeklyPattern;
   minutesPerDay: number;
+  /** HH:MM shown in coach replies as the lesson time; optional, 23:00 when absent (PG-17). */
+  lessonTime?: string;
   updatedAt: string;
 }
 
@@ -1671,52 +1675,30 @@ export async function hideReportedMistake(
   myPhrase: string,
   mistakeId?: string
 ): Promise<void> {
-  // 1. The saved mistake document
+  // QZ-18: read first, then delete the mistake and patch the session review in ONE batch. Two separate
+  // writes could leave the review item visible after the mistake was gone (and the backfill would revive it).
+  const mistakeRefs: DocumentReference[] = [];
   if (mistakeId) {
-    await deleteDoc(doc(db, "users", userId, "mistakes", mistakeId));
+    mistakeRefs.push(doc(db, "users", userId, "mistakes", mistakeId));
   } else {
     // Reviews saved before mistake ids were recorded: match by call + phrase
     const snap = await getDocs(
       query(collection(db, "users", userId, "mistakes"), where("sessionId", "==", sessionId))
     );
     const hit = snap.docs.find((d) => (d.data() as MistakeData).myPhrase === myPhrase);
-    if (hit) await deleteDoc(hit.ref);
+    if (hit) mistakeRefs.push(hit.ref);
   }
 
-  // 2. The session's review, so reopening it keeps the item hidden
   const sessionRef = doc(db, "users", userId, "sessions", sessionId);
   const sSnap = await getDoc(sessionRef);
   const review = sSnap.exists() ? (sSnap.data() as SessionData).review : undefined;
-  if (!review) return;
+  const patch = hideMistakeReviewPatch(review, index, myPhrase, mistakeId);
 
-  const patch: Record<string, any> = {};
-  if (review.mistakes?.[index]) {
-    const target = review.mistakes[index];
-    const matchesTarget =
-      (mistakeId && target.id === mistakeId) || target.myPhrase === myPhrase || !myPhrase;
-    if (matchesTarget) {
-      patch["review.mistakes"] = review.mistakes.map((m, i) => (i === index ? { ...m, hidden: true } : m));
-    }
-  }
-  if (Array.isArray(review.extraMistakes)) {
-    let extraChanged = false;
-    const nextExtras = review.extraMistakes.map((m) => {
-      const matchById = Boolean(mistakeId && m.id && m.id === mistakeId);
-      const matchByPhrase = Boolean(myPhrase && m.myPhrase === myPhrase);
-      if (matchById || matchByPhrase) {
-        extraChanged = true;
-        return { ...m, hidden: true };
-      }
-      return m;
-    });
-    if (extraChanged) {
-      patch["review.extraMistakes"] = nextExtras;
-    }
-  }
-  if (Object.keys(patch).length > 0) {
-    patch.updatedAt = new Date().toISOString();
-    await updateDoc(sessionRef, patch);
-  }
+  if (mistakeRefs.length === 0 && !patch) return;
+  const batch = writeBatch(db);
+  for (const ref of mistakeRefs) batch.delete(ref);
+  if (patch) batch.update(sessionRef, { ...patch, updatedAt: new Date().toISOString() });
+  await batch.commit();
 }
 
 // ---- Gemini key fallback (deployed server has no key from AI Studio Secrets) ----

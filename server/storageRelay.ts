@@ -28,11 +28,11 @@ export function readStorageBucket(
   return String(process.env.FIREBASE_STORAGE_BUCKET || '').trim();
 }
 
-/** 사용자 폴더(users/{uid}/recordings/<sessionId>/chunk_NNNN_<ms>.webm) 안의 객체 경로만 허용한다. */
+/** 사용자 폴더(users/{uid}/recordings/<sessionId>/chunk_NNNN_<ms>.webm|.m4a|.ogg) 안의 객체 경로만 허용한다. */
 export function storageObjectPath(uid: string, relPath: string): string | null {
   if (typeof uid !== 'string' || typeof relPath !== 'string') return null;
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return null;
-  if (!/^recordings\/[A-Za-z0-9_-]{1,64}\/chunk_\d{4,6}_\d{10,16}\.webm$/.test(relPath)) return null;
+  if (!/^recordings\/[A-Za-z0-9_-]{1,64}\/chunk_\d{4,6}_\d{10,16}\.(webm|m4a|ogg)$/.test(relPath)) return null;
   return `users/${uid}/${relPath}`;
 }
 

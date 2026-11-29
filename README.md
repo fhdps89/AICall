@@ -24,6 +24,7 @@ AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대�
 | 2단계 | 그록봇 피드: `/feed/{비밀키}/today` 주소로 오늘 강의 상태·음성 링크 제공. 강의를 다시 만드는 동안에도 기존 강의 음성 링크가 유지되고(`regenerating: true`), 다시 만들기가 실패해도 기존 강의가 남는다; 텔레그램으로 이미 발송된 강의는 다음 앱 동기화 때 들은 것으로 처리돼 복기 항목이 한 단계 올라간다(앱에서 이미 들었으면 중복 없음) | `server/feed.ts`, `src/ui/settings/FeedSettingsPanel.tsx` |
 | 3단계 | 텍스트 코치: 일정·시험일 변경 제안 카드(승인 전에는 바뀌지 않음, 적용 전 형식 검사), 되돌리기(바꾼 항목만), 코치 메모 | `src/ui/coach/CoachModal.tsx`, `src/data/planValidation.ts`, `/api/coach/chat` |
 | 3단계 | 개인화·통화 품질(2026-11-29): 복기 결과가 다음 통화의 「Recent weak points」로 자동 들어가고(직접 쓴 값이 있으면 그 값 우선), 프롬프트·과 목록 개선이 진도를 그대로 둔 채 기존 사용자에게도 반영됨. Bluey·호주 여행 과는 호주 억양 연습이 가능. 설정에서 시간대(예: 필라델피아)를 고르면 요일 루틴·오늘 트랙이 그 시간대로 바뀜(아침 강의 발송은 한국 시간 그대로). 통화 중 GoAway 때 문장 중간에 끊지 않고, 재연결이 계속 실패하면 「끝내고 복기」를 고를 수 있음. 복기 화면에 「추가로 찾은 표현」과 「이건 내가 한 말이 아니에요」 신고 추가 | `src/data/weakPoints.ts`, `src/data/timeZone.ts`, `src/services/providers/liveReconnect.ts`, `src/ui/review/ReviewModal.tsx` |
+| 3단계 | 마무리 정리(2026-11-29): 일시중지한 트랙은 트랙 고르기에서 빠지고, 통화에는 지금 트랙의 복습 실수가 먼저 들어감. 진도를 확인하는 중에 과를 바꾸면 조용히 닫히지 않고 안내가 뜸. 「다했어요」·「모범답안」 버튼은 OPIc가 아닌 트랙에서 회화 연습 문구로 나옴. 통화를 끝내면 바로 연결이 끊기고 저장됨. 설정의 알림 주소는 열자마자 보이고, 일주일 지난 강의 백업은 자동 정리 | `src/services/mistakes/hideReported.ts`, `src/services/providers/controlCommandPrompt.ts`, `server/feedPrune.ts` |
 
 ## 모델
 

@@ -32,6 +32,8 @@ export interface LiveSessionOptions {
    */
   sameCall?: boolean;
   voiceName?: string;
+  /** Track type of the lesson ("opic", "philly", ...); picks the wording of the control buttons (CL-16). */
+  goalType?: string;
   onMediaStreamReady?: (stream: MediaStream) => void;
   /** Mic failed; the session stays connected. Show guidance only. */
   onMicWarning?: (message: string) => void;
