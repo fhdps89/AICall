@@ -25,6 +25,7 @@ import { recordUsage } from "../usage/usageService";
 import {
   shouldCopyLectureAudio,
   shouldOverwriteFirestoreLecture,
+  isNewerServerLecture,
   listenedAtToKeep,
   shouldMarkLectureDate,
   shouldClearStaleLectureMedia,
@@ -355,17 +356,20 @@ export async function startLecture(uid: string, date = getKSTToday(), force = fa
 
 /**
  * Sync server job metadata → Firestore. Does not download the WAV.
- * A different ready lecture on the server does not replace an already-ready Firestore doc.
+ * The server days doc is the source of truth: a ready lecture on the server replaces an already-ready
+ * Firestore doc only when the server's createdAt is newer; an older or equal one never does.
+ * A ready doc that already has audio is returned as is, unless `verifyServer` asks to compare it with the server.
  */
 export async function syncLectureStatus(
   uid: string,
   date = getKSTToday(),
-  current?: LectureDoc | null
+  current?: LectureDoc | null,
+  opts: { verifyServer?: boolean } = {}
 ): Promise<LectureDoc | null> {
   if (current === undefined) {
     current = await getLecture(uid, date);
   }
-  if (current?.status === "ready" && current.audioUrl) return current;
+  if (current?.status === "ready" && current.audioUrl && !opts.verifyServer) return current;
   const { lecture } = await authJson<{ lecture: any }>(`/api/lecture/status?date=${date}`, undefined, "GET");
   if (!lecture) {
     // The server has no record (its .data/ folder was wiped on restart). A Firestore doc still
@@ -378,6 +382,10 @@ export async function syncLectureStatus(
     return current;
   }
   if (current?.status === "ready" && !shouldOverwriteFirestoreLecture(current, lecture)) {
+    return current;
+  }
+  // Only a newer ready lecture may replace an app doc that was already complete (never a server job still running).
+  if (opts.verifyServer && current?.status === "ready" && lecture.status !== "ready") {
     return current;
   }
   if (lecture.status !== "ready") {
@@ -425,7 +433,7 @@ export async function syncLectureStatus(
     audioProgress: (lecture as LectureDoc).audioProgress,
   };
   await setDoc(lectureRef(uid, date), readyDoc, { merge: true });
-  if (shouldMarkLectureDate(current?.status, "ready")) {
+  if (shouldMarkLectureDate(current?.status, "ready") || isNewerServerLecture(current, lecture)) {
     // B-10 usage: lecture script tokens + TTS chars/audio (once per lecture)
     const hasSplitTokens =
       typeof lecture.textInputTokens === "number" || typeof lecture.textOutputTokens === "number";
@@ -505,7 +513,7 @@ export async function copyLectureAudio(uid: string, date: string, current?: Lect
  * Sync server job → Firestore. Metadata first; WAV copy is optional and skipped during backoff.
  */
 export async function syncLectureFromServer(uid: string, date = getKSTToday()): Promise<LectureDoc | null> {
-  const docData = await syncLectureStatus(uid, date);
+  const docData = await syncLectureStatus(uid, date, undefined, { verifyServer: true });
   const store = browserStorage();
   if (shouldCopyLectureAudio(docData, Date.now(), readUploadFailAt(store, uid, date))) {
     return copyLectureAudio(uid, date, docData);

@@ -33,7 +33,12 @@ export function shouldCopyLectureAudio(
   return true;
 }
 
-/** Keep the app's ready lecture when the server has a different ready lecture (e.g. after a redeploy). */
+/**
+ * The server days doc is the source of truth (X-15). When both sides are ready lectures with different
+ * createdAt, the app follows the server only if the server's lecture is newer (e.g. regenerated after a
+ * redeploy or in the server's pending slot); an app doc that is newer, or a createdAt that cannot be
+ * compared, is kept.
+ */
 export function shouldOverwriteFirestoreLecture(
   current: { status?: string; createdAt?: string } | null | undefined,
   server: { status?: string; createdAt?: string } | null | undefined
@@ -45,9 +50,24 @@ export function shouldOverwriteFirestoreLecture(
     server.createdAt &&
     current.createdAt !== server.createdAt
   ) {
-    return false;
+    const currentMs = Date.parse(current.createdAt);
+    const serverMs = Date.parse(server.createdAt);
+    return Number.isFinite(currentMs) && Number.isFinite(serverMs) && serverMs > currentMs;
   }
   return true;
+}
+
+/** The server's ready lecture replaces a different, older ready lecture of the app (a new lecture, new usage). */
+export function isNewerServerLecture(
+  current: { status?: string; createdAt?: string } | null | undefined,
+  server: { status?: string; createdAt?: string } | null | undefined
+): boolean {
+  return (
+    current?.status === "ready" &&
+    server?.status === "ready" &&
+    Boolean(current.createdAt && server.createdAt && current.createdAt !== server.createdAt) &&
+    shouldOverwriteFirestoreLecture(current, server)
+  );
 }
 
 export function listenedAtToKeep(

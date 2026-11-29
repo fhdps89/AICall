@@ -8,6 +8,7 @@ import {
   shouldShowLectureImmediately,
   shouldCopyLectureAudio,
   shouldOverwriteFirestoreLecture,
+  isNewerServerLecture,
   listenedAtToKeep,
   shouldMarkLectureDate,
   shouldClearStaleLectureMedia,
@@ -35,12 +36,36 @@ test('audio copy is skipped while backoff is active and is single-reasoned', () 
   assert.equal(shouldCopyLectureAudio({ status: 'generating' }, now, null), false);
 });
 
-test('does not overwrite a ready Firestore lecture with a different ready server lecture', () => {
-  const current = { status: 'ready', createdAt: '2026-11-22T01:56:00.000Z' };
-  const server = { status: 'ready', createdAt: '2026-11-22T02:06:00.000Z' };
+test('does not overwrite a ready Firestore lecture with an older ready server lecture', () => {
+  const current = { status: 'ready', createdAt: '2026-11-22T02:06:00.000Z' };
+  const server = { status: 'ready', createdAt: '2026-11-22T01:56:00.000Z' };
   assert.equal(shouldOverwriteFirestoreLecture(current, server), false);
   assert.equal(shouldOverwriteFirestoreLecture(current, { status: 'ready', createdAt: current.createdAt }), true);
   assert.equal(shouldOverwriteFirestoreLecture({ status: 'generating', createdAt: 'a' }, server), true);
+});
+
+test('X-15: the server days doc is the source of truth: a newer server createdAt replaces the app doc, an app doc that is newer stays', () => {
+  const app = { status: 'ready', createdAt: '2026-11-22T01:56:00.000Z' };
+  const newerServer = { status: 'ready', createdAt: '2026-11-22T02:06:00.000Z' };
+  const olderServer = { status: 'ready', createdAt: '2026-11-22T01:06:00.000Z' };
+  assert.equal(shouldOverwriteFirestoreLecture(app, newerServer), true);
+  assert.equal(shouldOverwriteFirestoreLecture(app, olderServer), false);
+  assert.equal(shouldOverwriteFirestoreLecture(app, { status: 'ready', createdAt: app.createdAt }), true);
+  // createdAt that cannot be compared keeps the app doc (as before)
+  assert.equal(shouldOverwriteFirestoreLecture(app, { status: 'ready', createdAt: 'not-a-date' }), false);
+  // not both ready: unchanged rules
+  assert.equal(shouldOverwriteFirestoreLecture(app, { status: 'generating', createdAt: olderServer.createdAt }), true);
+  assert.equal(shouldOverwriteFirestoreLecture(null, newerServer), true);
+  assert.equal(shouldOverwriteFirestoreLecture(app, null), true);
+});
+
+test('X-15: a newer ready server lecture is a new lecture (usage is recorded again); same or older is not', () => {
+  const app = { status: 'ready', createdAt: '2026-11-22T01:56:00.000Z' };
+  assert.equal(isNewerServerLecture(app, { status: 'ready', createdAt: '2026-11-22T02:06:00.000Z' }), true);
+  assert.equal(isNewerServerLecture(app, { status: 'ready', createdAt: app.createdAt }), false);
+  assert.equal(isNewerServerLecture(app, { status: 'ready', createdAt: '2026-11-22T01:06:00.000Z' }), false);
+  assert.equal(isNewerServerLecture({ status: 'generating', createdAt: 'a' }, { status: 'ready', createdAt: 'b' }), false);
+  assert.equal(isNewerServerLecture(app, { status: 'generating', createdAt: '2026-11-22T02:06:00.000Z' }), false);
 });
 
 test('listenedAt is kept only for the same lecture createdAt', () => {

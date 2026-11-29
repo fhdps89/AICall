@@ -4,6 +4,7 @@
  * GET /feed/{secret}/today[.json] needs only the secret; after 05:00 KST if there is no
  * lecture today and there are candidates, generation starts right there.
  */
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { GoogleGenAI } from '@google/genai';
@@ -16,6 +17,7 @@ import {
   lectureAudioPath,
   lectureJobEpoch,
   lectureRebuildInFlight,
+  lectureRegenerating,
   installRestoredLectureAudio,
   installBackupLectureWithoutAudio,
   recordLectureBackupResult,
@@ -24,6 +26,7 @@ import {
   lectureGenDiag,
   lectureInputIdSet,
   peekLectureGenGate,
+  previousLectureInputNewIds,
   LECTURE_AUDIO_MISSING,
 } from './lecture.ts';
 import type { LectureMistakeInput, LectureState, LectureSynthesizeFn } from './lecture.ts';
@@ -45,14 +48,32 @@ import {
   type AudioBackupResult,
   type LectureAudioError,
 } from './lectureAudioError.ts';
-import { setUserKeyFromFeed } from './userKey.ts';
+import { fetchUserFeedSecret, setUserKeyFromFeed } from './userKey.ts';
 
 const FEED_FILE = path.join(DATA_DIR, 'feed.json');
 const FAILED_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
 export const FEED_START_HOUR_KST = 5;
+export const FEED_DELIVERY_CUTOFF_MIN = 7 * 60 + 30;
+
+export function feedDeliveryCutoffMin(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env?.FEED_DELIVERY_CUTOFF_MIN;
+  if (typeof raw !== 'string') return FEED_DELIVERY_CUTOFF_MIN;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return FEED_DELIVERY_CUTOFF_MIN;
+  const n = Number(trimmed);
+  return Number.isInteger(n) && n >= 0 && n <= 1439 ? n : FEED_DELIVERY_CUTOFF_MIN;
+}
 
 export function isBeforeFeedStartKst(now = Date.now()): boolean {
   return new Date(now + 9 * 3600e3).getUTCHours() < FEED_START_HOUR_KST;
+}
+
+export function isAfterFeedDeliveryCutoffKst(now: Date | number = Date.now()): boolean {
+  const ms = now instanceof Date ? now.getTime() : now;
+  if (!Number.isFinite(ms)) return false;
+  const kst = new Date(ms + 9 * 3600e3);
+  const minOfDay = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+  return minOfDay >= feedDeliveryCutoffMin();
 }
 
 export interface FeedSyncState {
@@ -79,7 +100,18 @@ function readFeed(): FeedSyncState | null {
 
 export function writeFeedSync(state: FeedSyncState): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(FEED_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  const tmp = `${FEED_FILE}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, FEED_FILE);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 /** Returns the synced state only when the secret matches (constant-time). */
@@ -96,11 +128,62 @@ export function feedForUid(uid: string): FeedSyncState | null {
   return st;
 }
 
+export interface FeedForUidRestoringDeps {
+  readFeedSecret?: (idToken: string, uid: string) => Promise<string | null>;
+  loadFeed?: (secret: string) => Promise<FeedSyncState | null>;
+}
+
+/**
+ * `feedForUid`, but on a fresh instance (no local feed.json) the feed state is restored first: the user's own ID
+ * token reads `users/{uid}.feedSecret` and `loadFeedForSecret` restores the state from the Firestore backup.
+ * The lecture routes need it so a new instance still takes the remote lease, the segment store and the backups.
+ * Any read failure falls back to null (the routes then behave as before). Token and secret are never logged.
+ */
+export async function feedForUidRestoring(
+  uid: string,
+  idToken: string | undefined,
+  deps: FeedForUidRestoringDeps = {}
+): Promise<FeedSyncState | null> {
+  const local = feedForUid(uid);
+  if (local || !idToken) return local;
+  try {
+    const secret = await (deps.readFeedSecret || fetchUserFeedSecret)(idToken, uid);
+    if (!secret || !isValidFeedSecret(secret)) return null;
+    const restored = await (deps.loadFeed || loadFeedForSecret)(secret);
+    return restored && restored.uid === uid ? restored : null;
+  } catch (err: any) {
+    console.warn('[feed] could not restore feed state for lecture:', String(err?.name || 'Error'));
+    return null;
+  }
+}
+
+/**
+ * True when feed.json already holds a different secret of the same uid that was synced after this backup:
+ * the backup belongs to a secret that was rotated away (its delete may have failed), so it must not restore
+ * state or the user's key over the newer one (DL-04).
+ */
+export function isSupersededByLocalFeed(backupState: FeedSyncState): boolean {
+  const cur = readFeed();
+  if (!cur || cur.uid !== backupState.uid) return false;
+  if (typeof cur.secret !== 'string' || typeof backupState.secret !== 'string') return false;
+  if (safeEqual(cur.secret, backupState.secret)) return false;
+  const curMs = Date.parse(cur.syncedAt || '');
+  const backupMs = Date.parse(backupState.syncedAt || '');
+  return Number.isFinite(curMs) && (!Number.isFinite(backupMs) || curMs > backupMs);
+}
+
 export const FEED_BACKUP_RECHECK_MS = 5 * 60 * 1000;
 const feedBackupLastCheck = new Map<string, number>();
 
 export function resetFeedBackupCheckCache(): void {
   feedBackupLastCheck.clear();
+}
+
+export class FeedBackupUnavailableError extends Error {
+  constructor(message = 'Feed backup unavailable') {
+    super(message);
+    this.name = 'FeedBackupUnavailableError';
+  }
 }
 
 export interface LoadFeedDeps {
@@ -124,17 +207,24 @@ export async function loadFeedForSecret(
   const loadBackup = deps.loadBackup || loadFeedBackup;
   const setUserKey = deps.setUserKey || setUserKeyFromFeed;
   if (!local) {
+    let backup: FeedBackup | null;
     try {
-      const backup = await loadBackup(secret);
-      if (!backup) return null;
-      writeFeedSync(backup.state);
-      if (backup.apiKey) setUserKey(backup.state.uid, backup.apiKey);
-      console.log('[feed] restored feed state from Firestore backup');
-      return backup.state;
+      backup = await loadBackup(secret);
     } catch (err: any) {
-      console.warn('[feed] could not read Firestore backup:', err?.message || err);
+      const errName = String(err?.name || 'Error');
+      const errMsg = String(err?.message || '').split(secret).join('[redacted]');
+      console.warn('[feed] could not read Firestore backup:', errName, errMsg);
+      throw new FeedBackupUnavailableError();
+    }
+    if (!backup) return null;
+    if (isSupersededByLocalFeed(backup.state)) {
+      console.warn('[feed] refused restore of a replaced feed secret (a newer one is synced)');
       return null;
     }
+    writeFeedSync(backup.state);
+    if (backup.apiKey) setUserKey(backup.state.uid, backup.apiKey);
+    console.log('[feed] restored feed state from Firestore backup');
+    return backup.state;
   }
   const now = deps.now ?? Date.now();
   const lastCheck = feedBackupLastCheck.get(secret);
@@ -164,9 +254,43 @@ export async function loadFeedForSecret(
   }
 }
 
+export interface FeedRouteResponse {
+  set(field: string, value: string): this;
+  status(code: number): this;
+  json(body: unknown): unknown;
+  send(body: unknown): unknown;
+}
+
+export interface LoadFeedRouteDeps extends LoadFeedDeps {
+  loadFeed?: (secret: string, deps?: LoadFeedDeps) => Promise<FeedSyncState | null>;
+}
+
+/** Resolve feed state for public /feed/:secret/* routes, writing 404 or 503 Retry-After responses. */
+export async function loadFeedForRoute(
+  secret: string,
+  res: FeedRouteResponse,
+  deps: LoadFeedRouteDeps = {}
+): Promise<FeedSyncState | null> {
+  const load = deps.loadFeed || loadFeedForSecret;
+  try {
+    const st = await load(secret, deps);
+    if (!st) {
+      res.status(404).send('Not found');
+      return null;
+    }
+    return st;
+  } catch (err) {
+    if (err instanceof FeedBackupUnavailableError) {
+      res.set('Cache-Control', 'no-store').set('Retry-After', '30').status(503).json({ error: 'BACKUP_UNAVAILABLE' });
+      return null;
+    }
+    throw err;
+  }
+}
+
 export interface FeedToday {
   date: string;
-  status: 'ready' | 'generating' | 'waiting' | 'nothing';
+  status: 'ready' | 'generating' | 'waiting' | 'nothing' | 'failed';
   title: string | null;
   itemCount: number;
   coachNote: string | null;
@@ -175,6 +299,13 @@ export interface FeedToday {
   quizCount: number;
   startsAt?: string;
   error?: string;
+  audioRetryAfter?: string | null;
+  genBlockedUntil?: string | null;
+  genSkipReason?: GenSkipReason | null;
+  dailyGenCount?: number;
+  dailyGenCap?: number;
+  /** A force regeneration of this ready lecture is running; `audioUrl` keeps the ready lecture's audio until it is swapped. */
+  regenerating?: boolean;
 }
 
 export interface FeedDiag {
@@ -238,19 +369,33 @@ export function feedOnFailed(st: FeedSyncState) {
   };
 }
 
+function filterFreshNewMistakes(
+  uid: string,
+  date: string | undefined,
+  newMistakes: LectureMistakeInput[] | undefined
+): LectureMistakeInput[] {
+  const list = newMistakes || [];
+  if (!date || list.length === 0) return list;
+  const prevNewIds = previousLectureInputNewIds(uid, date);
+  return prevNewIds.size > 0 ? list.filter((m) => !prevNewIds.has(m.id)) : list;
+}
+
 export function shouldAutoRegenerate(
   lecture: LectureState | null,
   st: FeedSyncState,
   now = Date.now()
 ): boolean {
   if (isBeforeFeedStartKst(now)) return false;
+  if (isAfterFeedDeliveryCutoffKst(now)) return false;
   if (st.autoRegenerate === false) return false;
   if (!lecture || (lecture.status !== 'ready' && lecture.status !== 'generating')) return false;
+  if (lecture.deliveredAt) return false;
   const syncedMs = Date.parse(st.syncedAt || '');
   const createdMs = Date.parse(lecture.createdAt || '');
   if (!Number.isFinite(syncedMs) || !Number.isFinite(createdMs) || syncedMs <= createdMs) return false;
   const inputs = lectureInputIdSet(lecture);
-  const novel = (st.newMistakes || []).filter((m) => !inputs.has(m.id));
+  const freshNew = filterFreshNewMistakes(st.uid, lecture.date, st.newMistakes);
+  const novel = freshNew.filter((m) => !inputs.has(m.id));
   return novel.length > 0;
 }
 
@@ -269,10 +414,14 @@ export function maybeAutoRegenerateToday(
   const now = opts.now ?? Date.now();
   const lecture = readLectureState(st.uid, date, now);
   if (!lecture || lecture.status === 'generating' || lectureRebuildInFlight(st.uid, date)) return false;
+  // A regeneration in its pending slot leaves the ready lecture on disk, so the status alone cannot tell.
+  if (lectureRegenerating(st.uid, date)) return false;
   if (!shouldAutoRegenerate(lecture, st, now)) return false;
+  const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
+  if (freshNew.length === 0) return false;
   const startJob = opts.startJob || startLectureJob;
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
-  startJob(ai, st.uid, date, st.newMistakes, st.reviewMistakes, {
+  startJob(ai, st.uid, date, freshNew, st.reviewMistakes, {
     force: true,
     onReady: feedOnReady(st),
     onFailed: feedOnFailed(st),
@@ -487,6 +636,32 @@ export function publicFeedBaseUrl(input: {
   return `${proto}://${host}`;
 }
 
+function feedControlFields(
+  st: FeedSyncState,
+  date: string,
+  now: number,
+  lecture: LectureState | null,
+  gen = lectureGenDiag(st.uid, date, now)
+): {
+  audioRetryAfter: string | null;
+  genBlockedUntil: string | null;
+  genSkipReason: GenSkipReason | null;
+  dailyGenCount: number;
+  dailyGenCap: number;
+} {
+  const audioRetryAfter =
+    typeof lecture?.audioRetryAfter === 'string' && Number.isFinite(Date.parse(lecture.audioRetryAfter))
+      ? new Date(Date.parse(lecture.audioRetryAfter)).toISOString()
+      : null;
+  return {
+    audioRetryAfter,
+    genBlockedUntil: gen.genBlockedUntil,
+    genSkipReason: gen.genSkipReason,
+    dailyGenCount: gen.dailyGenCount,
+    dailyGenCap: gen.dailyGenCap,
+  };
+}
+
 export interface BuildFeedTodayOpts {
   date?: string;
   skipStart?: boolean;
@@ -505,7 +680,6 @@ export function buildFeedToday(
   const date = opts.date || kstToday();
   const now = opts.now ?? Date.now();
   let lecture = readLectureState(st.uid, date, now);
-  const hasCandidates = st.newMistakes.length + st.reviewMistakes.length > 0;
   // Retry a failed lecture at most once per FAILED_RETRY_COOLDOWN_MS, so a feed that is
   // polled repeatedly does not restart a costly, failing generation on every request.
   const retryAfterMs = lecture?.audioRetryAfter ? Date.parse(lecture.audioRetryAfter) : NaN;
@@ -521,14 +695,18 @@ export function buildFeedToday(
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
   const beforeStart = isBeforeFeedStartKst(now);
 
-  if (!opts.skipStart && !beforeStart && (!lecture || failedLongAgo || interrupted) && hasCandidates && ai) {
-    lecture = startJob(ai, st.uid, date, st.newMistakes, st.reviewMistakes, {
-      onReady: feedOnReady(st),
-      onFailed: feedOnFailed(st),
-      genRemote,
-      segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
-      now,
-    });
+  if (!opts.skipStart && !beforeStart && (!lecture || failedLongAgo || interrupted) && ai) {
+    const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
+    const hasCandidates = freshNew.length + st.reviewMistakes.length > 0;
+    if (hasCandidates) {
+      lecture = startJob(ai, st.uid, date, freshNew, st.reviewMistakes, {
+        onReady: feedOnReady(st),
+        onFailed: feedOnFailed(st),
+        genRemote,
+        segStore: opts.segStore !== undefined ? opts.segStore : getFeedSegStore(st.secret),
+        now,
+      });
+    }
   } else if (!opts.skipStart && ai) {
     let regenState: LectureState | undefined;
     const regen = maybeAutoRegenerateToday(ai, st, date, {
@@ -539,8 +717,12 @@ export function buildFeedToday(
         return regenState;
       },
     });
-    if (regen && regenState) lecture = regenState;
+    if (regen && regenState) {
+      // A pending-slot regeneration returns its own generating state, but the feed keeps serving the ready lecture.
+      lecture = (lectureRegenerating(st.uid, date) ? readLectureState(st.uid, date, now) : null) ?? regenState;
+    }
   }
+  const regenerating = lectureRegenerating(st.uid, date);
 
   const base: FeedToday = {
     date,
@@ -568,6 +750,7 @@ export function buildFeedToday(
         coachNote: lecture.coachNote || null,
         audioUrl: `${baseUrl}/feed/${st.secret}/audio/${lecture.audioFile || `${date}.mp3`}`,
         audioRestoring: false,
+        ...(regenerating ? { regenerating: true } : {}),
       };
     }
     const restoring =
@@ -582,6 +765,8 @@ export function buildFeedToday(
         coachNote: lecture.coachNote || null,
         audioUrl: null,
         audioRestoring: true,
+        ...(regenerating ? { regenerating: true } : {}),
+        ...feedControlFields(st, date, now, lecture),
       };
     }
     return {
@@ -593,12 +778,22 @@ export function buildFeedToday(
       audioUrl: null,
       audioRestoring: false,
       error: lecture.error || LECTURE_AUDIO_MISSING,
+      ...(regenerating ? { regenerating: true } : {}),
+      ...feedControlFields(st, date, now, lecture),
     };
   }
   if (beforeStart) {
     return { ...base, status: 'waiting', startsAt: `${date}T05:00:00+09:00` };
   }
-  return { ...base, ...(lecture.error && lecture.error !== 'NOTHING_TO_TEACH' ? { error: lecture.error } : {}) };
+  if (lecture.error === 'NOTHING_TO_TEACH') {
+    return base;
+  }
+  return {
+    ...base,
+    status: 'failed',
+    error: lecture.error || 'GENERATION_FAILED',
+    ...feedControlFields(st, date, now, lecture),
+  };
 }
 
 /** Read-only diagnostic summary for GET /feed/:secret/today/diag.json (no secrets, ids, or text). */
@@ -648,12 +843,9 @@ export function buildFeedDiag(
   const pendingNewCount = (st.newMistakes || []).filter((m) => !inputSet.has(m.id)).length;
 
   const audioError = lecture?.audioError ? (sanitizeAudioError(lecture.audioError) ?? null) : null;
-  const audioRetryAfter =
-    typeof lecture?.audioRetryAfter === 'string' && Number.isFinite(Date.parse(lecture.audioRetryAfter))
-      ? new Date(Date.parse(lecture.audioRetryAfter)).toISOString()
-      : null;
   const audioBackup = lecture?.audioBackup ? (sanitizeAudioBackupResult(lecture.audioBackup) ?? null) : null;
   const gen = lectureGenDiag(st.uid, date, now);
+  const ctrl = feedControlFields(st, date, now, lecture, gen);
 
   return {
     date,
@@ -676,15 +868,15 @@ export function buildFeedDiag(
     pendingNewCount,
     autoRegenerateEligible: shouldAutoRegenerate(lecture, st, now),
     audioError,
-    audioRetryAfter,
+    audioRetryAfter: ctrl.audioRetryAfter,
     audioBackup,
-    dailyGenCount: gen.dailyGenCount,
-    dailyGenCap: gen.dailyGenCap,
+    dailyGenCount: ctrl.dailyGenCount,
+    dailyGenCap: ctrl.dailyGenCap,
     ...(gen.dailyRebuildCount ? { dailyRebuildCount: gen.dailyRebuildCount } : {}),
     ...(gen.dailyCallCount ? { dailyCallCount: gen.dailyCallCount } : {}),
-    genSkipReason: gen.genSkipReason,
+    genSkipReason: ctrl.genSkipReason,
     genSkipAt: gen.genSkipAt,
-    genBlockedUntil: gen.genBlockedUntil,
+    genBlockedUntil: ctrl.genBlockedUntil,
     genLeaseMode: gen.genLeaseMode,
   };
 }
@@ -706,6 +898,8 @@ export function renderFeedHtml(f: FeedToday): string {
       ? '생성 중'
       : f.status === 'waiting'
       ? '05:00 이후 준비'
+      : f.status === 'failed'
+      ? '생성 실패 — 자동 재시도 대기 중'
       : '오늘은 강의 없음';
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>원콜 오늘 아침 강의</title>
