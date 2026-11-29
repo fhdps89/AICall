@@ -27,7 +27,9 @@ import {
   lectureInputIdSet,
   markLectureDelivered,
   peekLectureGenGate,
-  previousLectureInputNewIds,
+  previousLectureInputLocal,
+  previousLectureInputOf,
+  PREVIOUS_LECTURE_LOOKBACK_DAYS,
   LECTURE_AUDIO_MISSING,
 } from './lecture.ts';
 import type { LectureMistakeInput, LectureState, LectureSynthesizeFn } from './lecture.ts';
@@ -573,21 +575,127 @@ export function feedOnFailed(st: FeedSyncState) {
   };
 }
 
-function filterFreshNewMistakes(
-  uid: string,
-  date: string | undefined,
-  newMistakes: LectureMistakeInput[] | undefined
+/**
+ * What the previous lecture used (PR-14). A new mistake counts only when it was made after the input of the previous
+ * lecture: a feed sync can be days old (the app syncs after a call), and a cold-start server has no local lecture
+ * files, so "not in the previous ids" alone lets a stale sync start a lecture on a day without a call.
+ */
+export interface PreviousLectureInputs {
+  /** Ids the previous lecture(s) already used. */
+  ids: string[];
+  /** Cut for length and never taught (LG-11): candidates again, but only next to a really new mistake. */
+  carryIds: string[];
+  /** ISO time the previous lecture's input reached (inputLatestCreatedAt, else createdAt); null = no previous lecture found. */
+  inputAt: string | null;
+}
+
+/** The cut-off for a feed whose previous lecture cannot be found: the start of yesterday (KST). */
+function fallbackInputCutoffMs(date: string): number {
+  return Date.parse(`${shiftKstDate(date, -1)}T00:00:00+09:00`);
+}
+
+/**
+ * New mistakes a lecture of `date` may teach: not used by the previous lecture, and created after its input time
+ * (or, with no previous lecture, since yesterday 00:00 KST). A mistake without a valid createdAt is never new.
+ * Cut-but-never-taught ids of the previous lecture (LG-11) come along only when something really new exists.
+ */
+export function selectNewMistakes(
+  newMistakes: LectureMistakeInput[] | undefined,
+  date: string,
+  prev: PreviousLectureInputs
 ): LectureMistakeInput[] {
   const list = newMistakes || [];
-  if (!date || list.length === 0) return list;
-  const prevNewIds = previousLectureInputNewIds(uid, date);
-  return prevNewIds.size > 0 ? list.filter((m) => !prevNewIds.has(m.id)) : list;
+  if (list.length === 0) return [];
+  const inputMs = prev.inputAt ? Date.parse(prev.inputAt) : NaN;
+  const cutoffMs = Number.isFinite(inputMs) ? inputMs : fallbackInputCutoffMs(date);
+  const used = new Set(prev.ids);
+  const isNew = (m: LectureMistakeInput): boolean => {
+    if (used.has(m.id)) return false;
+    const ms = typeof m.createdAt === 'string' ? Date.parse(m.createdAt) : NaN;
+    return Number.isFinite(ms) && ms > cutoffMs;
+  };
+  if (!list.some(isNew)) return [];
+  const carry = new Set(prev.carryIds);
+  return list.filter((m) => isNew(m) || (carry.has(m.id) && !used.has(m.id)));
+}
+
+/** Previous-lecture inputs of the local disk only (empty on a fresh server). */
+export function localPreviousLectureInputs(uid: string, date: string): PreviousLectureInputs {
+  const prev = previousLectureInputLocal(uid, date);
+  return { ids: prev?.ids ?? [], carryIds: prev?.carryIds ?? [], inputAt: prev?.inputAt ?? null };
+}
+
+export interface LoadPreviousInputsDeps {
+  loadBackup?: (secret: string, date: string) => Promise<LectureState | null>;
+  now?: number;
+}
+
+const PREVIOUS_INPUTS_TTL_MS = 60 * 60_000;
+const previousInputsCache = new Map<string, { at: number; value: Promise<PreviousLectureInputs> }>();
+
+/** Test hook: forget the cached previous-lecture inputs. */
+export function clearPreviousInputsCache(): void {
+  previousInputsCache.clear();
+}
+
+async function readPreviousLectureInputs(
+  st: FeedSyncState,
+  date: string,
+  loadBackup: (secret: string, date: string) => Promise<LectureState | null>
+): Promise<PreviousLectureInputs> {
+  // The Firestore days backup is the source of truth: a restart or a redeploy empties the local disk.
+  let found: ReturnType<typeof previousLectureInputOf> | null = null;
+  for (let i = 1; i <= PREVIOUS_LECTURE_LOOKBACK_DAYS && !found; i += 1) {
+    const day = shiftKstDate(date, -i);
+    const backup = await loadBackup(st.secret, day); // a read error rejects: the caller does not start (fail-closed)
+    const usable =
+      backup &&
+      backup.uid === st.uid &&
+      backup.date === day &&
+      (backup.status === 'ready' || (Array.isArray(backup.script) && backup.script.length > 0));
+    if (usable) found = previousLectureInputOf(backup, day);
+  }
+  const local = previousLectureInputLocal(st.uid, date);
+  const ids = new Set([...(found?.ids ?? []), ...(local?.ids ?? [])]);
+  const carry = new Set([...(found?.carryIds ?? []), ...(local?.carryIds ?? [])]);
+  for (const id of ids) carry.delete(id);
+  // The later input time wins: a mistake is new only if it came after everything a previous lecture already saw.
+  const times = [found?.inputAt, local?.inputAt].filter((t): t is string => Boolean(t)).map((t) => Date.parse(t));
+  const inputAt = times.length > 0 ? new Date(Math.max(...times)).toISOString() : null;
+  return { ids: [...ids], carryIds: [...carry], inputAt };
+}
+
+/**
+ * The previous lecture's inputs for a start / auto-regeneration decision (PR-14), read from the Firestore days
+ * backup (plus the local disk when it has them). Cached per secret and date, successes only; concurrent callers share
+ * one read. Rejects when the backup cannot be read: the caller then starts nothing for that request.
+ */
+export function loadPreviousLectureInputs(
+  st: FeedSyncState,
+  date: string,
+  deps: LoadPreviousInputsDeps = {}
+): Promise<PreviousLectureInputs> {
+  const now = deps.now ?? Date.now();
+  const key = `${st.secret}:${date}`;
+  const hit = previousInputsCache.get(key);
+  if (hit && now - hit.at < PREVIOUS_INPUTS_TTL_MS) return hit.value;
+  for (const k of previousInputsCache.keys()) {
+    if (!k.endsWith(`:${date}`)) previousInputsCache.delete(k); // another day's entries are dead
+  }
+  const value = readPreviousLectureInputs(st, date, deps.loadBackup ?? loadLectureBackup);
+  const entry = { at: now, value };
+  previousInputsCache.set(key, entry);
+  value.catch(() => {
+    if (previousInputsCache.get(key) === entry) previousInputsCache.delete(key);
+  });
+  return value;
 }
 
 export function shouldAutoRegenerate(
   lecture: LectureState | null,
   st: FeedSyncState,
-  now = Date.now()
+  now = Date.now(),
+  previous?: PreviousLectureInputs
 ): boolean {
   if (isBeforeFeedStartKst(now)) return false;
   if (isAfterFeedDeliveryCutoffKst(now)) return false;
@@ -598,7 +706,11 @@ export function shouldAutoRegenerate(
   const createdMs = Date.parse(lecture.createdAt || '');
   if (!Number.isFinite(syncedMs) || !Number.isFinite(createdMs) || syncedMs <= createdMs) return false;
   const inputs = lectureInputIdSet(lecture);
-  const freshNew = filterFreshNewMistakes(st.uid, lecture.date, st.newMistakes);
+  const freshNew = selectNewMistakes(
+    st.newMistakes,
+    lecture.date,
+    previous ?? localPreviousLectureInputs(st.uid, lecture.date)
+  );
   const novel = freshNew.filter((m) => !inputs.has(m.id));
   return novel.length > 0;
 }
@@ -612,6 +724,8 @@ export function maybeAutoRegenerateToday(
     startJob?: typeof startLectureJob;
     genRemote?: GenRemote | null;
     segStore?: LectureSegStore | null;
+    /** Previous lecture's inputs (loadPreviousLectureInputs); the local disk's when omitted. */
+    previousInputs?: PreviousLectureInputs;
   } = {}
 ): boolean {
   if (!ai) return false;
@@ -620,8 +734,9 @@ export function maybeAutoRegenerateToday(
   if (!lecture || lecture.status === 'generating' || lectureRebuildInFlight(st.uid, date)) return false;
   // A regeneration in its pending slot leaves the ready lecture on disk, so the status alone cannot tell.
   if (lectureRegenerating(st.uid, date)) return false;
-  if (!shouldAutoRegenerate(lecture, st, now)) return false;
-  const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
+  const previous = opts.previousInputs ?? localPreviousLectureInputs(st.uid, date);
+  if (!shouldAutoRegenerate(lecture, st, now, previous)) return false;
+  const freshNew = selectNewMistakes(st.newMistakes, date, previous);
   if (freshNew.length === 0) return false;
   const startJob = opts.startJob || startLectureJob;
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
@@ -869,6 +984,11 @@ function feedControlFields(
 export interface BuildFeedTodayOpts {
   date?: string;
   skipStart?: boolean;
+  /**
+   * The previous lecture's inputs (loadPreviousLectureInputs, awaited by the route: this function is synchronous).
+   * Omitted = the local disk's only, which a cold-start server does not have; the routes always pass it.
+   */
+  previousInputs?: PreviousLectureInputs;
   startJob?: typeof startLectureJob;
   genRemote?: GenRemote | null;
   segStore?: LectureSegStore | null;
@@ -901,9 +1021,10 @@ export function buildFeedToday(
   const beforeStart = isBeforeFeedStartKst(now);
 
   if (!opts.skipStart && !beforeStart && (!lecture || failedLongAgo || interrupted) && ai) {
-    const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
-    const hasCandidates = freshNew.length + st.reviewMistakes.length > 0;
-    if (hasCandidates) {
+    const previous = opts.previousInputs ?? localPreviousLectureInputs(st.uid, date);
+    const freshNew = selectNewMistakes(st.newMistakes, date, previous);
+    // No new mistake = no call since the last lecture: review items alone never start a lecture (PR-14).
+    if (freshNew.length > 0) {
       lecture = startJob(ai, st.uid, date, freshNew, st.reviewMistakes, {
         onReady: feedOnReady(st),
         onFailed: feedOnFailed(st),
@@ -917,6 +1038,7 @@ export function buildFeedToday(
     const regen = maybeAutoRegenerateToday(ai, st, date, {
       now,
       genRemote,
+      previousInputs: opts.previousInputs,
       startJob: (...args) => {
         regenState = startJob(...args);
         return regenState;

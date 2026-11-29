@@ -79,7 +79,7 @@ function sampleFeedState(uid: string, secret = 's'.repeat(48)): FeedSyncState {
     uid,
     secret,
     quizCount: 2,
-    newMistakes: [{ id: 'm1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: '과거시제' }],
+    newMistakes: [{ id: 'm1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday', reason: '과거시제', createdAt: '2026-11-21T10:00:00.000Z' }],
     reviewMistakes: [],
     syncedAt: new Date().toISOString(),
   };

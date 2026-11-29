@@ -1302,7 +1302,7 @@ test('LG-11: items cut for length are recorded in droppedIds and are NOT exclude
     assert.deepEqual([...prev].sort(), ['m1', 'm2']);
 
     let candidates: string[] = [];
-    buildFeedToday(ai, stFor(uid, [...inputs, { id: 'm4', myPhrase: 'new one', naturalPhrase: 'a new one' }]), 'https://example.test', {
+    buildFeedToday(ai, stFor(uid, [...inputs, { id: 'm4', myPhrase: 'new one', naturalPhrase: 'a new one', createdAt: '2026-11-25T12:00:00.000Z' }]), 'https://example.test', {
       date: nextDate,
       now: Date.parse(`${nextDate}T01:00:00.000Z`),
       genRemote: null,
