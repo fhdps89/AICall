@@ -178,3 +178,31 @@ test('firestore.rules: seg/{sid} accepts only the fields and slot ids the store 
   const daysEnd = rules.indexOf('\n      }\n', rules.indexOf('match /audio/{n}', days) + 1);
   assert.ok(i > daysEnd, 'seg rule is outside the days block');
 });
+
+test('store: 3 probe errors (5xx) in a row switch the store off; an aborted job never does', async () => {
+  const bad = (async () => new Response('x', { status: 503 })) as unknown as typeof fetch;
+  let t = NOW;
+  const store = createFeedSegStore(SECRET, { fetchFn: bad, now: () => t })!;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'segstore-'));
+  try {
+    const wants = [0, 1, 2, 3, 4, 5].map((slot) => ({ slot, segKey: String(slot), textHash: 'b'.repeat(16) }));
+    const fileFor = (w: { segKey: string; textHash: string }) => `${w.segKey}-${w.textHash}.pcm`;
+    const ac = new AbortController();
+    ac.abort();
+    assert.equal(await store.prefetch('2026-11-29', 'a'.repeat(24), wants, dir, fileFor, ac.signal), 0);
+    // the aborted run must not have counted as probe errors: two more errors are still tolerated
+    let gets = 0;
+    const counting = (async () => { gets += 1; return new Response('x', { status: 503 }); }) as unknown as typeof fetch;
+    const s2 = createFeedSegStore(SECRET, { fetchFn: counting, now: () => t })!;
+    await s2.prefetch('2026-11-29', 'a'.repeat(24), wants, dir, fileFor);
+    assert.ok(gets >= 3 && gets < 6, `stopped after the third error: ${gets} probes`);
+    const before = gets;
+    await s2.prefetch('2026-11-29', 'a'.repeat(24), wants, dir, fileFor);
+    assert.equal(gets, before, 'off for 30 minutes: no more requests');
+    t += 31 * 60_000;
+    await s2.prefetch('2026-11-29', 'a'.repeat(24), wants, dir, fileFor);
+    assert.ok(gets > before, 'back on after 30 minutes');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

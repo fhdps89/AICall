@@ -2211,7 +2211,9 @@ async function renderAndSaveAudio(
       if (!ctx?.billable) return;
       const code = classifyLectureAudioError(err, { stage: 'tts' }).code;
       if (code === 'STEP_TIMEOUT' || code === 'NO_AUDIO') {
-        ctx.billable.calls += Math.max(1, Math.min(4, Number((err as any)?.attempts) || 1));
+        const n = (err as any)?.attempts;
+        // attempts === 0: the job budget ran out before any request was sent, nothing was billed.
+        ctx.billable.calls += typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(4, Math.trunc(n))) : 1;
       }
     },
     onHit: (segKey) => {

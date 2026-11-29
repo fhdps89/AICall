@@ -53,7 +53,7 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['data', 'n', 'updatedAt'])
           && request.resource.data.data is string && request.resource.data.data.size() <= 800000
           && request.resource.data.n is int && request.resource.data.n >= 1 && request.resource.data.n <= 8
-          && request.resource.data.updatedAt is string;
+          && request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40;
         allow delete: if isSingleAllowedUser(get(/databases/$(database)/documents/feeds/$(feedId)).data.uid);
       }
     }

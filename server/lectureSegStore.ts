@@ -249,6 +249,7 @@ export function createFeedSegStore(
     signal?: AbortSignal
   ): Promise<boolean> {
     const probe = await probeSlot(date, w.slot, signal);
+    if (signal?.aborted) return false; // a cancelled job is not a Firestore problem
     if (probe !== 'error') probeErrors = 0;
     if (probe === 'error') {
       // 5xx / timeouts: a few in a row mean Firestore is struggling; stop spending the job budget on it.
