@@ -78,6 +78,9 @@ export function encryptSegment(secret: string, header: SegHeader, pcm: Buffer): 
   return Buffer.concat([MAGIC, iv, ct, cipher.getAuthTag()]);
 }
 
+/** Sample rate of the on-disk segment cache (lecture.ts RATE). */
+const SEG_CACHE_RATE = 24000;
+
 export function decryptSegment(
   secret: string,
   expect: { date: string; fp: string; segKey: string; textHash: string },
@@ -217,7 +220,8 @@ export function createFeedSegStore(
     }
     const blob = Buffer.concat(datas.map((d) => Buffer.from(d, 'base64')));
     const dec = decryptSegment(secret, { date, fp, segKey: w.segKey, textHash: w.textHash }, blob);
-    if (!dec) return false;
+    // The segment cache holds 24 kHz PCM only; a blob written at any other rate is a miss.
+    if (!dec || dec.rate !== SEG_CACHE_RATE) return false;
     const file = path.join(destDir, fileFor(w));
     const tmp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {

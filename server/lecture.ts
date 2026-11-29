@@ -2184,7 +2184,7 @@ async function renderAndSaveAudio(
       const first = !seenSynth.has(unit);
       seenSynth.add(unit);
       return synth(ai, state.ttsEngine, text, two, ctx?.signal, {
-        flex: (ctx?.useFlex ?? true) && first,
+        flex: (ctx?.useFlex ?? true) && first && !inRetryPass,
         ...(ctx?.deadlineAt !== undefined ? { deadlineAt: ctx.deadlineAt } : {}),
         ...(inRetryPass ? { maxAttempts: 1 } : {}),
       });
