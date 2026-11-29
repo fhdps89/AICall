@@ -362,7 +362,19 @@ export function readLectureState(uid: string, date: string, now = Date.now()): L
 
 function writeLectureState(state: LectureState): void {
   state.updatedAt = new Date().toISOString();
-  fs.writeFileSync(path.join(userDir(state.uid), `${safeDate(state.date)}.json`), JSON.stringify(state, null, 2));
+  const target = path.join(userDir(state.uid), `${safeDate(state.date)}.json`);
+  const tmp = `${target}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 export function lectureAudioPath(uid: string, date: string): string | null {

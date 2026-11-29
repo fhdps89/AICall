@@ -2,18 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
 import path from 'path';
-import { DATA_DIR } from '../server/lecture.ts';
+import { DATA_DIR, installBackupLectureWithoutAudio, readLectureState, type LectureState } from '../server/lecture.ts';
 import {
   FEED_BACKUP_RECHECK_MS,
+  FeedBackupUnavailableError,
   feedForSecret,
+  loadFeedForRoute,
   loadFeedForSecret,
   resetFeedBackupCheckCache,
   writeFeedSync,
 } from '../server/feed.ts';
 import {
+  FEED_FETCH_TIMEOUT_MS,
   feedDocId,
   saveFeedBackup,
   deleteFeedBackup,
+  loadFeedBackup,
   decryptFeed,
   saveLectureBackup,
   loadLectureBackup,
@@ -23,8 +27,8 @@ import {
   renewLectureGenLease,
   createFeedGenRemote,
 } from '../server/feedStore.ts';
-import type { LectureState } from '../server/lecture.ts';
-import { getUserSuppliedKey } from '../server/userKey.ts';
+import { ensureUserGeminiKey, getUserSuppliedKey } from '../server/userKey.ts';
+import { verifyFirebaseIdToken } from '../server/auth.ts';
 
 const FEED_FILE = path.join(DATA_DIR, 'feed.json');
 
@@ -645,6 +649,263 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
     assert.equal(createFeedGenRemote(secret), null);
     if (prevLeaseEnv === undefined) delete process.env.LECTURE_GEN_LEASE;
     else process.env.LECTURE_GEN_LEASE = prevLeaseEnv;
+  } finally {
+    (globalThis as any).fetch = realFetch;
+  }
+});
+
+test('loadFeedForSecret & loadFeedForRoute: backup error throws FeedBackupUnavailableError (503), missing returns null (404)', async () => {
+  await withFeedTestEnv(async () => {
+    fs.rmSync(FEED_FILE, { force: true });
+    const secret = 'p'.repeat(48);
+
+    // 1. Local missing + backup throws -> FeedBackupUnavailableError (and no secret in warn log)
+    const origWarn = console.warn;
+    const warns: string[] = [];
+    console.warn = (...args: any[]) => {
+      warns.push(args.map((a) => String(a)).join(' '));
+    };
+    try {
+      await assert.rejects(
+        () =>
+          loadFeedForSecret(secret, {
+            loadBackup: async () => {
+              throw new Error(`Firestore 503 for ${secret}`);
+            },
+          }),
+        (err: any) => err instanceof FeedBackupUnavailableError && err.name === 'FeedBackupUnavailableError'
+      );
+      assert.ok(warns.some((w) => w.includes('Error')));
+      assert.equal(warns.some((w) => w.includes(secret)), false);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // 2. Local missing + backup null -> null
+    const notFound = await loadFeedForSecret(secret, { loadBackup: async () => null });
+    assert.equal(notFound, null);
+
+    // 3. Route helper: 503 + Retry-After: 30 + Cache-Control: no-store + BACKUP_UNAVAILABLE
+    const makeRes = () => {
+      const headers: Record<string, string> = {};
+      let statusCode: number | null = null;
+      let jsonBody: unknown = undefined;
+      let sendBody: unknown = undefined;
+      const res = {
+        set(k: string, v: string) {
+          headers[k.toLowerCase()] = v;
+          return this;
+        },
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(body: unknown) {
+          jsonBody = body;
+          return this;
+        },
+        send(body: unknown) {
+          sendBody = body;
+          return this;
+        },
+      };
+      return { res, getResult: () => ({ headers, statusCode, jsonBody, sendBody }) };
+    };
+
+    const r503 = makeRes();
+    const out503 = await loadFeedForRoute(secret, r503.res, {
+      loadBackup: async () => {
+        throw new Error('network down');
+      },
+    });
+    assert.equal(out503, null);
+    assert.equal(r503.getResult().statusCode, 503);
+    assert.equal(r503.getResult().headers['retry-after'], '30');
+    assert.equal(r503.getResult().headers['cache-control'], 'no-store');
+    assert.deepEqual(r503.getResult().jsonBody, { error: 'BACKUP_UNAVAILABLE' });
+
+    // 4. Route helper: missing -> 404 Not found
+    const r404 = makeRes();
+    const out404 = await loadFeedForRoute(secret, r404.res, { loadBackup: async () => null });
+    assert.equal(out404, null);
+    assert.equal(r404.getResult().statusCode, 404);
+    assert.equal(r404.getResult().sendBody, 'Not found');
+
+    // 5. Route helper: success -> returns state without writing response
+    const validState = {
+      uid: 'u_route',
+      secret,
+      quizCount: 1,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T00:00:00.000Z',
+    };
+    const rOk = makeRes();
+    const outOk = await loadFeedForRoute(secret, rOk.res, {
+      loadFeed: async () => validState,
+    });
+    assert.deepEqual(outOk, validState);
+    assert.equal(rOk.getResult().statusCode, null);
+  });
+});
+
+test('atomic writes: writeFeedSync and writeLectureState leave no tmp files, keep mode 0o600, and clean tmp on renameSync failure', () => {
+  const uid = `test_atomic_${process.pid}`;
+  const date = '2026-11-29';
+  const lectureDir = path.join(DATA_DIR, 'lectures', uid);
+  const savedFeed = fs.existsSync(FEED_FILE) ? fs.readFileSync(FEED_FILE) : null;
+  const origRename = fs.renameSync;
+
+  try {
+    // 1. writeFeedSync atomic + mode 0o600
+    const secret = 'q'.repeat(48);
+    const st1 = {
+      uid,
+      secret,
+      quizCount: 3,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T01:00:00.000Z',
+    };
+    writeFeedSync(st1);
+    assert.equal(fs.statSync(FEED_FILE).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(FEED_FILE, 'utf-8')), st1);
+    assert.deepEqual(
+      fs.readdirSync(DATA_DIR).filter((f) => f.startsWith('feed.json.') && f.endsWith('.tmp')),
+      []
+    );
+
+    // 2. writeFeedSync renameSync failure cleans tmp and preserves original feed.json
+    (fs as any).renameSync = () => {
+      throw new Error('simulated EIO on rename');
+    };
+    assert.throws(
+      () => writeFeedSync({ ...st1, quizCount: 99 }),
+      /simulated EIO/
+    );
+    (fs as any).renameSync = origRename;
+    assert.equal(JSON.parse(fs.readFileSync(FEED_FILE, 'utf-8')).quizCount, 3);
+    assert.deepEqual(
+      fs.readdirSync(DATA_DIR).filter((f) => f.startsWith('feed.json.') && f.endsWith('.tmp')),
+      []
+    );
+
+    // 3. writeLectureState atomic via installBackupLectureWithoutAudio
+    const baseLecture: LectureState = {
+      uid,
+      date,
+      status: 'ready',
+      title: '원자 쓰기 테스트',
+      script: [
+        {
+          mistakeId: 'm1',
+          kind: 'new',
+          myPhrase: 'a',
+          naturalPhrase: 'b',
+          explanation: 'c',
+          dialogue: [],
+          meaningKo: 'd',
+          answerEnglish: 'b',
+        },
+      ],
+      newMistakeIds: ['m1'],
+      reviewMistakeIds: [],
+      ttsEngine: 'gemini',
+      createdAt: '2026-11-29T00:00:00.000Z',
+      updatedAt: '2026-11-29T00:00:00.000Z',
+    };
+    const installed = installBackupLectureWithoutAudio(uid, date, baseLecture, { origin: 'backup' });
+    assert.ok(installed);
+    assert.equal(readLectureState(uid, date)?.title, '원자 쓰기 테스트');
+    assert.deepEqual(
+      fs.readdirSync(lectureDir).filter((f) => f.endsWith('.tmp')),
+      []
+    );
+
+    // 4. writeLectureState renameSync failure cleans tmp and preserves existing lecture JSON
+    (fs as any).renameSync = () => {
+      throw new Error('simulated lecture rename EIO');
+    };
+    assert.throws(
+      () =>
+        installBackupLectureWithoutAudio(
+          uid,
+          date,
+          { ...baseLecture, title: '깨질 뻔한 제목' },
+          { origin: 'local' }
+        ),
+      /simulated lecture rename EIO/
+    );
+    (fs as any).renameSync = origRename;
+    assert.equal(readLectureState(uid, date)?.title, '원자 쓰기 테스트');
+    assert.deepEqual(
+      fs.readdirSync(lectureDir).filter((f) => f.endsWith('.tmp')),
+      []
+    );
+  } finally {
+    (fs as any).renameSync = origRename;
+    if (savedFeed) fs.writeFileSync(FEED_FILE, savedFeed, { mode: 0o600 });
+    else fs.rmSync(FEED_FILE, { force: true });
+    fs.rmSync(lectureDir, { recursive: true, force: true });
+  }
+});
+
+test('fetch timeouts: AbortSignal is passed by feedStore, userKey, and auth fetches', async () => {
+  assert.equal(FEED_FETCH_TIMEOUT_MS, 5000);
+  const realFetch = globalThis.fetch;
+  const seenSignals: Array<{ label: string; hasSignal: boolean }> = [];
+  let currentLabel = '';
+
+  (globalThis as any).fetch = async (_url: string, init: any = {}) => {
+    seenSignals.push({
+      label: currentLabel,
+      hasSignal: init?.signal instanceof AbortSignal,
+    });
+    if (currentLabel === 'auth.getKeys' || currentLabel === 'userKey.fetchKey') {
+      throw new Error('mock abort/network check');
+    }
+    return { ok: true, status: 404 };
+  };
+
+  try {
+    const secret = 't'.repeat(48);
+    const state = {
+      uid: 'u_timeout',
+      secret,
+      quizCount: 1,
+      newMistakes: [],
+      reviewMistakes: [],
+      syncedAt: '2026-11-29T00:00:00.000Z',
+    };
+
+    currentLabel = 'saveFeedBackup';
+    await saveFeedBackup('tok', { state }).catch(() => {});
+
+    currentLabel = 'deleteFeedBackup';
+    await deleteFeedBackup('tok', secret);
+
+    currentLabel = 'loadLectureBackup';
+    await loadLectureBackup(secret, '2026-11-29');
+
+    currentLabel = 'loadFeedBackup';
+    await loadFeedBackup(secret);
+
+    currentLabel = 'userKey.fetchKey';
+    await ensureUserGeminiKey('tok', 'uid_timeout_test', true);
+
+    currentLabel = 'auth.getKeys';
+    const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const fakeJwt = `${b64({ alg: 'RS256', kid: 'k1' })}.${b64({ sub: 'u1' })}.sig`;
+    await assert.rejects(() => verifyFirebaseIdToken(fakeJwt), /mock abort/);
+
+    assert.deepEqual(seenSignals, [
+      { label: 'saveFeedBackup', hasSignal: true },
+      { label: 'deleteFeedBackup', hasSignal: true },
+      { label: 'loadLectureBackup', hasSignal: true },
+      { label: 'loadFeedBackup', hasSignal: true },
+      { label: 'userKey.fetchKey', hasSignal: true },
+      { label: 'auth.getKeys', hasSignal: true },
+    ]);
   } finally {
     (globalThis as any).fetch = realFetch;
   }
