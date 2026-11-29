@@ -157,6 +157,21 @@ export async function feedForUidRestoring(
   }
 }
 
+/**
+ * True when feed.json already holds a different secret of the same uid that was synced after this backup:
+ * the backup belongs to a secret that was rotated away (its delete may have failed), so it must not restore
+ * state or the user's key over the newer one (DL-04).
+ */
+export function isSupersededByLocalFeed(backupState: FeedSyncState): boolean {
+  const cur = readFeed();
+  if (!cur || cur.uid !== backupState.uid) return false;
+  if (typeof cur.secret !== 'string' || typeof backupState.secret !== 'string') return false;
+  if (safeEqual(cur.secret, backupState.secret)) return false;
+  const curMs = Date.parse(cur.syncedAt || '');
+  const backupMs = Date.parse(backupState.syncedAt || '');
+  return Number.isFinite(curMs) && (!Number.isFinite(backupMs) || curMs > backupMs);
+}
+
 export const FEED_BACKUP_RECHECK_MS = 5 * 60 * 1000;
 const feedBackupLastCheck = new Map<string, number>();
 
@@ -202,6 +217,10 @@ export async function loadFeedForSecret(
       throw new FeedBackupUnavailableError();
     }
     if (!backup) return null;
+    if (isSupersededByLocalFeed(backup.state)) {
+      console.warn('[feed] refused restore of a replaced feed secret (a newer one is synced)');
+      return null;
+    }
     writeFeedSync(backup.state);
     if (backup.apiKey) setUserKey(backup.state.uid, backup.apiKey);
     console.log('[feed] restored feed state from Firestore backup');

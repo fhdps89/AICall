@@ -13,6 +13,11 @@
  * The user's Gemini key from Settings rides along inside the ciphertext (user's choice,
  * 2026-10-19), so a fresh server can make the morning lecture before anyone signs in.
  * Whoever holds the feed secret can therefore recover that key.
+ *
+ * FEED_BACKUP_PEPPER (server-only env, optional): when set, the key also mixes in the pepper, so the
+ * feed secret alone no longer opens the ciphertext (CL-12). Reads try the pepper key first and then the
+ * legacy key once, so ciphertext written before the pepper existed still opens (no downtime); new writes
+ * always use the pepper key, and the next /api/feed/sync re-encrypts the feed document. Unset = unchanged.
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -61,8 +66,26 @@ function gcCacheKey(secret: string, date: string): string {
   return `${feedDocId(secret)}:${date}`;
 }
 
-export function feedCipherKey(secret: string): Buffer {
+function feedBackupPepper(): string {
+  return (process.env.FEED_BACKUP_PEPPER || '').trim();
+}
+
+/** Key derived from the feed secret alone: what every backup written before FEED_BACKUP_PEPPER used. */
+export function legacyFeedCipherKey(secret: string): Buffer {
   return sha256(`aicall-feed-key:${secret}`);
+}
+
+/** Key for new writes: pepper-mixed when FEED_BACKUP_PEPPER is set, otherwise the legacy key. */
+export function feedCipherKey(secret: string): Buffer {
+  const pepper = feedBackupPepper();
+  return pepper ? sha256(`aicall-feed-key:${secret}:${pepper}`) : legacyFeedCipherKey(secret);
+}
+
+/** Keys to try when reading, in order: the current key, then (only with a pepper set) the legacy key. */
+export function feedCipherKeys(secret: string): Buffer[] {
+  const keys = [feedCipherKey(secret)];
+  if (feedBackupPepper()) keys.push(legacyFeedCipherKey(secret));
+  return keys;
 }
 
 function encryptJson<T>(secret: string, payload: T): { iv: string; data: string } {
@@ -74,10 +97,18 @@ function encryptJson<T>(secret: string, payload: T): { iv: string; data: string 
 
 function decryptJson<T>(secret: string, iv: string, data: string): T {
   const raw = Buffer.from(data, 'base64');
-  const d = crypto.createDecipheriv('aes-256-gcm', feedCipherKey(secret), Buffer.from(iv, 'base64'));
-  d.setAuthTag(raw.subarray(raw.length - 16));
-  const json = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString('utf8');
-  return JSON.parse(json) as T;
+  let lastErr: unknown = new Error('decrypt failed');
+  for (const key of feedCipherKeys(secret)) {
+    try {
+      const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64'));
+      d.setAuthTag(raw.subarray(raw.length - 16));
+      const json = Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString('utf8');
+      return JSON.parse(json) as T;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 export function encryptFeed(secret: string, backup: FeedBackup): { iv: string; data: string } {
@@ -808,6 +839,44 @@ export async function deleteFeedBackup(idToken: string, secret: string): Promise
     signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS),
   });
   if (!res.ok && res.status !== 404) throw new Error(`Firestore ${res.status}`);
+}
+
+export interface BackupRetireResult {
+  /** The new secret's backup document was written. */
+  backedUp: boolean;
+  /**
+   * The previous secret's backup is gone (deleted, or already absent), or there was nothing to retire.
+   * Only this lets the client move users/{uid}.feedSecret to the new secret (DL-04, X-13).
+   */
+  deletedPrevious: boolean;
+}
+
+/**
+ * Two-step secret rotation on the server: write the new secret's backup first, and only then delete the old
+ * one, so a failure never leaves the user with no backup. Never throws; failures only show in the result.
+ */
+export async function backupAndRetirePrevious(
+  idToken: string,
+  backup: FeedBackup,
+  previousSecret: string | undefined,
+  deps: {
+    save?: (idToken: string, backup: FeedBackup) => Promise<void>;
+    remove?: (idToken: string, secret: string) => Promise<void>;
+  } = {}
+): Promise<BackupRetireResult> {
+  const hasPrevious = !!previousSecret && previousSecret !== backup.state.secret;
+  const result: BackupRetireResult = { backedUp: false, deletedPrevious: !hasPrevious };
+  try {
+    await (deps.save || saveFeedBackup)(idToken, backup);
+    result.backedUp = true;
+    if (hasPrevious) {
+      await (deps.remove || deleteFeedBackup)(idToken, previousSecret!);
+      result.deletedPrevious = true;
+    }
+  } catch (err: any) {
+    console.warn('[feed] Firestore backup failed:', String(err?.name || 'Error'));
+  }
+  return result;
 }
 
 /** Read the backup with no login (the feed URL has only the secret). */

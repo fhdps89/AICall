@@ -32,6 +32,7 @@ import {
   type PocTextVariantSource,
 } from "../settings/callEngineSetting";
 import { auth } from "../firebase/config";
+import { fetchWsTicket } from "../api/wsTicket";
 import { LIVE_STATUS_TEXT } from "./liveStatusText";
 import { CALL_KICKOFF_PROMPT } from "./geminiLiveProvider";
 import {
@@ -275,26 +276,31 @@ export class CascadePocProvider implements PocCapableProvider {
   /** Opens the cascade socket and resolves on the server's "ready", rejects otherwise. */
   private async openSocket(gen: number, timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
+    // One-time ticket per connection (CL-11); the old ?token= only when no ticket could be had (transition).
+    const ticket = await fetchWsTicket({ timeoutMs: Math.min(5000, Math.max(0, deadline - Date.now())) });
     let idToken = "";
     let tokenTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      // The token refresh counts against the same budget, so a stuck refresh still falls back in time.
-      idToken =
-        (await Promise.race([
-          auth.currentUser?.getIdToken() ?? Promise.resolve(""),
-          new Promise<string>((_, reject) => {
-            tokenTimer = setTimeout(() => reject(cascadeError("POC_CONNECT_TIMEOUT", "id token timeout")), timeoutMs);
-          }),
-        ])) || "";
-    } catch (e: any) {
-      if (e?.code === "POC_CONNECT_TIMEOUT") throw e;
-      console.warn("[poc] stage=id_token_failed", e);
-    } finally {
-      if (tokenTimer) clearTimeout(tokenTimer);
+    if (!ticket) {
+      try {
+        // The token refresh counts against the same budget, so a stuck refresh still falls back in time.
+        idToken =
+          (await Promise.race([
+            auth.currentUser?.getIdToken() ?? Promise.resolve(""),
+            new Promise<string>((_, reject) => {
+              tokenTimer = setTimeout(() => reject(cascadeError("POC_CONNECT_TIMEOUT", "id token timeout")), timeoutMs);
+            }),
+          ])) || "";
+      } catch (e: any) {
+        if (e?.code === "POC_CONNECT_TIMEOUT") throw e;
+        console.warn("[poc] stage=id_token_failed", e);
+      } finally {
+        if (tokenTimer) clearTimeout(tokenTimer);
+      }
     }
     if (gen !== this.generation || this.closing) throw cascadeError("POC_CANCELLED", "cancelled");
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}${POC_WS_PATH}?token=${encodeURIComponent(idToken)}`;
+    const authQuery = ticket ? `ticket=${encodeURIComponent(ticket)}` : `token=${encodeURIComponent(idToken)}`;
+    const url = `${protocol}//${window.location.host}${POC_WS_PATH}?${authQuery}`;
     const history = this.transcriptItems.slice(-80).map((t) => ({ role: t.role, text: t.text }));
 
     await new Promise<void>((resolve, reject) => {
