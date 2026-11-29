@@ -422,7 +422,9 @@ export async function handleFeedDelivered(
       return;
     }
     if (backup.deliveredAt) {
-      res.json({ ok: true, date, deliveredAt: backup.deliveredAt, alreadyRecorded: true });
+      const duplicateMessage = Boolean(backup.tgMessageId) && backup.tgMessageId !== tgMessageId;
+      if (duplicateMessage) console.warn('[feed] delivered reported again with a different Telegram message', date);
+      res.json({ ok: true, date, deliveredAt: backup.deliveredAt, alreadyRecorded: true, ...(duplicateMessage ? { duplicateMessage: true } : {}) });
       return;
     }
     const deliveredAt = new Date(deps.now ?? Date.now()).toISOString();
