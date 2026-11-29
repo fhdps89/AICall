@@ -7,6 +7,8 @@ import {
   DATA_DIR,
   lectureAudioPath,
   lectureRebuildInFlight,
+  lectureRegenerating,
+  lectureStatusPayload,
   readLectureState,
   startLectureAudioRebuild,
   startLectureJob,
@@ -14,10 +16,12 @@ import {
   type LectureScriptItem,
   type LectureState,
 } from '../server/lecture.ts';
-import { wavFromPcm } from '../server/lectureAudioEncode.ts';
+import { wavFromPcm, type LectureEncodeFn } from '../server/lectureAudioEncode.ts';
 import {
   FEED_DELIVERY_CUTOFF_MIN,
   buildFeedDiag,
+  buildFeedToday,
+  maybeAutoRegenerateToday,
   feedDeliveryCutoffMin,
   isAfterFeedDeliveryCutoffKst,
   shouldAutoRegenerate,
@@ -366,6 +370,239 @@ test('7) shouldAutoRegenerate enforces 07:30 KST delivery cutoff, deliveredAt lo
   } finally {
     if (prevEnv === undefined) delete process.env.FEED_DELIVERY_CUTOFF_MIN;
     else process.env.FEED_DELIVERY_CUTOFF_MIN = prevEnv;
+    cleanup(uid);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR-08: force regeneration of a ready lecture works in a pending slot (LG-09 / DL-10 / X-04)
+// ---------------------------------------------------------------------------------------------
+
+const T_READY = Date.parse('2026-11-28T20:00:00.000Z'); // 05:00 KST on 11/29
+const T_REGEN = T_READY + 10 * 60_000;
+const REGEN_DATE = '2026-11-29';
+const regenScript = (title: string) => ({ title, items: sampleScript, coachNote: '첫 문장. 둘째 문장.' });
+const silent = () => ({ data: Buffer.alloc(24000 * 2), rate: 24000 });
+const encodeAs =
+  (ext: 'wav' | 'm4a', marker: string): LectureEncodeFn =>
+  async (pcm, rate) => ({
+    ext,
+    mime: ext === 'wav' ? 'audio/wav' : 'audio/mp4',
+    buffer: ext === 'wav' ? Buffer.concat([wavFromPcm(pcm, rate), Buffer.from(marker)]) : Buffer.from(marker),
+  });
+const feedStFor = (uid: string, over: Partial<FeedSyncState> = {}): FeedSyncState => ({
+  uid,
+  secret: 'r'.repeat(48),
+  quizCount: 0,
+  newMistakes: [],
+  reviewMistakes: [],
+  syncedAt: new Date(T_REGEN).toISOString(),
+  ...over,
+});
+
+async function makeReadyLecture(uid: string, marker: string): Promise<void> {
+  let done = false;
+  startLectureJob(ai, uid, REGEN_DATE, mistakes, [], {
+    now: T_READY,
+    generateScriptFn: async () => regenScript('기존 강의'),
+    synthesizeFn: async () => silent(),
+    encodeFn: encodeAs('wav', marker),
+    onReady: () => {
+      done = true;
+    },
+  });
+  for (let i = 0; i < 300 && !done; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readLectureState(uid, REGEN_DATE, T_READY)?.status, 'ready');
+}
+
+function pendingFiles(uid: string): string[] {
+  return fs.readdirSync(path.join(DATA_DIR, 'lectures', uid)).filter((n) => n.includes('.pending.'));
+}
+
+test('8) force regeneration keeps the ready lecture, audioUrl and regenerating:true until the swap, then replaces both atomically', async () => {
+  const uid = uidFor('pending_ok');
+  try {
+    await makeReadyLecture(uid, 'OLD-AUDIO');
+    const before = readLectureState(uid, REGEN_DATE, T_READY)!;
+    const oldPath = lectureAudioPath(uid, REGEN_DATE)!;
+    assert.ok(oldPath.endsWith('.wav'));
+
+    const gate = onceLatch();
+    const midTts = onceLatch();
+    const ready = onceLatch();
+    let onFailedCalls = 0;
+    const out = startLectureJob(ai, uid, REGEN_DATE, mistakes, [], {
+      force: true,
+      now: T_REGEN,
+      generateScriptFn: async () => regenScript('새 강의'),
+      synthesizeFn: async () => {
+        midTts.resolve();
+        await gate.promise;
+        return silent();
+      },
+      encodeFn: encodeAs('m4a', 'NEW-AUDIO'),
+      onReady: () => ready.resolve(),
+      onFailed: () => {
+        onFailedCalls += 1;
+      },
+    });
+    // the caller (app) still gets the new job's own state
+    assert.equal(out.status, 'generating');
+    assert.notEqual(out.createdAt, before.createdAt);
+    await midTts.promise;
+
+    // mid-regeneration: the ready lecture and its audio are untouched
+    assert.equal(lectureRegenerating(uid, REGEN_DATE), true);
+    const mid = readLectureState(uid, REGEN_DATE, T_REGEN)!;
+    assert.equal(mid.status, 'ready');
+    assert.equal(mid.title, '기존 강의');
+    assert.equal(mid.createdAt, before.createdAt);
+    assert.equal(lectureAudioPath(uid, REGEN_DATE), oldPath);
+    assert.ok(fs.readFileSync(oldPath).includes('OLD-AUDIO'));
+
+    // feed: audioUrl is kept, regenerating is set, status stays ready
+    const feed = feedStFor(uid);
+    const today = buildFeedToday(ai, feed, 'https://feed.test', { date: REGEN_DATE, now: T_REGEN, skipStart: true });
+    assert.equal(today.status, 'ready');
+    assert.equal(today.regenerating, true);
+    assert.equal(today.audioUrl, `https://feed.test/feed/${feed.secret}/audio/${REGEN_DATE}.wav`);
+    // app status: still "generating" so the app keeps polling, with the old audio available
+    const payload = lectureStatusPayload(uid, REGEN_DATE)!;
+    assert.equal(payload.status, 'generating');
+    assert.equal(payload.regenerating, true);
+    assert.equal(payload.hasAudio, true);
+    // a second poll does not start another regeneration
+    let started = 0;
+    const regen = maybeAutoRegenerateToday(
+      ai,
+      feedStFor(uid, { newMistakes: [{ id: 'm9', myPhrase: 'a', naturalPhrase: 'b', createdAt: '2026-11-29T00:00:00Z' }] }),
+      REGEN_DATE,
+      { now: T_REGEN + 60_000, genRemote: null, segStore: null, startJob: (() => { started += 1; return out; }) as any }
+    );
+    assert.equal(regen, false);
+    assert.equal(started, 0);
+
+    gate.resolve();
+    await ready.promise;
+
+    // swapped: new lecture, new audio (other extension), old audio and pending files gone
+    assert.equal(lectureRegenerating(uid, REGEN_DATE), false);
+    const after = readLectureState(uid, REGEN_DATE, T_REGEN)!;
+    assert.equal(after.status, 'ready');
+    assert.equal(after.title, '새 강의');
+    assert.notEqual(after.createdAt, before.createdAt);
+    const newPath = lectureAudioPath(uid, REGEN_DATE)!;
+    assert.ok(newPath.endsWith(`${REGEN_DATE}.m4a`));
+    assert.equal(fs.readFileSync(newPath, 'utf8'), 'NEW-AUDIO');
+    assert.equal(fs.existsSync(oldPath), false);
+    assert.deepEqual(pendingFiles(uid), []);
+    assert.equal(onFailedCalls, 0);
+    const done = buildFeedToday(ai, feed, 'https://feed.test', { date: REGEN_DATE, now: T_REGEN, skipStart: true });
+    assert.equal(done.regenerating, undefined);
+    assert.equal(done.audioUrl, `https://feed.test/feed/${feed.secret}/audio/${REGEN_DATE}.m4a`);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('9) a failed force regeneration keeps the ready lecture and its audio, writes no failed state, skips the failure backup', async () => {
+  const uid = uidFor('pending_fail');
+  try {
+    await makeReadyLecture(uid, 'OLD-AUDIO');
+    const before = readLectureState(uid, REGEN_DATE, T_READY)!;
+    const oldPath = lectureAudioPath(uid, REGEN_DATE)!;
+    const failed = onceLatch();
+    let onFailedCalls = 0;
+    const origErr = console.error;
+    const origWarn = console.warn;
+    console.error = () => {};
+    console.warn = () => {};
+    try {
+      startLectureJob(ai, uid, REGEN_DATE, mistakes, [], {
+        force: true,
+        now: T_REGEN,
+        generateScriptFn: async () => {
+          throw new Error('boom');
+        },
+        onFailed: () => {
+          onFailedCalls += 1;
+        },
+      });
+      assert.equal(lectureRegenerating(uid, REGEN_DATE), true);
+      for (let i = 0; i < 300 && lectureRegenerating(uid, REGEN_DATE); i++) await new Promise((r) => setTimeout(r, 10));
+      await flushTick();
+      failed.resolve();
+    } finally {
+      console.error = origErr;
+      console.warn = origWarn;
+    }
+    await failed.promise;
+    assert.equal(lectureRegenerating(uid, REGEN_DATE), false);
+    const after = readLectureState(uid, REGEN_DATE, T_REGEN)!;
+    assert.equal(after.status, 'ready');
+    assert.equal(after.title, '기존 강의');
+    assert.equal(after.createdAt, before.createdAt);
+    assert.equal(after.error, undefined);
+    assert.equal(lectureAudioPath(uid, REGEN_DATE), oldPath);
+    assert.ok(fs.readFileSync(oldPath).includes('OLD-AUDIO'));
+    assert.deepEqual(pendingFiles(uid), []);
+    assert.equal(onFailedCalls, 0, 'the failed pending state must not be backed up over the ready lecture');
+    const today = buildFeedToday(ai, feedStFor(uid), 'https://feed.test', { date: REGEN_DATE, now: T_REGEN, skipStart: true });
+    assert.equal(today.status, 'ready');
+    assert.ok(today.audioUrl);
+    assert.equal(today.regenerating, undefined);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('10) orphaned pending files are swept at start, and a superseded regeneration writes nothing', async () => {
+  const uid = uidFor('pending_orphans');
+  const prevCap = process.env.LECTURE_DAILY_GEN_CAP;
+  process.env.LECTURE_DAILY_GEN_CAP = '5'; // three script generations on one day
+  try {
+    await makeReadyLecture(uid, 'OLD-AUDIO');
+    const dir = path.join(DATA_DIR, 'lectures', uid);
+    // leftovers of a crash: a staged audio, its tmp file, and another day's stage
+    fs.writeFileSync(path.join(dir, `${REGEN_DATE}.pending.m4a`), 'x');
+    fs.writeFileSync(path.join(dir, `${REGEN_DATE}.pending.m4a.123.tmp`), 'x');
+    fs.writeFileSync(path.join(dir, '2026-11-20.pending.wav'), 'x');
+    const gate = onceLatch();
+    const midTts = onceLatch();
+    startLectureJob(ai, uid, REGEN_DATE, mistakes, [], {
+      force: true,
+      now: T_REGEN,
+      generateScriptFn: async () => regenScript('A'),
+      synthesizeFn: async () => {
+        midTts.resolve();
+        await gate.promise;
+        return silent();
+      },
+      encodeFn: encodeAs('m4a', 'A'),
+    });
+    assert.deepEqual(pendingFiles(uid), [], 'orphans are swept when a regeneration starts');
+    await midTts.promise;
+    // a second force supersedes the first: the first one's late finish writes nothing
+    const second = onceLatch();
+    startLectureJob(ai, uid, REGEN_DATE, mistakes, [], {
+      force: true,
+      now: T_REGEN + 1000,
+      generateScriptFn: async () => regenScript('B'),
+      synthesizeFn: async () => silent(),
+      encodeFn: encodeAs('m4a', 'B'),
+      onReady: () => second.resolve(),
+    });
+    await second.promise;
+    gate.resolve();
+    await flushTick();
+    await flushTick();
+    const after = readLectureState(uid, REGEN_DATE, T_REGEN)!;
+    assert.equal(after.title, 'B');
+    assert.equal(fs.readFileSync(lectureAudioPath(uid, REGEN_DATE)!, 'utf8'), 'B');
+    assert.deepEqual(pendingFiles(uid), []);
+  } finally {
+    if (prevCap === undefined) delete process.env.LECTURE_DAILY_GEN_CAP;
+    else process.env.LECTURE_DAILY_GEN_CAP = prevCap;
     cleanup(uid);
   }
 });

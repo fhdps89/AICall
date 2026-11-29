@@ -70,6 +70,24 @@ async function fetchKey(idToken: string, uid: string): Promise<string | null> {
 }
 
 /**
+ * The user's feed secret (`users/{uid}.feedSecret`), read with the user's own ID token (rules still apply).
+ * null when the profile or the field is missing. Throws on a read error. The value is never logged.
+ */
+export async function fetchUserFeedSecret(idToken: string, uid: string): Promise<string | null> {
+  const url = firestoreDocUrl(`users/${uid}`);
+  if (!url) return null;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(USER_KEY_FETCH_TIMEOUT_MS),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Firestore ${res.status}`);
+  const json: any = await res.json();
+  const v = String(json?.fields?.feedSecret?.stringValue || '').trim();
+  return v || null;
+}
+
+/**
  * Key restored from the feed backup (server/feedStore.ts) on a fresh server that has had no
  * signed-in request yet. The next signed-in request reloads the key from Firestore as usual.
  */

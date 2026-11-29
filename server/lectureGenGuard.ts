@@ -639,6 +639,22 @@ export async function acquireGenSlot(
       });
       return { ok: false, skip: r.skip };
     }
+    if (r.ok === 'unavailable') {
+      // Fail closed (LG-06): a remote lease is configured, so "could not reach it" is not "nobody holds it".
+      // Going on with the local lease alone would let every instance (or a restarted one with an empty .data/)
+      // bill a full generation. Skip briefly and look again; the local lease mode is only for no remote at all.
+      const skip: GenSkip = {
+        reason: 'lease',
+        at: new Date(now).toISOString(),
+        until: new Date(now + GEN_LEASE_SKIP_RECHECK_MS).toISOString(),
+      };
+      writeLocalGenFile(dir, date, {
+        ...localGc,
+        leaseMode: 'firestore',
+        lastSkip: skip,
+      });
+      return { ok: false, skip };
+    }
     if (r.ok === true) {
       leaseMode = 'firestore';
       remoteGc = r.gc;

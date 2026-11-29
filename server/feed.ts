@@ -17,6 +17,7 @@ import {
   lectureAudioPath,
   lectureJobEpoch,
   lectureRebuildInFlight,
+  lectureRegenerating,
   installRestoredLectureAudio,
   installBackupLectureWithoutAudio,
   recordLectureBackupResult,
@@ -47,7 +48,7 @@ import {
   type AudioBackupResult,
   type LectureAudioError,
 } from './lectureAudioError.ts';
-import { setUserKeyFromFeed } from './userKey.ts';
+import { fetchUserFeedSecret, setUserKeyFromFeed } from './userKey.ts';
 
 const FEED_FILE = path.join(DATA_DIR, 'feed.json');
 const FAILED_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
@@ -125,6 +126,35 @@ export function feedForUid(uid: string): FeedSyncState | null {
   const st = readFeed();
   if (!st || st.uid !== uid || !isValidFeedSecret(st.secret)) return null;
   return st;
+}
+
+export interface FeedForUidRestoringDeps {
+  readFeedSecret?: (idToken: string, uid: string) => Promise<string | null>;
+  loadFeed?: (secret: string) => Promise<FeedSyncState | null>;
+}
+
+/**
+ * `feedForUid`, but on a fresh instance (no local feed.json) the feed state is restored first: the user's own ID
+ * token reads `users/{uid}.feedSecret` and `loadFeedForSecret` restores the state from the Firestore backup.
+ * The lecture routes need it so a new instance still takes the remote lease, the segment store and the backups.
+ * Any read failure falls back to null (the routes then behave as before). Token and secret are never logged.
+ */
+export async function feedForUidRestoring(
+  uid: string,
+  idToken: string | undefined,
+  deps: FeedForUidRestoringDeps = {}
+): Promise<FeedSyncState | null> {
+  const local = feedForUid(uid);
+  if (local || !idToken) return local;
+  try {
+    const secret = await (deps.readFeedSecret || fetchUserFeedSecret)(idToken, uid);
+    if (!secret || !isValidFeedSecret(secret)) return null;
+    const restored = await (deps.loadFeed || loadFeedForSecret)(secret);
+    return restored && restored.uid === uid ? restored : null;
+  } catch (err: any) {
+    console.warn('[feed] could not restore feed state for lecture:', String(err?.name || 'Error'));
+    return null;
+  }
 }
 
 export const FEED_BACKUP_RECHECK_MS = 5 * 60 * 1000;
@@ -255,6 +285,8 @@ export interface FeedToday {
   genSkipReason?: GenSkipReason | null;
   dailyGenCount?: number;
   dailyGenCap?: number;
+  /** A force regeneration of this ready lecture is running; `audioUrl` keeps the ready lecture's audio until it is swapped. */
+  regenerating?: boolean;
 }
 
 export interface FeedDiag {
@@ -363,6 +395,8 @@ export function maybeAutoRegenerateToday(
   const now = opts.now ?? Date.now();
   const lecture = readLectureState(st.uid, date, now);
   if (!lecture || lecture.status === 'generating' || lectureRebuildInFlight(st.uid, date)) return false;
+  // A regeneration in its pending slot leaves the ready lecture on disk, so the status alone cannot tell.
+  if (lectureRegenerating(st.uid, date)) return false;
   if (!shouldAutoRegenerate(lecture, st, now)) return false;
   const freshNew = filterFreshNewMistakes(st.uid, date, st.newMistakes);
   if (freshNew.length === 0) return false;
@@ -664,8 +698,12 @@ export function buildFeedToday(
         return regenState;
       },
     });
-    if (regen && regenState) lecture = regenState;
+    if (regen && regenState) {
+      // A pending-slot regeneration returns its own generating state, but the feed keeps serving the ready lecture.
+      lecture = (lectureRegenerating(st.uid, date) ? readLectureState(st.uid, date, now) : null) ?? regenState;
+    }
   }
+  const regenerating = lectureRegenerating(st.uid, date);
 
   const base: FeedToday = {
     date,
@@ -693,6 +731,7 @@ export function buildFeedToday(
         coachNote: lecture.coachNote || null,
         audioUrl: `${baseUrl}/feed/${st.secret}/audio/${lecture.audioFile || `${date}.mp3`}`,
         audioRestoring: false,
+        ...(regenerating ? { regenerating: true } : {}),
       };
     }
     const restoring =
@@ -707,6 +746,7 @@ export function buildFeedToday(
         coachNote: lecture.coachNote || null,
         audioUrl: null,
         audioRestoring: true,
+        ...(regenerating ? { regenerating: true } : {}),
         ...feedControlFields(st, date, now, lecture),
       };
     }
@@ -719,6 +759,7 @@ export function buildFeedToday(
       audioUrl: null,
       audioRestoring: false,
       error: lecture.error || LECTURE_AUDIO_MISSING,
+      ...(regenerating ? { regenerating: true } : {}),
       ...feedControlFields(st, date, now, lecture),
     };
   }
