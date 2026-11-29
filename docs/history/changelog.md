@@ -28,6 +28,7 @@
 - **선행 PR**: PR-01~PR-12 (PR-12 위에 쌓음).
 - **B-03 패치 위치**: `/workspace/collab/onecall_workorder_20261129/b03/` (`B-03_wake_run_over_b02.patch`, `B-03_wake_run_vs_live.patch`, `wake_run.py`, `daily_metrics.py`, `test_b03.py`, `README_B-03.md`; Grok Bot 작성, 로그 14일 로테이션·변화 시만 폴링 기록·일일 지표 1줄). 이 PR은 그 파일을 읽지도 고치지도 않았고 박스에도 적용하지 않았다.
 - **알려진 한계**: (1) `QZ-19`의 서버 `mistakeId` 검증은 하지 않았다. 서버가 사용자 ID 토큰으로 `users/{uid}/mistakes/{id}`를 읽어 값을 대조해야 하고 QA·저장 전 항목의 처리가 갈려, 이번에는 구분자·위조 차단·데이터 지시까지만 넣었다. (2) `LG-15` 정리는 D-14보다 오래된 백업을 찾지 않는다(규칙에 list 권한이 없음). 서버가 쉬거나 앱을 열지 않은 날이 많았다면 그만큼 남는다. (3) `plan.lessonTime`을 쓰는 화면은 아직 없어 지금은 항상 23:00으로 나온다(필드와 표시 경로만 준비). (4) Cascade PoC의 제어 버튼 문구는 목표 종류를 몰라 OPIc 문구 그대로다. (5) `CL-17`은 확장자만 맞췄고 10초 `stop→start` 재시작 사이 공백은 그대로다. (6) `CL-19`의 `disconnect()`가 PoC 엔진의 사용량 집계에 미치는 영향은 코드상 상태가 지워지지 않는 것까지만 확인했다. (7) `CL-15`는 모델만 제한한다.
+- **검증 후 수정 (1차 게이트 r1 9/10, Grok Bot)**: 홈 오늘 카드가 주간 패턴·저장된 오늘 트랙 선택의 `paused` 트랙을 고르던 경로를 `resolveTodayGoalId`로 막음(PG-13, 테스트 1건), 피드 백업 정리 동시 실행 중복 방지(in-flight 가드, 테스트 1건), `formatAppliedProgressReply`의 쓰이지 않는 `lessonTime` 인자 제거. 「도달 불가 분기」 소스 검사 테스트 1곳은 새 함수 호출을 보도록 바꿈.
 - **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
 
 ---

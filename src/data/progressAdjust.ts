@@ -987,7 +987,6 @@ export function formatAppliedProgressReply(
   ctx: {
     goals: readonly { id: string; title?: string }[];
     weeklyPattern?: Partial<Record<DayKey, string[]>>;
-    lessonTime?: string;
     todayKst: string;
   }
 ): string {

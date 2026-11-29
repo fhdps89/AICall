@@ -32,6 +32,8 @@ export function staleDayDocNames(docNameOf: (path: string) => string | null, sec
 }
 
 const lastPruneDay = new Map<string, string>();
+/** `${secret}|${today}` passes running now, so two syncs at once do not both send the deletes. */
+const pruneInFlight = new Set<string>();
 
 /** At most one pass per feed per KST day (a failed pass does not count, so the next sync retries). */
 export function shouldPruneFeedDays(secret: string, today: string): boolean {
@@ -59,6 +61,9 @@ export async function pruneOldFeedDays(
   const docName = deps.docName || firestoreDocName;
   const doFetch = deps.fetchImpl || fetch;
   if (!url) return 0;
+  const flightKey = `${secret}|${today}`;
+  if (pruneInFlight.has(flightKey)) return 0;
+  pruneInFlight.add(flightKey);
   let removed = 0;
   try {
     for (const date of staleFeedDates(today)) {
@@ -79,6 +84,8 @@ export async function pruneOldFeedDays(
     lastPruneDay.set(secret, today);
   } catch (err: any) {
     console.warn('[feed] old days cleanup failed:', String(err?.name || 'Error'));
+  } finally {
+    pruneInFlight.delete(flightKey);
   }
   return removed;
 }

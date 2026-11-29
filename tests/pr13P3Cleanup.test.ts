@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { GoalData, MistakeData, SessionReviewData } from "../src/services/firebase/db.ts";
 import { DEFAULT_GOALS } from "../src/data/defaultGoals.ts";
-import { buildTrackOptions } from "../src/ui/home/trackOptions.ts";
+import { buildTrackOptions, resolveTodayGoalId } from "../src/ui/home/trackOptions.ts";
 import { pickReviewTargets } from "../src/services/mistakes/mistakeLoadState.ts";
 import { loadProfileAndGoals, planGoalSeedUpdates } from "../src/services/session/bootLoad.ts";
 import {
@@ -61,7 +61,7 @@ test("PG-13: 일시중지(paused) 트랙은 트랙 선택지에서 빠진다", (
 
 test("PG-13: 홈의 routineGoalId에서 도달 불가 todayRoutine.goalId 분기가 없다", () => {
   const home = src("src/ui/home/HomeScreen.tsx");
-  assert.match(home, /const routineGoalId = isPlanReviewDay \? null : dayAssignedGoals\[0\];/);
+  assert.match(home, /resolveTodayGoalId\(\{ goals, dayAssignedGoals, overrideGoalId \}\)/);
   assert.equal(/\?\s*null\s*:\s*todayRoutine\.goalId/.test(home), false);
 });
 
@@ -322,4 +322,39 @@ test("DL-14: 봇 안내 문구에 옛 고정 시각(6:40/7:00/7:15)과 Grok 표�
   assert.equal(/6시 40분|7시|7시 15분|Grok|그록/.test(text), false);
   assert.match(text, /텔레그램/);
   assert.match(text, /오늘은 강의 없음/);
+});
+
+test("PG-13: the home card never resolves to a paused track (plan or stored override)", () => {
+  const goals = [
+    { id: "opic", status: "paused" },
+    { id: "philly", status: "active" },
+  ] as Pick<GoalData, "id" | "status">[];
+  assert.deepEqual(resolveTodayGoalId({ goals, dayAssignedGoals: ["opic", "philly"], overrideGoalId: null }), {
+    routineGoalId: "philly",
+    activeOverrideGoalId: null,
+  });
+  assert.deepEqual(resolveTodayGoalId({ goals, dayAssignedGoals: ["philly"], overrideGoalId: "opic" }), {
+    routineGoalId: "philly",
+    activeOverrideGoalId: null,
+  });
+  assert.equal(resolveTodayGoalId({ goals, dayAssignedGoals: [], overrideGoalId: "philly" }).activeOverrideGoalId, "philly");
+  assert.equal(resolveTodayGoalId({ goals, dayAssignedGoals: [], overrideGoalId: "gone" }).activeOverrideGoalId, null);
+  assert.equal(resolveTodayGoalId({ goals, dayAssignedGoals: [], overrideGoalId: null }).routineGoalId, null);
+});
+
+test("LG-15: two syncs at once send the deletes only once", async () => {
+  let calls = 0;
+  const slow = (async () => {
+    calls++;
+    await new Promise((r) => setTimeout(r, 5));
+    return { ok: true, status: 200 };
+  }) as unknown as typeof fetch;
+  const deps = { commitUrl: () => "https://example.test/commit", docName: (p: string) => `D/${p}`, fetchImpl: slow };
+  const secret = "prune-test-secret-cccccccccccc";
+  const [a, b] = await Promise.all([
+    pruneOldFeedDays("tok", secret, "2026-11-29", deps),
+    pruneOldFeedDays("tok", secret, "2026-11-29", deps),
+  ]);
+  assert.deepEqual([a, b].sort(), [0, 7]);
+  assert.equal(calls, 7);
 });
