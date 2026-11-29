@@ -248,12 +248,15 @@ export async function saveUserGoal(userId: string, goal: GoalData): Promise<void
 export async function updateGoalProgress(
   userId: string,
   goalId: string,
-  nextLessonIndex: number
+  nextLessonIndex: number,
+  opts: { reactivate?: boolean } = {}
 ): Promise<void> {
   const goalRef = doc(db, "users", userId, "goals", goalId);
   try {
     await updateDoc(goalRef, {
       nextLessonIndex,
+      // A finished ("done") track whose lesson the learner picks again by hand is active again (PG-01).
+      ...(opts.reactivate ? { status: "active" } : {}),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {

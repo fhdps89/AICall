@@ -473,13 +473,17 @@ export const App: React.FC = () => {
   const handleUpdateGoalProgress = async (goalId: string, nextLessonIndex: number) => {
     if (!user) return;
     const uid = user.uid;
-    await updateGoalProgress(uid, goalId, nextLessonIndex);
+    // Picking a lesson by hand on a finished track reopens it; otherwise the home card stays on 「트랙 완료」.
+    const reactivate = goalsRef.current.find((g) => g.id === goalId)?.status === "done";
+    await updateGoalProgress(uid, goalId, nextLessonIndex, { reactivate });
     if (activeUidRef.current !== uid) return;
     const readStartedAt = Date.now();
     if (!goalsCommitGateRef.current.claim(readStartedAt)) return;
     // await 동안 바뀌었을 수 있는 최신 목록(goalsRef)에서 다음 목록을 계산한다.
     const updatedGoals = goalsRef.current.map((g) =>
-      g.id === goalId ? { ...g, nextLessonIndex } : g
+      g.id === goalId
+        ? { ...g, nextLessonIndex, ...(reactivate ? { status: "active" as const } : {}) }
+        : g
     );
     goalsRef.current = updatedGoals;
     setGoals(updatedGoals);

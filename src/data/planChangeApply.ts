@@ -62,7 +62,13 @@ export function referencedGoalIds(after: unknown): string[] {
       else if (Array.isArray(v)) for (const id of v) if (typeof id === "string") ids.add(id);
     }
   }
-  return Array.from(ids);
+  // Only ids that can be a Firestore document id: the LLM may write "", "a/b", "." or "..", and reading
+  // such a path inside the transaction would throw before the change is sanitised.
+  return Array.from(ids).filter((id) => isSafeGoalDocId(id));
+}
+
+export function isSafeGoalDocId(id: string): boolean {
+  return id.trim() !== "" && !id.includes("/") && id !== "." && id !== ".." && id.length <= 200;
 }
 
 export interface ApplyOutcome {

@@ -39,6 +39,7 @@
 - **배포 순서**: 클라이언트 단독 배포(서버·`firestore.rules` 변경 없음). 되돌릴 때는 `git revert`. 이미 저장된 `done`/`trackCompleted`/`systemKey` 문서는 옛 클라이언트가 읽어도 무시되는 optional 필드지만, 옛 클라이언트에서는 `status: "done"` 트랙의 홈 카드가 다시 「불러오는 중」으로 보일 수 있다.
 - **알려진 한계**: 트랙 완료 뒤 옛 마지막 과 통화를 다시 복기하면(재시작으로 `nextLessonIndex`가 앞으로 가 있는 경우) 다시 `done`이 될 수 있다(기존 「옛 통화 복기」 동작과 같은 종류이며 이번에 바꾸지 않음). `getPlanChanges`가 최근 30건만 읽으므로 30건 넘게 밀린 오래된 거절 제안은 중복 판정에서 빠져 한 번 더 제안될 수 있다. 시스템 제안 생성 때 코치 메시지·홈 배너 알림은 이번 범위에 넣지 않았고 변경 이력 탭·배지로만 보인다.
 - **선행 PR**: PR-05 위에 쌓음(브랜치 `englead/progress-loop-pr06-20261129`는 PR-05 끝, 곧 PR-03+PR-04 위). PR-03·PR-04·PR-05를 먼저 머지한 뒤 머지.
+- **1차 심사 반영**: 완료 트랙에서 홈 「진도 바꾸기」로 과를 고르면 `updateGoalProgress(..., { reactivate })`가 `status: "active"`도 저장(완료 상태 잠김 회귀 방지). `referencedGoalIds`가 Firestore 문서 id가 될 수 없는 goalId(`""`, `/` 포함, `.`, `..`)를 제외. `tests/planChangeApply.test.ts` 2개 추가.
 - **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy `gemini-4-neon-medium`, 2차 Grok Bot.
 
 ---
