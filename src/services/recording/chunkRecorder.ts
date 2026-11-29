@@ -3,7 +3,8 @@
  * 
  * - Records continuous 10-second audio segments via MediaRecorder.
  * - Saves each chunk immediately to IndexedDB before upload.
- * - Uploads immediately to Cloud Storage, deleting from IndexedDB upon success.
+ * - Uploads immediately to Cloud Storage, deleting from IndexedDB upon success (a chunk that only
+ *   reached the server relay keeps its IndexedDB copy until the review is saved; CL-03).
  * - Runs independently of Live connection state (continues during reconnects/GoAway/proxy fallback).
  * - Triggers 1-minute asynchronous partial transcription via gemini-3.5-transcribe VERBATIM.
  */
@@ -14,6 +15,7 @@ import {
   LocalRecordingChunk,
 } from "./chunkIndexedDb";
 import { uploadAudioFile } from "../firebase/storage";
+import { isServerRelayUrl } from "../firebase/uploadPolicy";
 import {
   appendSessionChunk,
   appendSessionSttPartial,
@@ -277,8 +279,15 @@ export class ChunkRecorder {
       uploaded: false,
     };
 
-    // 1) Save to IndexedDB first (guarantees persistence across crashes)
-    await this.deps.saveChunkLocally(localChunk);
+    // 1) Save to IndexedDB first (guarantees persistence across crashes). A failure here (private
+    // mode, full disk) only costs the local safety copy: the upload and the metadata still run (CL-14).
+    let savedLocally = true;
+    try {
+      await this.deps.saveChunkLocally(localChunk);
+    } catch (localErr) {
+      savedLocally = false;
+      console.warn(`[ChunkRecorder] Chunk ${index} could not be saved to IndexedDB; uploading anyway:`, localErr);
+    }
 
     // 2) Upload to Cloud Storage
     let storageUrl: string | undefined;
@@ -287,11 +296,23 @@ export class ChunkRecorder {
     try {
       storageUrl = await this.deps.uploadAudioFile(userId, storagePath, blob);
       uploadedSuccessfully = true;
-
-      // 3) Once uploaded, remove from IndexedDB
-      await this.deps.deleteChunkLocally(chunkId);
     } catch (uploadErr: any) {
       console.warn(`[ChunkRecorder] Chunk ${index} upload failed, retained in IndexedDB for retry:`, uploadErr);
+    }
+
+    // 3) Once uploaded, remove from IndexedDB. The server relay keeps the file only in the
+    // container's local folder (lost on restart), so such a chunk stays on the device until the
+    // review is saved and is only marked as no longer waiting for an upload (CL-03, X-09).
+    if (uploadedSuccessfully && savedLocally) {
+      try {
+        if (isServerRelayUrl(storageUrl)) {
+          await this.deps.saveChunkLocally({ ...localChunk, uploaded: true, relayUploaded: true });
+        } else {
+          await this.deps.deleteChunkLocally(chunkId);
+        }
+      } catch (localErr) {
+        console.warn(`[ChunkRecorder] Chunk ${index} local copy bookkeeping failed:`, localErr);
+      }
     }
 
     // 4) Record metadata in Firestore session document

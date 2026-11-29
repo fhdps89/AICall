@@ -25,6 +25,11 @@ export interface LiveSessionOptions {
   onInterrupted?: () => void;
   onTurnComplete?: () => void;
   resumeToken?: string;
+  /**
+   * 같은 통화 화면에서의 「다시 시도」 재연결(CL-02). true 이면 resumeToken 없이도 토큰 누적기·
+   * 튜터 발화 여부·kickoff 횟수·교정 메모를 초기화하지 않는다(새 통화는 생략/false).
+   */
+  sameCall?: boolean;
   voiceName?: string;
   onMediaStreamReady?: (stream: MediaStream) => void;
   /** Mic failed; the session stays connected. Show guidance only. */
@@ -43,6 +48,8 @@ export interface LiveProvider {
   sendControlCommand(command: LiveCommand): void;
   getLiveTranscript(): LiveTranscriptItem[];
   getResumeToken(): string | null;
+  /** 마이크 배너 「다시 시도」: Live 연결·누적값은 두고 마이크 캡처만 다시 연다(CL-02). 지원하지 않으면 없음. */
+  retryMic?(): Promise<boolean>;
   getMediaStream(): MediaStream | null;
   getConnectionStats(): { connectionPath: "direct" | "proxy"; directFailCount: number };
   getLiveUsage?(): LiveUsageTotals;

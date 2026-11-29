@@ -146,3 +146,43 @@ export function knownPhrasesForSupplement<T extends { myPhrase?: string; unverif
   if (!Array.isArray(mistakes)) return [];
   return mistakes.filter((m): m is T => Boolean(m) && m.unverified !== true);
 }
+
+/** Per-minute final transcription requests in flight at once (QZ-08). */
+export const TRANSCRIBE_CONCURRENCY = 2;
+/** Client wait for /api/review. The server gives up on the model after REVIEW_GENERATE_TIMEOUT_MS (QZ-08). */
+export const REVIEW_REQUEST_TIMEOUT_MS = 90_000;
+export const REVIEW_GENERATE_TIMEOUT_MS = 75_000;
+
+/**
+ * Run `worker` over `items` with at most `limit` in flight; results keep the input order.
+ * A rejecting worker rejects the whole call (workers here handle their own failures).
+ */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const lanes = Array.from({ length: Math.max(1, Math.min(Math.floor(limit) || 1, items.length)) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
+    }
+  });
+  await Promise.all(lanes);
+  return results;
+}
+
+/**
+ * The transcript saved right after the final transcription of an earlier try of this call's
+ * review, when it can be used as is: a complete final pass (every minute from the final model),
+ * not a fallback text. Returns null when the audio has to be transcribed again (QZ-08).
+ */
+export function reusableSttDraft(
+  sttFinal: { transcript?: unknown; sourceStt?: unknown } | null | undefined
+): string | null {
+  if (!sttFinal || sttFinal.sourceStt !== "sttFinal") return null;
+  const text = typeof sttFinal.transcript === "string" ? sttFinal.transcript.trim() : "";
+  return text ? text : null;
+}

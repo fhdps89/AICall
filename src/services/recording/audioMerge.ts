@@ -92,3 +92,22 @@ export function groupChunks<T>(items: T[], size = CHUNKS_PER_MINUTE): T[][] {
   for (let i = 0; i < items.length; i += size) groups.push(items.slice(i, i + size));
   return groups;
 }
+
+/**
+ * Group indexed chunks into 1-minute slots by chunk index (Math.floor(index / size)) instead of by
+ * position in the downloaded list, so a missing chunk cannot shift every later minute (QZ-07).
+ * Slot i holds the chunks of minute i in index order; a minute with no chunk at all stays null so
+ * minute numbers still line up with sttPartial.minuteIndex.
+ */
+export function groupChunksByMinute<T extends { index: number }>(items: T[], size = CHUNKS_PER_MINUTE): Array<T[] | null> {
+  const valid = items.filter((c) => c && Number.isInteger(c.index) && c.index >= 0);
+  if (valid.length === 0) return [];
+  const slots: Array<T[] | null> = [];
+  const last = Math.floor(Math.max(...valid.map((c) => c.index)) / size);
+  for (let i = 0; i <= last; i++) slots.push(null);
+  for (const c of [...valid].sort((a, b) => a.index - b.index)) {
+    const m = Math.floor(c.index / size);
+    (slots[m] ??= []).push(c);
+  }
+  return slots;
+}

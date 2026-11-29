@@ -40,19 +40,25 @@ import {
   advanceGoalAfterCompletedCall,
   deleteCallMistakesForSession,
   markSessionB5Applied,
+  saveSessionSttFinalDraft,
   setSessionAdvancePending,
   updateSessionReviewFields,
 } from "../firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
 import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
-import { mergeChunksToWav, groupChunks } from "../recording/audioMerge";
+import { mergeChunksToWav, groupChunksByMinute } from "../recording/audioMerge";
+import { deleteRelayKeptChunks } from "../recording/chunkIndexedDb";
 import { isQaCall, isQaMode } from "../../data/qaMode";
 import {
   countUserTurns,
   mergeMinuteTranscripts,
   MinutePartial,
   resolveSessionEndMs,
+  REVIEW_REQUEST_TIMEOUT_MS,
+  reusableSttDraft,
+  runWithConcurrency,
   shouldAdvanceLesson,
+  TRANSCRIBE_CONCURRENCY,
 } from "./reviewRules";
 import { decideSttSource } from "./speechCheck";
 import { createStepTimer, ReviewTiming } from "./reviewTiming";
@@ -75,6 +81,9 @@ const MAX_LISTED_MISTAKES = 150;
 function slimMistake(m: MistakeData) {
   return { id: m.id, myPhrase: m.myPhrase, naturalPhrase: m.naturalPhrase, reason: m.reason };
 }
+
+/** A recording chunk with its recording index (the minute is Math.floor(index / 6)). */
+type IndexedChunk = { index: number; blob: Blob };
 
 export interface RunReviewParams {
   userId: string;
@@ -112,6 +121,16 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+/**
+ * The review is saved: the device copies of chunks that only the server relay held (kept so the
+ * review could still read them after a server restart) are no longer needed (CL-03, X-09).
+ */
+function releaseRelayKeptChunks(sessionId: string): void {
+  deleteRelayKeptChunks(sessionId).catch((err) => {
+    console.warn("[ReviewPipeline] Could not clean up kept recording chunks:", err);
+  });
+}
+
 export async function runPostCallReview(params: RunReviewParams): Promise<ReviewPipelineResult> {
   const {
     userId,
@@ -136,92 +155,111 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
   try {
     onProgress?.("1/3 녹음 조각 병합 및 최종 받아쓰기 진행 중...");
 
-    // Step 1: Obtain recording chunks in chronological order
-    let chunkBlobs: Blob[] = [];
-    timer.start("collectChunks");
-    try {
-      chunkBlobs = audioBlobs.filter((b) => b && b.size > 0);
-
-      if (chunkBlobs.length === 0) {
-        const validLocal = localChunks.filter((c) => c && c.blob && c.blob.size > 0);
-        const localMap = new Map<number, Blob>(validLocal.map((c) => [c.index, c.blob]));
-        let remoteChunks: RecordingChunkMeta[] | undefined;
-        try {
-          const sessionDoc = await getSessionById(userId, sessionId);
-          remoteChunks = sessionDoc?.recordingChunks;
-        } catch (fetchErr) {
-          console.warn("[ReviewPipeline] Failed to fetch session chunks:", fetchErr);
-        }
-
-        const sources = planChunkSources(remoteChunks, Array.from(localMap.keys()));
-        if (sources.length > 0) {
-          const tracker = createChunkDownloadTracker(sources.length);
-          const downloaded: Blob[] = [];
-
-          for (const item of sources) {
-            if (tracker.shouldStop()) break;
-            if (item.kind === "local") {
-              const localBlob = localMap.get(item.index);
-              if (localBlob && localBlob.size > 0) {
-                downloaded.push(localBlob);
-                tracker.success();
-              } else {
-                tracker.skip("not_uploaded");
-              }
-              continue;
-            }
-            if (item.kind === "skip") {
-              tracker.skip(item.reason);
-              continue;
-            }
-            try {
-              const res = await authFetch(item.url);
-              if (res.ok) {
-                const b = await res.blob();
-                if (b.size > 0) {
-                  downloaded.push(b);
-                  tracker.success();
-                } else {
-                  tracker.failure("http_error");
-                }
-              } else {
-                tracker.failure(failureReasonForStatus(res.status));
-              }
-            } catch {
-              tracker.failure("network");
-            }
-          }
-
-          const summary = tracker.finish();
-          const warning = formatChunkDownloadWarning(summary);
-          if (warning) {
-            console.warn(warning);
-          }
-          chunkBlobs = shouldUseDownloadedChunks(summary) ? downloaded : [];
-        }
-      }
-    } finally {
-      timer.end("collectChunks");
-    }
-
-    // Step 2: Final Transcription (VERBATIM) via /api/gemini/transcribe-final, one minute at a time
     let sttFinalText = "";
     let sourceStt: "sttFinal" | "sttPartial_fallback" | "liveTranscript_fallback" | "none" = "none";
     let finalTextCandidate = "";
     let finalSourceCandidate: "sttFinal" | "sttPartial_fallback" = "sttFinal";
 
-    if (chunkBlobs.length > 0) {
+    // QZ-08: an earlier try of this call's review already ran the whole final transcription and
+    // saved it right away. Reuse it: no chunk download, no transcription request.
+    const draftText = reusableSttDraft(
+      await getSessionById(userId, sessionId)
+        .then((s) => s?.sttFinal)
+        .catch(() => null)
+    );
+    if (draftText) {
+      sttFinalText = draftText;
+      sourceStt = "sttFinal";
+      knownSourceStt = sourceStt;
+      console.log(`[ReviewPipeline] Reusing saved final transcript (${sttFinalText.length} chars); skipping transcription`);
+    }
+
+    // Step 1: Obtain recording chunks, each with its own index (a missing chunk must not shift the
+    // minutes after it; QZ-07)
+    let chunks: IndexedChunk[] = [];
+    if (!draftText) {
+      timer.start("collectChunks");
+      try {
+        // In-memory blobs of the call just ended: position = recording order.
+        chunks = audioBlobs
+          .map((blob, index) => ({ index, blob }))
+          .filter((c) => c.blob && c.blob.size > 0);
+
+        if (chunks.length === 0) {
+          const validLocal = localChunks.filter((c) => c && c.blob && c.blob.size > 0);
+          const localMap = new Map<number, Blob>(validLocal.map((c) => [c.index, c.blob]));
+          let remoteChunks: RecordingChunkMeta[] | undefined;
+          try {
+            const sessionDoc = await getSessionById(userId, sessionId);
+            remoteChunks = sessionDoc?.recordingChunks;
+          } catch (fetchErr) {
+            console.warn("[ReviewPipeline] Failed to fetch session chunks:", fetchErr);
+          }
+
+          const sources = planChunkSources(remoteChunks, Array.from(localMap.keys()));
+          if (sources.length > 0) {
+            const tracker = createChunkDownloadTracker(sources.length);
+            const downloaded: IndexedChunk[] = [];
+
+            for (const item of sources) {
+              if (tracker.shouldStop()) break;
+              if (item.kind === "local") {
+                const localBlob = localMap.get(item.index);
+                if (localBlob && localBlob.size > 0) {
+                  downloaded.push({ index: item.index, blob: localBlob });
+                  tracker.success();
+                } else {
+                  tracker.skip("not_uploaded");
+                }
+                continue;
+              }
+              if (item.kind === "skip") {
+                tracker.skip(item.reason);
+                continue;
+              }
+              try {
+                const res = await authFetch(item.url);
+                if (res.ok) {
+                  const b = await res.blob();
+                  if (b.size > 0) {
+                    downloaded.push({ index: item.index, blob: b });
+                    tracker.success();
+                  } else {
+                    tracker.failure("http_error");
+                  }
+                } else {
+                  tracker.failure(failureReasonForStatus(res.status));
+                }
+              } catch {
+                tracker.failure("network");
+              }
+            }
+
+            const summary = tracker.finish();
+            const warning = formatChunkDownloadWarning(summary);
+            if (warning) {
+              console.warn(warning);
+            }
+            chunks = shouldUseDownloadedChunks(summary) ? downloaded : [];
+          }
+        }
+      } finally {
+        timer.end("collectChunks");
+      }
+    }
+
+    // Step 2: Final Transcription (VERBATIM) via /api/gemini/transcribe-final, one minute at a time
+    if (chunks.length > 0) {
       timer.start("transcribe");
       try {
-        const groups = groupChunks(chunkBlobs);
-        minutes = groups.length;
-        // One entry per minute: text ("" = silence) or null when the request failed twice.
-        const minuteTexts: Array<string | null> = [];
+        // Minute i = chunks with Math.floor(index / 6) === i; a minute with no chunk is null.
+        const slots = groupChunksByMinute(chunks);
+        const presentMinutes = slots.filter((g) => g !== null).length;
+        minutes = presentMinutes;
 
-        const transcribeMinute = async (group: Blob[]): Promise<string> => {
-          const merged = await mergeChunksToWav(group);
-          const audio = merged ? merged.wav : new Blob(group, { type: group[0].type || "audio/webm" });
+        const transcribeBlob = async (audio: Blob): Promise<string> => {
           if (audio.size <= 1000) return "";
+          transcribeRequests += 1;
           const base64 = await blobToBase64(audio);
           const res = await authFetch("/api/gemini/transcribe-final", {
             method: "POST",
@@ -232,20 +270,43 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           return data.transcript.trim();
         };
 
-        for (let i = 0; i < groups.length; i++) {
-          onProgress?.(`1/3 받아쓰는 중 (${i + 1}/${groups.length}분)...`);
-          let text: string | null = null;
-          // One retry: a single dropped request must not cost the whole verbatim transcript.
-          for (let attempt = 0; attempt < 2 && text === null; attempt++) {
-            transcribeRequests += 1;
-            try {
-              text = await transcribeMinute(groups[i]);
-            } catch (minuteErr) {
-              console.warn(`[ReviewPipeline] Final transcribe for minute ${i + 1} failed (try ${attempt + 1}):`, minuteErr);
-            }
+        const transcribeMinute = async (group: IndexedChunk[]): Promise<string> => {
+          const blobs = group.map((c) => c.blob);
+          const merged = await mergeChunksToWav(blobs);
+          if (merged && merged.decodedChunks === blobs.length) return transcribeBlob(merged.wav);
+          // Some chunk could not be decoded (or there is no decoder): never glue WebM bytes together
+          // (a decoder would read only the first chunk); send each standalone chunk on its own (QZ-07).
+          const parts: string[] = [];
+          for (const blob of blobs) {
+            const t = await transcribeBlob(blob);
+            if (t) parts.push(t);
           }
-          minuteTexts.push(text);
-        }
+          return parts.join(" ");
+        };
+
+        let completedMinutes = 0;
+        // One entry per minute: text ("" = silence), or null when the request failed twice or the
+        // minute has no chunk at all (both are filled from the same minute's in-call backup).
+        // Two minutes at a time (QZ-08); results keep the minute order.
+        const minuteTexts: Array<string | null> = await runWithConcurrency(
+          slots,
+          TRANSCRIBE_CONCURRENCY,
+          async (group, i): Promise<string | null> => {
+            if (!group) return null;
+            let text: string | null = null;
+            // One retry: a single dropped request must not cost the whole verbatim transcript.
+            for (let attempt = 0; attempt < 2 && text === null; attempt++) {
+              try {
+                text = await transcribeMinute(group);
+              } catch (minuteErr) {
+                console.warn(`[ReviewPipeline] Final transcribe for minute ${i + 1} failed (try ${attempt + 1}):`, minuteErr);
+              }
+            }
+            completedMinutes += 1;
+            onProgress?.(`1/3 받아쓰는 중 (${completedMinutes}/${presentMinutes}분)...`);
+            return text;
+          }
+        );
 
         let partials: MinutePartial[] = [];
         if (minuteTexts.some((t) => t === null)) {
@@ -257,7 +318,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
         }
         const mergedStt = mergeMinuteTranscripts(minuteTexts, partials);
         if (mergedStt.missingMinutes.length > 0) {
-          console.warn(`[ReviewPipeline] ${mergedStt.missingMinutes.length}/${groups.length} minutes could not be transcribed`);
+          console.warn(`[ReviewPipeline] ${mergedStt.missingMinutes.length}/${slots.length} minutes could not be transcribed`);
         }
         if (mergedStt.text) {
           // B-10 usage: verbatim transcription minutes (from session start/end)
@@ -279,7 +340,20 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
             sttFinalText = decidedFinal.text;
             sourceStt = decidedFinal.source;
             knownSourceStt = sourceStt;
-            console.log(`[ReviewPipeline] Final transcribe done (${groups.length} min, ${sttFinalText.length} chars, source=${sourceStt})`);
+            console.log(`[ReviewPipeline] Final transcribe done (${slots.length} min, ${sttFinalText.length} chars, source=${sourceStt})`);
+            // QZ-08: keep the finished transcript right away, so a failed review request does not
+            // cost the transcription again. Only a complete final pass is kept (no fallback minute).
+            if (sourceStt === "sttFinal" && mergedStt.missingMinutes.length === 0) {
+              void saveSessionSttFinalDraft(userId, sessionId, {
+                transcript: sttFinalText,
+                sourceStt: "sttFinal",
+                createdAt: new Date().toISOString(),
+                engine: "gemini-3.5-transcribe",
+                mode: "VERBATIM",
+              }).catch((draftErr) => {
+                console.warn("[ReviewPipeline] Could not save the transcript draft:", draftErr);
+              });
+            }
           } else {
             console.log(`[ReviewPipeline] Final transcribe had no meaningful learner speech (${mergedStt.text.length} chars); trying fallback`);
           }
@@ -349,6 +423,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       timer.start("save");
       try {
         await saveSessionReview(userId, sessionId, emptyReview, emptyStt);
+        releaseRelayKeptChunks(sessionId);
       } catch (saveErr) {
         emptyReview.reviewSaved = false;
         console.error("[ReviewPipeline] Failed to save empty review:", saveErr);
@@ -399,9 +474,16 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       const todayLessonPrompt = buildTodayLessonSystemPrompt(goal, lessonIndex, placeholders, []);
       currentLessonTitle = goal.lessons.find((l) => l.index === lessonIndex)?.title || `${lessonIndex}과`;
 
-      const reviewResponse = await authFetch("/api/review", {
+      // QZ-08: the supplemental pass (up to 90 s more, in the same request) is left to the lecture
+      // sync (it runs for any reviewed session whose extraMistakes are still unset), and the wait is
+      // bounded so the spinner cannot hang.
+      let reviewResponse: Response;
+      try {
+        reviewResponse = await authFetch("/api/review", {
         method: "POST",
+        signal: AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
         body: JSON.stringify({
+          skipSupplement: true,
           trackId: goal.id,
           goalId: goal.id,
           lessonNum: lessonIndex,
@@ -418,7 +500,13 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           reviewingMistakes: reviewingMistakes.map(slimMistake),
           graduatedMistakes: graduatedMistakes.map(slimMistake),
         }),
-      });
+        });
+      } catch (reqErr: any) {
+        if (reqErr?.name === "TimeoutError" || reqErr?.name === "AbortError") {
+          throw new Error("복기 리포트를 만드는 데 시간이 너무 오래 걸렸어요. 잠시 뒤 다시 만들어 주세요.");
+        }
+        throw reqErr;
+      }
 
       const reviewJson = await reviewResponse.json().catch(() => ({} as any));
       if (!reviewJson.ok || !reviewJson.review) {
@@ -426,15 +514,11 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       }
 
       review = reviewJson.review;
-      if (review.extraMistakesStatus === "failed") {
-        // Leave extras unset so lecture-sync can retry; keep the primary review (phase 1).
-        review.extraMistakes = undefined;
-      } else if (!Array.isArray(review.extraMistakes)) {
-        review.extraMistakes = [];
-      }
-      if (review.extraMistakesStatus) {
-        review.extraMistakesAttemptedAt = new Date().toISOString();
-      }
+      // The supplemental pass was not run here (skipSupplement): leave extras and their status
+      // unset (also when an older server still answers "skipped"), so the lecture sync runs it.
+      delete review.extraMistakesStatus;
+      delete review.extraMistakesError;
+      review.extraMistakes = undefined;
       if (reviewJson.usage) {
         recordUsage(userId, {
           textInputTokens: reviewJson.usage.inputTokens || 0,
@@ -500,6 +584,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       );
       review = persisted.review;
       mistakeDocs = persisted.mistakeDocs;
+      if (review.reviewSaved !== false) releaseRelayKeptChunks(sessionId);
     } finally {
       timer.end("save");
     }

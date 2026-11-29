@@ -19,7 +19,7 @@ import { computeMistakeClusters, validateClusterRequestBody } from './server/mis
 import { runLectureSupplement } from './server/lectureSupplement.ts';
 import { tokensFromUsageMetadata, sanitizeLiveUsageMetadata } from './server/usageMeta.ts';
 import { preferredUserTranscript, buildUserCorpus, markUnverifiedMistakes } from './src/services/lecture/lectureSource.ts';
-import { knownPhrasesForSupplement } from './src/services/review/reviewRules.ts';
+import { knownPhrasesForSupplement, REVIEW_GENERATE_TIMEOUT_MS } from './src/services/review/reviewRules.ts';
 import { verifiedUsedCorrectly } from './src/services/review/usedCorrectly.ts';
 import { assemblyAvailable, transcribeGemini, transcribeAssembly, transcribeLive } from './server/sttBench.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
@@ -738,6 +738,8 @@ STRICT ANALYSIS RULES (Part B-4):
         parts: [{ text: `Generate the B-4 post-call review report now.` }],
       }],
       config: {
+        // QZ-08: the first pass must not hang the request (the client gives up at 90 s).
+        abortSignal: AbortSignal.timeout(REVIEW_GENERATE_TIMEOUT_MS),
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: {
@@ -823,8 +825,12 @@ STRICT ANALYSIS RULES (Part B-4):
       (Array.isArray(reviewingMistakes) ? reviewingMistakes : []).map((m: any) => m?.id).filter((id: unknown) => typeof id === 'string')
     );
     const verifiedUsed = verifiedUsedCorrectly(parsed.usedCorrectly, primaryCorpus).filter((c) => reviewingIds.has(c.id));
-    const supp = skipSupplement
-      ? { items: [], status: 'skipped' as const }
+    // skipSupplement (QZ-08): the supplemental pass is not run in this request. The reply then has
+    // no extraMistakes / extraMistakesStatus at all, which is what lets the lecture sync (which
+    // runs the pass for any reviewed session whose extras are unset) do it later. Answering
+    // "skipped" here would have been final: the sync never retries a skipped pass.
+    const supp = skipSupplement === true
+      ? null
       : await runLectureSupplement(ai, {
           corpus,
           validationCorpus,
@@ -836,8 +842,8 @@ STRICT ANALYSIS RULES (Part B-4):
         });
 
     const { inputTokens: mainInput, outputTokens: mainOutput } = tokensFromUsageMetadata(response.usageMetadata);
-    const suppInput = supp.usage?.inputTokens || 0;
-    const suppOutput = supp.usage?.outputTokens || 0;
+    const suppInput = supp?.usage?.inputTokens || 0;
+    const suppOutput = supp?.usage?.outputTokens || 0;
     const elapsed = Math.round(performance.now() - start);
 
     res.json({
@@ -846,9 +852,13 @@ STRICT ANALYSIS RULES (Part B-4):
         ...parsed,
         usedCorrectly: verifiedUsed,
         mistakes: verifiedMistakes,
-        extraMistakes: supp.items,
-        extraMistakesStatus: supp.status,
-        ...(supp.error ? { extraMistakesError: supp.error } : {}),
+        ...(supp
+          ? {
+              extraMistakes: supp.items,
+              extraMistakesStatus: supp.status,
+              ...(supp.error ? { extraMistakesError: supp.error } : {}),
+            }
+          : {}),
         trackId: trackId || goalId || 'opic',
         lessonNum: lessonNum || 1,
         lessonTitle: lessonTitle || '',
@@ -864,6 +874,10 @@ STRICT ANALYSIS RULES (Part B-4):
     });
   } catch (err: any) {
     console.error('Review generation error:', err);
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      apiError(res, 504, 'REVIEW_TIMEOUT', '복기 리포트를 만드는 데 시간이 너무 오래 걸렸어요. 잠시 뒤 다시 만들어 주세요.');
+      return;
+    }
     apiError(res, 500, 'REVIEW_FAILED', '복기 리포트를 만들지 못했어요. 잠시 후 다시 만들어 주세요.');
   }
 });

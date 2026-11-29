@@ -12,7 +12,13 @@ import {
   mergeMinuteTranscripts,
   resolveReviewSessionGoal,
   resolveSessionEndMs,
+  reusableSttDraft,
+  runWithConcurrency,
+  TRANSCRIBE_CONCURRENCY,
+  REVIEW_REQUEST_TIMEOUT_MS,
+  REVIEW_GENERATE_TIMEOUT_MS,
 } from '../src/services/review/reviewRules.ts';
+import { groupChunksByMinute } from '../src/services/recording/audioMerge.ts';
 import { buildSaveSessionReviewPayload } from '../src/services/firebase/db.ts';
 import { friendlyError } from '../src/ui/common/friendlyError.ts';
 
@@ -207,4 +213,98 @@ test('reviewPipeline wires shouldAdvanceLesson with the real call duration and l
   assert.match(src, /advanceEligible: shouldAdvanceLesson\(\{ sourceStt, callDurationSec, userTurnCount \}\)/);
   assert.match(src, /countUserTurns\(liveTranscript\)/);
   assert.match(src, /countUserTurns\(sess\?\.liveTranscript\)/);
+});
+
+// ---- PR-07 (QZ-07 / QZ-08) ----
+
+test('groupChunksByMinute maps chunks by Math.floor(index / 6) and keeps a missing minute as null (QZ-07)', () => {
+  // Chunks 3 and 4 are missing, and the whole of minute 1 (6..11) too.
+  const chunks = [0, 1, 2, 5, 12, 13, 17].map((index) => ({ index, blob: `b${index}` }));
+  const slots = groupChunksByMinute(chunks);
+  assert.equal(slots.length, 3);
+  assert.deepEqual(slots[0]?.map((c) => c.index), [0, 1, 2, 5]);
+  assert.equal(slots[1], null);
+  assert.deepEqual(slots[2]?.map((c) => c.index), [12, 13, 17]);
+});
+
+test('groupChunksByMinute does not shift later minutes when a chunk in the middle is missing', () => {
+  // By position (the old way) chunk 7 would land in minute 0 together with 0..4 and 6.
+  const chunks = [0, 1, 2, 4, 5, 6, 7].map((index) => ({ index, blob: index }));
+  const slots = groupChunksByMinute(chunks);
+  assert.deepEqual(slots[0]?.map((c) => c.index), [0, 1, 2, 4, 5]);
+  assert.deepEqual(slots[1]?.map((c) => c.index), [6, 7]);
+});
+
+test('groupChunksByMinute sorts by index, ignores bad indices, and handles empty input', () => {
+  assert.deepEqual(groupChunksByMinute([]), []);
+  const slots = groupChunksByMinute([{ index: 7 }, { index: 1 }, { index: -1 }, { index: Number.NaN }]);
+  assert.deepEqual(slots.map((g) => g?.map((c) => c.index) ?? null), [[1], [7]]);
+});
+
+test('a null (empty) minute is filled from the sttPartial of the same minute, not a neighbour', () => {
+  const merged = mergeMinuteTranscripts(
+    ['first minute', null, 'third minute'],
+    [
+      { minuteIndex: 1, transcript: 'backup for minute 1' },
+      { minuteIndex: 2, transcript: 'backup for minute 2' },
+    ]
+  );
+  assert.equal(merged.text, 'first minute\nbackup for minute 1\nthird minute');
+  assert.equal(merged.source, 'sttPartial_fallback');
+  assert.deepEqual(merged.missingMinutes, []);
+});
+
+test('runWithConcurrency never runs more than the limit at once and keeps the input order', async () => {
+  assert.equal(TRANSCRIBE_CONCURRENCY, 2);
+  let active = 0;
+  let peak = 0;
+  const out = await runWithConcurrency([30, 5, 20, 1, 10], TRANSCRIBE_CONCURRENCY, async (ms, i) => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((r) => setTimeout(r, ms));
+    active--;
+    return i * 10;
+  });
+  assert.deepEqual(out, [0, 10, 20, 30, 40]);
+  assert.equal(peak, 2);
+  assert.deepEqual(await runWithConcurrency([], 2, async () => 1), []);
+  assert.deepEqual(await runWithConcurrency([1, 2], 5, async (n) => n), [1, 2]);
+});
+
+test('reusableSttDraft reuses only a complete final transcript (no fallback text, no empty text)', () => {
+  assert.equal(reusableSttDraft({ transcript: '  I go to school.  ', sourceStt: 'sttFinal' }), 'I go to school.');
+  assert.equal(reusableSttDraft({ transcript: 'x', sourceStt: 'sttPartial_fallback' }), null);
+  assert.equal(reusableSttDraft({ transcript: 'x', sourceStt: 'liveTranscript_fallback' }), null);
+  assert.equal(reusableSttDraft({ transcript: '   ', sourceStt: 'sttFinal' }), null);
+  assert.equal(reusableSttDraft(undefined), null);
+  assert.equal(reusableSttDraft(null), null);
+});
+
+test('review request timeouts: client waits 90 s, the server model call gives up at 75 s', () => {
+  assert.equal(REVIEW_REQUEST_TIMEOUT_MS, 90_000);
+  assert.equal(REVIEW_GENERATE_TIMEOUT_MS, 75_000);
+  assert.ok(REVIEW_GENERATE_TIMEOUT_MS < REVIEW_REQUEST_TIMEOUT_MS);
+});
+
+test('reviewPipeline wires the draft reuse, skipSupplement + 90 s abort, index-based minutes and 2 lanes (QZ-07/08)', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'src/services/review/reviewPipeline.ts'), 'utf8');
+  // Draft: read before any chunk work, chunks are not collected when it exists, and it is saved right after transcription.
+  assert.match(src, /reusableSttDraft\(/);
+  assert.match(src, /if \(!draftText\) \{\s*timer\.start\("collectChunks"\)/);
+  assert.match(src, /saveSessionSttFinalDraft\(userId, sessionId,/);
+  assert.ok(src.indexOf('saveSessionSttFinalDraft(userId') < src.indexOf('authFetch("/api/review"'));
+  // /api/review: no supplemental pass in the request, bounded wait.
+  assert.match(src, /skipSupplement: true/);
+  assert.match(src, /signal: AbortSignal\.timeout\(REVIEW_REQUEST_TIMEOUT_MS\)/);
+  // Minutes come from chunk indices, two at a time; no byte-joined WebM fallback.
+  assert.match(src, /groupChunksByMinute\(chunks\)/);
+  assert.match(src, /runWithConcurrency\(\s*slots,\s*TRANSCRIBE_CONCURRENCY/);
+  assert.doesNotMatch(src, /new Blob\(group, /);
+});
+
+test('server /api/review: model call has a 75 s abort and skipSupplement answers without extras status', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'server.ts'), 'utf8');
+  assert.match(src, /abortSignal: AbortSignal\.timeout\(REVIEW_GENERATE_TIMEOUT_MS\)/);
+  assert.match(src, /skipSupplement === true\s*\? null/);
+  assert.doesNotMatch(src, /status: 'skipped' as const \}\s*:\s*await runLectureSupplement/);
 });

@@ -204,3 +204,62 @@ test('partialTranscribeSetting: default OFF, strict "true" check, error swallowi
   assert.equal(s.getItem(PARTIAL_TRANSCRIBE_KEY), 'false');
   assert.equal(isPartialTranscribeEnabled(s), false);
 });
+
+test('an IndexedDB save failure only logs: the upload and the Firestore metadata still run (CL-14)', async () => {
+  const uploaded: number[] = [];
+  const metas: any[] = [];
+  let deleted = 0;
+  const rec = new ChunkRecorder({
+    ...deps,
+    saveChunkLocally: async () => { throw new Error('QuotaExceededError'); },
+    deleteChunkLocally: async () => { deleted += 1; },
+    uploadAudioFile: async (_u: string, path: string) => { uploaded.push(Number(/chunk_(\d+)_/.exec(path)![1])); return 'https://storage.example/chunk'; },
+    appendSessionChunk: async (_u: string, _s: string, meta: any) => { metas.push(meta); },
+  });
+  await rec.start(stream(), { userId: 'u', sessionId: 'call-idb-fail' });
+  await sleep(450);
+  await rec.stop();
+  await sleep(100);
+  const total = rec.getChunkCount();
+  assert.ok(total >= 2, `expected >= 2 chunks, got ${total}`);
+  assert.equal(uploaded.length, total);
+  assert.equal(metas.length, total);
+  assert.ok(metas.every((m) => m.uploaded === true && m.storageUrl === 'https://storage.example/chunk'));
+  assert.equal(deleted, 0, 'nothing was saved locally, so nothing to delete');
+});
+
+test('a chunk uploaded through the server relay keeps its IndexedDB copy (marked relayUploaded); a Storage URL deletes it (CL-03, X-09)', async () => {
+  const saves: any[] = [];
+  const deletes: string[] = [];
+  const metas: any[] = [];
+  let relay = true;
+  const rec = new ChunkRecorder({
+    ...deps,
+    saveChunkLocally: async (c: any) => { saves.push({ ...c }); },
+    deleteChunkLocally: async (id: string) => { deletes.push(id); },
+    uploadAudioFile: async (_u: string, path: string) =>
+      relay ? `/api/recordings/file?path=${encodeURIComponent(path)}` : 'https://firebasestorage.googleapis.com/v0/b/x/o/y?token=t',
+    appendSessionChunk: async (_u: string, _s: string, meta: any) => { metas.push(meta); },
+  });
+  await rec.start(stream(), { userId: 'u', sessionId: 'call-relay' });
+  await sleep(300);
+  await rec.stop();
+  await sleep(100);
+  const relayedChunks = rec.getChunkCount();
+  assert.ok(relayedChunks >= 1);
+  assert.deepEqual(deletes, [], 'relay-uploaded chunks must stay in IndexedDB');
+  const marked = saves.filter((c) => c.relayUploaded === true);
+  assert.equal(marked.length, relayedChunks);
+  assert.ok(marked.every((c) => c.uploaded === true && c.id.startsWith('call-relay_chunk_')));
+  assert.ok(metas.every((m) => m.uploaded === true && m.storageUrl.startsWith('/api/recordings/file')));
+
+  // Back on direct Storage uploads: the local copy is removed as before.
+  relay = false;
+  saves.length = 0;
+  await rec.start(stream(), { userId: 'u', sessionId: 'call-relay' });
+  await sleep(300);
+  await rec.stop();
+  await sleep(100);
+  assert.ok(deletes.length >= 1);
+  assert.equal(saves.filter((c) => c.relayUploaded === true).length, 0);
+});
