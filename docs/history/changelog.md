@@ -4,6 +4,21 @@
 
 ---
 
+### [2026-11-29 KST] 강의 입력 서버 판정과 발송 마감 뒤 자동 재생성 차단 (최종작업지시서 PR-02)
+- **배경**: 앱을 실행하지 않은 날 아침 피드(`buildFeedToday`)가 전날 `feed.json`에 남아 있던 `st.newMistakes`를 그대로 새 강의 재료로 재사용해 어제 이미 가르친 실수로 강의를 다시 생성하는 문제(`LG-01`, `X-02`)와, 발송 마감(07:30 KST) 이후 저녁 복기 직후 `syncFeedNow`가 `autoRegenerate: true`로 전송되어 이미 발송된 당일 강의를 불필요하게 `force` 재생성하던 문제(`X-03`)가 있었다.
+- **수정**:
+  1. `server/lecture.ts` & `server/feed.ts`: `previousLectureInputNewIds(uid, date)` 읽기 전용 헬퍼(`PREVIOUS_LECTURE_LOOKBACK_DAYS = 7`)를 `server/lecture.ts`(디렉터리 경로 `LECTURE_DIR` 소유 모듈이라 지시서의 `feed.ts` 대신 `lecture.ts`에 두고 `feed.ts`에서 import)에 추가했다. `.data/lectures/{uid}/`를 `mkdir` 없이 읽어 `date` 이전 7일 이내 가장 최근 `status === 'ready'` 상태 파일(`YYYY-MM-DD.json`)의 `inputNewIds`·`newMistakeIds` 합집합을 반환하며 `.tmp`·깨진 JSON·다른 `uid` 파일은 무시한다. `buildFeedToday`는 새 잡 시작 분기(`!lecture || failedLongAgo || interrupted`)에서만 `st.newMistakes`에서 이 집합을 뺀 `freshNew`로 `hasCandidates`를 판정하고 `startJob`에 `freshNew`를 넘긴다(`freshNew`와 `reviewMistakes`가 모두 비면 `startJob` 미호출, 기존 `nothing`/`waiting` 규칙 유지).
+  2. 발송 마감 후 자동 재생성 차단: `LectureState`에 optional `deliveredAt?: string`을 예약 추가했다(쓰기/전송은 PR-10). `server/feed.ts`에 `FEED_DELIVERY_CUTOFF_MIN`(기본 `7 * 60 + 30` = `450`, 환경변수 `FEED_DELIVERY_CUTOFF_MIN`이 `0..1439` 정수가 아니면 기본값)과 `isAfterFeedDeliveryCutoffKst(now)`를 추가하고, `shouldAutoRegenerate`가 KST 마감 시각 이후이거나 `lecture.deliveredAt`이 있으면 `false`를 반환하도록 했다(`buildFeedDiag.autoRegenerateEligible`도 동일 기준 반영).
+  3. 클라이언트 이중 방어: `src/services/feed/feedCutoff.ts`에 순수 함수 `isAfterFeedDeliveryCutoffKst(now)`를 추가하고 `feedService.ts`에서 re-export했으며, `src/App.tsx`의 복기 직후 `syncFeedNow(sessionUser.uid)` 호출 2곳(통화 직후 복기·미완료 세션 복기)에서 cutoff 이후면 `{ autoRegenerate: false }`를 `feedSyncGate` 경로로 전달한다. 저녁 복기가 `autoRegenerate: false`를 저장해도 다음 날 05:00 이후 `buildFeedToday` 첫 생성(start 분기)은 막히지 않는다.
+  4. 자동 재생성 경로 전날 입력 제외(`server/feed.ts`): `shouldAutoRegenerate`의 `novel` 판정과 `maybeAutoRegenerateToday`의 `startJob` 입력(`freshNew`)에서도 `previousLectureInputNewIds(st.uid, lecture.date)`(날짜 없으면 미제외, 필터 후 새 항목 없으면 미시작)를 제외해 05:00~07:30 KST 재전송 시 전날 실수로 `force` 재생성되는 결함을 막았다.
+- **그대로 둔 것**: `maybeAutoRegenerateToday` 경로, 05:00~07:30 KST 사이 새 실수 추가 시 자동 재생성, `today.json` 스키마·`diag.json` 키 집합, `epoch` 펜싱/`splitSpeechText`/`segcache`/`segStore`/`lectureAudioError`/`bootGate`/`lessonPace`/QA 격리/`firestore.rules`/`package.json` 버전.
+- **테스트**: `tests/feedSchedule.test.ts`(전날 `ready` 중복 제외·부분 겹침·전날 `failed` 미제외·이전 파일 없음·`review`만 남음·전날 `autoRegenerate:false` 저장 뒤 다음 날 첫 생성 시작·`previousLectureInputNewIds` 필터링), `tests/lectureForce.test.ts`(07:29/07:30 KST 경계·`deliveredAt` 차단·`FEED_DELIVERY_CUTOFF_MIN` 덮어쓰기 및 잘못된 값 기본값 폴백·`diag`), `tests/feedCutoff.test.ts`(클라이언트 07:29/07:30 KST 및 UTC 날짜 경계 `22:30Z`·`App.tsx` 복기 직후 호출 전달).
+- **고친 기존 테스트**: `tests/feedSchedule.test.ts`(4-5번·6번 테스트의 `after5`를 `2026-11-24T02:00:00.000Z` [11:00 KST] → `2026-11-23T22:00:00.000Z` [07:00 KST]로 이동), `tests/feedDiag.test.ts`(1-3번 테스트의 `now`를 `2026-11-24T02:00:00.000Z` [11:00 KST] → `2026-11-23T22:00:00.000Z` [07:00 KST]로 이동 — 07:30 마감 도입 전 자동 재생성 가능 상태를 검증하던 시각을 05:00~07:30 구간 안으로 최소 수정).
+- **머지 순서**: PR-01 위에 쌓은 PR이므로 PR-01 다음에 머지한다.
+- **사용 모델**: 구현 agy gemini-4-hydrogen-high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
+
+---
+
 ### [2026-11-29 KST] 피드 계약: failed·차단 메타 복구, fetch 타임아웃, 로컬 상태 원자 쓰기 (최종작업지시서 PR-01)
 - **배경**: 11/29 06:11 `GENERATION_FAILED`가 `today.json`에서 `status: 'nothing'`으로 나가 박스(`oncall_feed_wake_run.py`·`oncall_feed_check_run.py`) 및 영어학습봇이 생성 실패를 「오늘은 강의 없음」과 구분하지 못해 07:30 정지 알림이 무력화되고 쿨다운·일일 상한 동안 불필요 폴링이 반복됐다(`X-01`, `LG-02`/`DL-01`, `LG-03`/`DL-02`). 또한 로컬 `feed.json`이 없을 때 Firestore 백업 읽기 예외가 `null`로 삼켜져 일시 장애(5xx/네트워크)가 404와 합쳐졌고(`DL-03`), `loadLectureBackup`·`saveFeedBackup`·`deleteFeedBackup`·`auth.ts` `getKeys()`·`userKey.ts` `fetchKey()`에 fetch 타임아웃이 없었으며(`LG-04`/`DL-06`, `NEW-01`, `NEW-02`), `writeFeedSync`·`writeLectureState`가 `tmp`+`renameSync` 없이 직접 덮어쓰고 있었다(`NEW-03`).
 - **수정**:

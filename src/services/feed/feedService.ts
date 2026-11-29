@@ -13,6 +13,7 @@ import { authJson } from "../api/authFetch";
 import { pickLectureMistakes } from "../lecture/lectureService";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
 import { createFeedSyncGate, type FeedSyncOptions } from "./feedSyncGate";
+export { isAfterFeedDeliveryCutoffKst } from "./feedCutoff";
 
 export function generateFeedSecret(): string {
   const bytes = new Uint8Array(24);

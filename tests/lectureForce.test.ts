@@ -15,6 +15,14 @@ import {
   type LectureState,
 } from '../server/lecture.ts';
 import { wavFromPcm } from '../server/lectureAudioEncode.ts';
+import {
+  FEED_DELIVERY_CUTOFF_MIN,
+  buildFeedDiag,
+  feedDeliveryCutoffMin,
+  isAfterFeedDeliveryCutoffKst,
+  shouldAutoRegenerate,
+  type FeedSyncState,
+} from '../server/feed.ts';
 
 const ai = {} as GoogleGenAI;
 
@@ -284,6 +292,80 @@ test('6) new state stores inputNewIds, inputReviewIds, and inputLatestCreatedAt 
     await done.promise;
     await flushTick();
   } finally {
+    cleanup(uid);
+  }
+});
+
+test('7) shouldAutoRegenerate enforces 07:30 KST delivery cutoff, deliveredAt lock, and FEED_DELIVERY_CUTOFF_MIN env', () => {
+  const uid = uidFor('delivery_cutoff');
+  const date = '2026-11-24';
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  const kst0729 = Date.parse('2026-11-23T22:29:00.000Z');
+  const kst0730 = Date.parse('2026-11-23T22:30:00.000Z');
+  const kst0759 = Date.parse('2026-11-23T22:59:00.000Z');
+  const kst0800 = Date.parse('2026-11-23T23:00:00.000Z');
+  const prevEnv = process.env.FEED_DELIVERY_CUTOFF_MIN;
+  delete process.env.FEED_DELIVERY_CUTOFF_MIN;
+
+  const ready: LectureState = {
+    uid,
+    date,
+    status: 'ready',
+    title: '기존 강의',
+    script: sampleScript,
+    newMistakeIds: ['m1'],
+    reviewMistakeIds: [],
+    inputNewIds: ['m1'],
+    inputReviewIds: [],
+    ttsEngine: 'gemini',
+    createdAt: '2026-11-23T21:00:00.000Z', // 06:00 KST
+    updatedAt: '2026-11-23T21:00:00.000Z',
+  };
+  const st: FeedSyncState = {
+    uid,
+    secret: 'c'.repeat(48),
+    quizCount: 1,
+    newMistakes: [
+      { id: 'm1', myPhrase: 'a1', naturalPhrase: 'b1' },
+      { id: 'm2', myPhrase: 'a2', naturalPhrase: 'b2' },
+    ],
+    reviewMistakes: [],
+    syncedAt: '2026-11-23T22:00:00.000Z', // 07:00 KST
+  };
+
+  try {
+    assert.equal(FEED_DELIVERY_CUTOFF_MIN, 450);
+    assert.equal(isAfterFeedDeliveryCutoffKst(kst0729), false);
+    assert.equal(isAfterFeedDeliveryCutoffKst(kst0730), true);
+    assert.equal(shouldAutoRegenerate(ready, st, kst0729), true);
+    assert.equal(shouldAutoRegenerate(ready, st, kst0730), false);
+    assert.equal(
+      shouldAutoRegenerate({ ...ready, deliveredAt: '2026-11-23T22:10:00.000Z' }, st, kst0729),
+      false
+    );
+
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(ready));
+    assert.equal(buildFeedDiag(st, { date, now: kst0729 }).autoRegenerateEligible, true);
+    assert.equal(buildFeedDiag(st, { date, now: kst0730 }).autoRegenerateEligible, false);
+
+    // Valid env override (08:00 KST = 480)
+    process.env.FEED_DELIVERY_CUTOFF_MIN = '480';
+    assert.equal(feedDeliveryCutoffMin(), 480);
+    assert.equal(shouldAutoRegenerate(ready, st, kst0730), true);
+    assert.equal(shouldAutoRegenerate(ready, st, kst0759), true);
+    assert.equal(shouldAutoRegenerate(ready, st, kst0800), false);
+
+    // Invalid env values fall back to default 450 (07:30 KST)
+    for (const bad of ['-1', '1440', 'abc', '450.5', '']) {
+      process.env.FEED_DELIVERY_CUTOFF_MIN = bad;
+      assert.equal(feedDeliveryCutoffMin(), 450, `expected default 450 for ${JSON.stringify(bad)}`);
+      assert.equal(isAfterFeedDeliveryCutoffKst(kst0729), false);
+      assert.equal(isAfterFeedDeliveryCutoffKst(kst0730), true);
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.FEED_DELIVERY_CUTOFF_MIN;
+    else process.env.FEED_DELIVERY_CUTOFF_MIN = prevEnv;
     cleanup(uid);
   }
 });
