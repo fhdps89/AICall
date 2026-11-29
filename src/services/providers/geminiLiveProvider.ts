@@ -98,6 +98,15 @@ interface LiveConn {
   kickoffSent: boolean;
 }
 
+function newLiveAttemptId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch {
+    /* fall through */
+  }
+  return `a${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class GeminiLiveProvider implements LiveProvider {
   public name = LIVE_MODEL;
 
@@ -117,6 +126,8 @@ export class GeminiLiveProvider implements LiveProvider {
   private messageQueue = createSerialQueue();
   /** 연결·재연결·종료 간 이전 연결 흐름을 무효화하는 세대 번호. */
   private connectionGeneration = 0;
+  /** Shared by the token request and the proxy fallback of one connect attempt (CL-08). */
+  private liveAttemptId = "";
   /** 개별 WebSocket 시도(direct/proxy) 간 잔여 이벤트를 분리하는 소켓 세대 번호. */
   private socketGeneration = 0;
   /** 연결 대기 중 disconnect()가 호출되면 대기 중인 소켓 Promise를 즉시 취소한다. */
@@ -256,6 +267,9 @@ export class GeminiLiveProvider implements LiveProvider {
   private async establishConnection(): Promise<boolean> {
     this.liveUsage.commitTurn();
     const startGen = this.connectionGeneration;
+    // One id per connect attempt: the token request and the proxy fallback right after it share it, so the server
+    // counts them as one Live session start (CL-08).
+    this.liveAttemptId = newLiveAttemptId();
     // 1. Try Ephemeral Token direct connection (2-1 requirement 1, 2, 3)
     let directSucceeded = false;
     console.log("[Live] stage=token_fetch");
@@ -267,6 +281,7 @@ export class GeminiLiveProvider implements LiveProvider {
       const tokenRes = await authFetch("/api/gemini/token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: this.liveAttemptId }),
         signal: tokenAbort.signal,
       }).finally(() => clearTimeout(tokenTimer));
       if (this.connectionGeneration !== startGen) return false;
@@ -540,9 +555,10 @@ export class GeminiLiveProvider implements LiveProvider {
       const baseUrl = `${protocol}//${host}/api/gemini/live`;
       console.log("[Live] stage=proxy_open", baseUrl);
 
+      const sid = `&sid=${encodeURIComponent(this.liveAttemptId)}`;
       const wsUrl = ticket
-        ? `${baseUrl}?ticket=${encodeURIComponent(ticket)}`
-        : `${baseUrl}?token=${encodeURIComponent(idToken)}`;
+        ? `${baseUrl}?ticket=${encodeURIComponent(ticket)}${sid}`
+        : `${baseUrl}?token=${encodeURIComponent(idToken)}${sid}`;
       const socket = new WebSocket(wsUrl);
       const c: LiveConn = {
         socket,

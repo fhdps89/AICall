@@ -9,6 +9,9 @@ import {
   sessionCallSeconds,
   isShortSession,
   previousLectureCutoffIso,
+  previousLectureDroppedIds,
+  carryDroppedCandidates,
+  MAX_DROPPED_CARRY,
   newCandidateCutoffMs,
   SHORT_SESSION_SEC,
   NEW_MISTAKE_FALLBACK_WINDOW_MS,
@@ -349,4 +352,39 @@ test('PR-03: preserving endedAt keeps a 2-minute call excluded under SHORT_SESSI
   });
   assert.equal(got.newMistakes.length, 0);
   assert.equal(got.reviewMistakes.length, 0);
+});
+
+// PR-11 (LG-11): what the previous lecture cut for length comes back as candidates.
+test('previousLectureDroppedIds: dropped ids of the same lecture the cutoff comes from (latest ready before today)', () => {
+  const lectures = [
+    { date: '2026-11-20', status: 'ready', createdAt: '2026-11-20T01:00:00.000Z', droppedIds: ['old'] },
+    { date: '2026-11-21', status: 'ready', createdAt: PRIOR_LECTURE, droppedIds: ['a', 'b'] },
+    { date: '2026-11-22', status: 'ready', createdAt: '2026-11-22T01:00:00.000Z', droppedIds: ['today'] },
+    { date: '2026-11-19', status: 'failed', createdAt: '2026-11-19T01:00:00.000Z', droppedIds: ['failed'] },
+  ];
+  assert.deepEqual(previousLectureDroppedIds(lectures, TODAY), ['a', 'b']);
+  assert.equal(previousLectureCutoffIso(lectures, TODAY), PRIOR_LECTURE);
+  assert.deepEqual(previousLectureDroppedIds([{ date: '2026-11-21', status: 'ready', createdAt: PRIOR_LECTURE }], TODAY), []);
+  assert.deepEqual(previousLectureDroppedIds([], TODAY), []);
+});
+
+test('carryDroppedCandidates: older than the cutoff but never taught -> candidate again; used, QA, graduated, picked, unknown are not', () => {
+  const old = '2026-11-18T01:00:00.000Z'; // before the 11/21 cutoff: pickLectureCandidates would exclude all of these
+  const all = [
+    m({ id: 'd1', createdAt: old }),
+    m({ id: 'd2', createdAt: old }),
+    m({ id: 'used', createdAt: old, lectureDate: '2026-11-21' }),
+    m({ id: 'qa', createdAt: old, source: 'qa' }),
+    m({ id: 'grad', createdAt: old, status: 'graduated' }),
+    m({ id: 'picked', createdAt: old }),
+  ];
+  const out = carryDroppedCandidates(all, ['d1', 'used', 'qa', 'grad', 'picked', 'gone', 'd2'], new Set(['picked']));
+  assert.deepEqual(out.map((c) => c.id), ['d1', 'd2']);
+  // the regular picker still excludes them (that is the bug LG-11 is about)
+  const regular = pickLectureCandidates(all, [], TODAY, { nowIso: NOW, previousLectureCreatedAt: PRIOR_LECTURE });
+  assert.deepEqual(regular.newMistakes.map((c) => c.id), []);
+  // capped
+  const many = Array.from({ length: 20 }, (_, i) => m({ id: `x${i}`, createdAt: old }));
+  assert.equal(carryDroppedCandidates(many, many.map((x) => x.id!), new Set()).length, MAX_DROPPED_CARRY);
+  assert.deepEqual(carryDroppedCandidates(all, [], new Set()), []);
 });

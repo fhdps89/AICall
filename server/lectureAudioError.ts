@@ -23,6 +23,8 @@ export const AUDIO_ERROR_CODES = [
   'UNAVAILABLE',
   'STEP_TIMEOUT',
   'REBUILD_TIMEOUT',
+  'JOB_TIMEOUT',
+  'CALL_BUDGET',
   'NO_AUDIO',
   'FIT_NO_CONVERGE',
   'DISK',
@@ -251,7 +253,10 @@ export function classifyLectureAudioError(
     code = 'REBUILD_TIMEOUT';
     stage = 'rebuild_timeout';
   } else if (/^lecture job timed out/.test(msg)) {
-    code = 'REBUILD_TIMEOUT';
+    // The whole script job ran out of time: not an audio rebuild timeout (LG-12). It follows the retry ladder.
+    code = 'JOB_TIMEOUT';
+  } else if (/^lecture call budget exceeded/.test(msg)) {
+    code = 'CALL_BUDGET';
   } else if (/^lecture (?:TTS|script) timed out/.test(msg) || obj.name === 'TimeoutError') {
     code = 'STEP_TIMEOUT';
   } else if (/TTS 음성 데이터 없음/.test(msg)) {
@@ -393,6 +398,7 @@ export const AUDIO_COOLDOWN_QUOTA_DEFAULT_MS = 120_000;
 
 const LADDER_CODES: ReadonlySet<AudioErrorCode> = new Set<AudioErrorCode>([
   'STEP_TIMEOUT',
+  'JOB_TIMEOUT',
   'UNAVAILABLE',
   'NETWORK',
   'NO_AUDIO',
@@ -403,9 +409,9 @@ const LADDER_CODES: ReadonlySet<AudioErrorCode> = new Set<AudioErrorCode>([
  * How long to wait before the next automatic attempt.
  * - QUOTA_DAILY/AUTH/MODEL_NOT_FOUND/BAD_REQUEST: 6 h (retrying cannot help).
  * - QUOTA (per-minute 429): the server's retry delay clamped to 1–5 min (default 2 min).
- * - STEP_TIMEOUT/UNAVAILABLE/NETWORK/NO_AUDIO/UNKNOWN: ladder by consecutive failures
+ * - STEP_TIMEOUT/JOB_TIMEOUT/UNAVAILABLE/NETWORK/NO_AUDIO/UNKNOWN: ladder by consecutive failures
  *   (`failStreak`, 1-based): 30 s, 5 min, then 30 min.
- * - anything else (REBUILD_TIMEOUT, DISK, FIT_NO_CONVERGE): 30 min.
+ * - anything else (REBUILD_TIMEOUT, CALL_BUDGET, DISK, FIT_NO_CONVERGE): 30 min.
  */
 export function cooldownMsFor(
   code: AudioErrorCode,

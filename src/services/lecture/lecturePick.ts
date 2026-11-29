@@ -70,6 +70,8 @@ export type PreviousLectureHint = {
   date: string;
   status?: string;
   createdAt?: string;
+  /** New ids that lecture cut for length without teaching them (LG-11). */
+  droppedIds?: string[];
 };
 
 export function isQaMistake(m: { source?: string }): boolean {
@@ -135,6 +137,42 @@ export function previousLectureCutoffIso(
     .sort((a, b) => b.date.localeCompare(a.date));
   const cutoff = ready[0]?.createdAt;
   return cutoff && Number.isFinite(Date.parse(cutoff)) ? cutoff : undefined;
+}
+
+/** At most this many cut-for-length ids are carried into the next lecture, so a heavy week cannot snowball. */
+export const MAX_DROPPED_CARRY = 6;
+
+/** Dropped ids of the same lecture `previousLectureCutoffIso` reads (latest ready one before `today`). */
+export function previousLectureDroppedIds(lectures: PreviousLectureHint[], today: string): string[] {
+  const ready = (Array.isArray(lectures) ? lectures : [])
+    .filter((l) => l?.date && l.date < today && l.status === "ready" && l.createdAt)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const ids = ready[0]?.droppedIds;
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id) : [];
+}
+
+/**
+ * Mistakes the previous lecture cut for length are candidates again whatever the new-candidate cutoff says
+ * (they were created before it). Only ones never used in a lecture, not QA, not graduated, and not already
+ * picked; they go after the fresh ones, so a long day cuts them first again.
+ */
+export function carryDroppedCandidates(
+  all: LecturePickMistake[],
+  droppedIds: string[],
+  alreadyIds: Set<string>,
+  max = MAX_DROPPED_CARRY
+): LectureCandidate[] {
+  if (!droppedIds.length) return [];
+  const byId = new Map<string, LecturePickMistake>();
+  for (const m of Array.isArray(all) ? all : []) if (m?.id) byId.set(m.id, m);
+  const out: LectureCandidate[] = [];
+  for (const id of droppedIds) {
+    if (out.length >= max) break;
+    const m = byId.get(id);
+    if (!m || alreadyIds.has(id) || isQaMistake(m) || m.status === "graduated" || m.lectureDate) continue;
+    out.push(toCandidate(m));
+  }
+  return out;
 }
 
 export function newCandidateCutoffMs(opts: {

@@ -934,3 +934,406 @@ test('6b) every TTS call times out (possibly billed) -> the generation is NOT re
     cleanup(uid);
   }
 });
+
+// ---------------------------------------------------------------------------
+// PR-11 (LG-08, LG-11, LG-12, LG-14): script timeout/empty counted, Flex failure counted, renew budget stop,
+// JOB_TIMEOUT ladder, droppedIds
+// ---------------------------------------------------------------------------
+import { ServiceTier } from '@google/genai';
+import {
+  generateScript,
+  lectureGenDiag,
+  previousLectureInputNewIds,
+  startLectureAudioRebuild,
+} from '../server/lecture.ts';
+import { LECTURE_EST_MAX_SEC, LECTURE_MAX_SEC_HARD } from '../server/lectureDuration.ts';
+import {
+  AUDIO_COOLDOWN_DEFAULT_MS,
+  classifyLectureAudioError,
+  cooldownMsFor,
+  retryableFor,
+} from '../server/lectureAudioError.ts';
+import {
+  acquireGenSlot,
+  applyGenRenew,
+  LECTURE_DAILY_CALLS_PER_GEN,
+  genCallBudget,
+} from '../server/lectureGenGuard.ts';
+import { resetLectureTtsFlexStateForTest } from '../server/lecture.ts';
+
+function stFor(uid: string, inputs = twoInputs()): FeedSyncState {
+  return { uid, secret: 'z'.repeat(48), quizCount: 0, newMistakes: inputs, reviewMistakes: [], syncedAt: new Date().toISOString() };
+}
+
+test('LG-08 generateScript: the 90 s step has its own abort, the timeout cancels the request', async () => {
+  const captured: any[] = [];
+  const fakeAi = {
+    models: {
+      generateContent: (req: any) => {
+        captured.push(req);
+        // a request that only ends when it is aborted
+        return new Promise((_res, rej) => req.config.abortSignal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+      },
+    },
+  } as unknown as GoogleGenAI;
+  await assert.rejects(
+    generateScript(fakeAi, '2026-11-25', twoInputs(), [], undefined, { stepTimeoutMs: 30 }),
+    /lecture script timed out after 30ms/
+  );
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].config.abortSignal.aborted, true, 'the request was aborted, not left running');
+  // the job's own signal still cancels it too
+  const jobAc = new AbortController();
+  const p = generateScript(fakeAi, '2026-11-25', twoInputs(), [], jobAc.signal, { stepTimeoutMs: 5_000 });
+  setTimeout(() => jobAc.abort(), 10);
+  await assert.rejects(p);
+  assert.equal(captured[1].config.abortSignal.aborted, true);
+});
+
+test('LG-08: a script call that timed out or came back empty counts as a call (no refund); a 429 still refunds', async () => {
+  const date = '2026-11-25';
+  const cases: Array<[string, () => Promise<never>, number, number]> = [
+    ['timeout', async () => { throw new Error('lecture script timed out after 90000ms'); }, 1, 1],
+    ['empty', async () => { throw new Error('대본 생성 결과가 비어 있습니다.'); }, 1, 1],
+    ['429', async () => { throw Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: 429 }); }, 0, 0],
+  ];
+  for (const [name, fn, genCount, callCount] of cases) {
+    const uid = uidFor(`script_${name}`);
+    try {
+      startLectureJob(ai, uid, date, twoInputs(), [], {
+        generateScriptFn: fn as unknown as LectureGenerateScriptFn,
+        synthesizeFn: async () => silentPcm(),
+        encodeFn: wavEncode,
+      });
+      const failed = await waitForJobSettled(uid, date);
+      assert.equal(failed?.status, 'failed', name);
+      const diag = lectureGenDiag(uid, date);
+      assert.equal(diag.dailyGenCount, genCount, `${name}: genCount`);
+      assert.equal(diag.dailyCallCount ?? 0, callCount, `${name}: callCount`);
+    } finally {
+      cleanup(uid);
+    }
+  }
+});
+
+test('LG-08: a failed Flex try is a request; flex ok = 1 request, flex failed + standard ok = 2, flex failed + all standard failed carries flexRequests', async () => {
+  const audio = () => ({
+    candidates: [{ content: { parts: [{ inlineData: { data: Buffer.alloc(4800).toString('base64'), mimeType: 'audio/L16;rate=24000' } }] } }],
+  });
+  const mk = (onFlex: () => any, onStd: () => any) =>
+    ({ models: { generateContent: async (req: any) => (req.config?.serviceTier === ServiceTier.FLEX ? onFlex() : onStd()) } }) as unknown as GoogleGenAI;
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    resetLectureTtsFlexStateForTest();
+    const ok = await synthesizeGemini(mk(() => audio(), () => audio()), 'Coach: a', false, undefined, { sleepFn: async () => {} });
+    assert.equal(ok.requests, undefined, 'flex worked: one request, nothing extra');
+
+    resetLectureTtsFlexStateForTest();
+    const flexFailed = await synthesizeGemini(
+      mk(() => { throw Object.assign(new Error('boom'), { status: 500 }); }, () => audio()),
+      'Coach: b', false, undefined, { sleepFn: async () => {} }
+    );
+    assert.equal(flexFailed.requests, 2, 'the failed flex try + the standard request');
+
+    resetLectureTtsFlexStateForTest();
+    const err: any = await synthesizeGemini(
+      mk(() => { throw Object.assign(new Error('boom'), { status: 500 }); }, () => { throw Object.assign(new Error('no'), { status: 429 }); }),
+      'Coach: c', false, undefined, { sleepFn: async () => {} }
+    ).then(() => null, (e) => e);
+    assert.ok(err);
+    assert.equal(err.flexRequests, 1);
+  } finally {
+    console.warn = origWarn;
+    resetLectureTtsFlexStateForTest();
+  }
+});
+
+test('LG-08: in a job, the Flex request is added to the billed calls (requests: 2 per segment -> 2 calls per segment)', async () => {
+  const uid = uidFor('flex_count');
+  const date = '2026-11-25';
+  let synth = 0;
+  try {
+    startLectureJob(ai, uid, date, twoInputs(), [], {
+      generateScriptFn: async () => ({ title: 't', items: twoScriptItems(), coachNote: '첫 문장. 둘째 문장.' }),
+      synthesizeFn: async () => {
+        synth += 1;
+        return { ...silentPcm(), requests: 2 };
+      },
+      encodeFn: wavEncode,
+    });
+    const done = await waitForJobSettled(uid, date);
+    assert.equal(done?.status, 'ready');
+    assert.ok(synth > 0);
+    assert.equal(lectureGenDiag(uid, date).dailyCallCount, 1 + 2 * synth, 'script call + 2 per synthesized segment');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+function renewRemote(initial: GenControl = { genCount: 0 }) {
+  let gc: GenControl = { ...initial };
+  const renews: number[] = [];
+  const remote: GenRemote = {
+    async acquire(_d, req) {
+      const d = decideGenAcquire(gc, req);
+      if (!d.ok) return { ok: false, skip: d.skip, gc };
+      gc = d.next;
+      return { ok: true, gc };
+    },
+    async release(_d, rel) {
+      gc = applyGenRelease(gc, rel);
+    },
+    async renew(_d, req) {
+      const r = applyGenRenew(gc, req);
+      if (!r.ok) return { status: 'lost' as const };
+      gc = r.next;
+      renews.push(req.calls ?? 0);
+      return { status: 'ok' as const, callCount: gc.callCount };
+    },
+  };
+  return { remote, get: () => gc, renews };
+}
+
+test('LG-14 slot.renew: sends the calls made so far to the remote, flags overBudget at the budget, release adds only the rest', async () => {
+  const uid = uidFor('renew_calls');
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  const date = '2026-11-25';
+  const T0 = Date.parse('2026-11-25T01:00:00.000Z');
+  const mem = renewRemote();
+  try {
+    const a = await acquireGenSlot(dir, date, { kind: 'job', ttlMs: 60_000, remote: mem.remote, now: T0 });
+    assert.ok(a.ok);
+    if (!a.ok) return;
+    const budget = genCallBudget({ cap: 2 });
+    assert.equal(budget, 2 * LECTURE_DAILY_CALLS_PER_GEN);
+    a.slot.billable.calls = 10;
+    assert.equal(await a.slot.renew(T0 + 60_000), true);
+    assert.equal(mem.get().callCount, 10, 'remote has the 10 calls already');
+    assert.equal(a.slot.overBudget, false);
+    a.slot.billable.calls = 14;
+    await a.slot.renew(T0 + 120_000);
+    assert.deepEqual(mem.renews, [10, 4], 'only the new calls are sent each time');
+    assert.equal(mem.get().callCount, 14);
+    a.slot.billable.calls = budget + 5;
+    assert.equal(await a.slot.renew(T0 + 180_000), true, 'still our lease');
+    assert.equal(a.slot.overBudget, true, 'the day reached its call budget');
+    a.slot.billable.calls = budget + 7;
+    await a.slot.release({ success: false, code: 'CALL_BUDGET', now: T0 + 200_000 });
+    assert.equal(mem.get().callCount, budget + 7, 'release adds only the 2 not yet counted, nothing twice');
+    const diag = lectureGenDiag(uid, date, T0 + 200_000);
+    assert.equal(diag.dailyCallCount, budget + 7, 'local file agrees');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-14 slot.renew: other calls of the day count too (a nearly used budget stops the job at the first heartbeat)', async () => {
+  const uid = uidFor('renew_other');
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  const date = '2026-11-25';
+  const T0 = Date.parse('2026-11-25T01:00:00.000Z');
+  const budget = genCallBudget({ cap: 2 });
+  const mem = renewRemote({ genCount: 0, callCount: budget - 2 });
+  try {
+    const a = await acquireGenSlot(dir, date, { kind: 'job', ttlMs: 60_000, remote: mem.remote, now: T0 });
+    assert.ok(a.ok);
+    if (!a.ok) return;
+    a.slot.billable.calls = 1;
+    await a.slot.renew(T0 + 60_000);
+    assert.equal(a.slot.overBudget, false);
+    a.slot.billable.calls = 2;
+    await a.slot.renew(T0 + 120_000);
+    assert.equal(a.slot.overBudget, true);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-14 end to end: a job that reaches the daily call budget mid-run stops (CALL_BUDGET) instead of finishing every segment', async () => {
+  const uid = uidFor('budget_stop');
+  const date = '2026-11-25';
+  const budget = genCallBudget({ cap: 2 });
+  const mem = renewRemote({ genCount: 0, callCount: budget - 2 }); // 2 calls left: the script + one segment
+  let synth = 0;
+  let ready = false;
+  try {
+    startLectureJob(ai, uid, date, twoInputs(), [], {
+      generateScriptFn: async () => ({ title: 't', items: twoScriptItems(), coachNote: '첫 문장. 둘째 문장.' }),
+      synthesizeFn: async () => {
+        synth += 1;
+        await new Promise((r) => setTimeout(r, 60));
+        return silentPcm();
+      },
+      encodeFn: wavEncode,
+      genRemote: mem.remote,
+      leaseBeatMs: 15,
+      onReady: () => { ready = true; },
+    });
+    const done = await waitForJobSettled(uid, date, undefined, 4000);
+    assert.equal(done?.status, 'failed');
+    assert.equal(done?.audioError?.code, 'CALL_BUDGET');
+    assert.equal(ready, false);
+    assert.ok(synth < 12, `stopped early, ${synth} TTS calls`);
+    const callsAtStop = mem.get().callCount ?? 0;
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(mem.get().callCount, callsAtStop, 'nothing is billed after the stop');
+    assert.ok(callsAtStop >= budget, 'the remote day count includes this job calls');
+    // the gate now refuses a new job for the day (daily_cap)
+    const diag = lectureGenDiag(uid, date);
+    assert.equal(diag.genSkipReason, 'daily_cap');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-12: JOB_TIMEOUT is its own code on the retry ladder (30 s, 5 min, 30 min), not REBUILD_TIMEOUT', () => {
+  const job = classifyLectureAudioError(new Error('lecture job timed out after 900000ms'), { stage: 'script' });
+  assert.equal(job.code, 'JOB_TIMEOUT');
+  assert.equal(classifyLectureAudioError(new Error('audio rebuild timed out after 1800000ms')).code, 'REBUILD_TIMEOUT');
+  assert.equal(retryableFor('JOB_TIMEOUT'), true);
+  assert.equal(cooldownMsFor('JOB_TIMEOUT', { failStreak: 1 }), 30_000);
+  assert.equal(cooldownMsFor('JOB_TIMEOUT', { failStreak: 2 }), 300_000);
+  assert.equal(cooldownMsFor('JOB_TIMEOUT', { failStreak: 3 }), AUDIO_COOLDOWN_DEFAULT_MS);
+  assert.equal(classifyLectureAudioError(new Error('lecture call budget exceeded')).code, 'CALL_BUDGET');
+});
+
+test('LG-12: after a job timeout the feed waits for the ladder cooldown; after INTERRUPTED (restart) it retries at once', async () => {
+  const uid = uidFor('timeout_ladder');
+  const date = '2026-11-25';
+  const kst10 = Date.parse(`${date}T01:00:00.000Z`); // 10:00 KST, after the 05:00 gate
+  try {
+    startLectureJob(ai, uid, date, twoInputs(), [], { jobTimeoutMs: 40, runJobFn: () => new Promise(() => {}) });
+    await new Promise((r) => setTimeout(r, 120));
+    const failed = readLectureState(uid, date);
+    assert.equal(failed?.status, 'failed');
+    assert.equal(failed?.error, 'TIMED_OUT', 'the feed contract (PR-01) keeps this error string');
+    assert.equal(failed?.audioError?.code, 'JOB_TIMEOUT');
+    const waitMs = Date.parse(failed!.audioRetryAfter!) - Date.parse(failed!.updatedAt);
+    assert.ok(waitMs >= 25_000 && waitMs <= 35_000, `first rung is 30 s, got ${waitMs}`);
+
+    // Re-date the failure to 10:00 KST so the 05:00 gate does not depend on when the suite runs.
+    const file = path.join(DATA_DIR, 'lectures', uid, `${date}.json`);
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    disk.updatedAt = new Date(kst10).toISOString();
+    disk.audioRetryAfter = new Date(kst10 + 30_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify(disk));
+    const retryAfter = kst10 + 30_000;
+    let starts = 0;
+    const startJob = ((..._a: any[]) => { starts += 1; return readLectureState(uid, date)!; }) as any;
+    buildFeedToday(ai, stFor(uid), 'https://example.test', { date, now: retryAfter - 1000, startJob, genRemote: null });
+    assert.equal(starts, 0, 'cooldown not over: no new job');
+    buildFeedToday(ai, stFor(uid), 'https://example.test', { date, now: retryAfter + 1000, startJob, genRemote: null });
+    assert.equal(starts, 1, 'cooldown over: retried');
+
+    // INTERRUPTED: a "generating" file with no running job (server restart) is retried at once
+    const uid2 = uidFor('interrupted_now');
+    const dir2 = path.join(DATA_DIR, 'lectures', uid2);
+    fs.mkdirSync(dir2, { recursive: true });
+    const nowIso = new Date(kst10).toISOString();
+    fs.writeFileSync(path.join(dir2, `${date}.json`), JSON.stringify({ uid: uid2, date, status: 'generating', newMistakeIds: [], reviewMistakeIds: [], ttsEngine: 'gemini', createdAt: nowIso, updatedAt: nowIso }));
+    let starts2 = 0;
+    try {
+      buildFeedToday(ai, stFor(uid2), 'https://example.test', {
+        date, now: kst10, genRemote: null,
+        startJob: ((..._a: any[]) => { starts2 += 1; return readLectureState(uid2, date)!; }) as any,
+      });
+      assert.equal(starts2, 1);
+    } finally {
+      cleanup(uid2);
+    }
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-11: LECTURE_EST_MAX_SEC equals the post-TTS hard cap (370 s)', () => {
+  assert.equal(LECTURE_MAX_SEC_HARD, 370);
+  assert.equal(LECTURE_EST_MAX_SEC, 370);
+});
+
+test('LG-11: items cut for length are recorded in droppedIds and are NOT excluded the next day', async () => {
+  const uid = uidFor('dropped');
+  const date = '2026-11-25';
+  const nextDate = '2026-11-26';
+  const inputs = [...twoInputs(), { id: 'm3', myPhrase: 'She like it', naturalPhrase: 'She likes it', createdAt: '2026-11-25T00:02:00.000Z' }];
+  try {
+    startLectureJob(ai, uid, date, inputs, [], {
+      // the script keeps m1 and m2: m3 was cut by the length budget
+      generateScriptFn: async () => ({ title: 't', items: twoScriptItems(), coachNote: '첫 문장. 둘째 문장.' }),
+      synthesizeFn: async () => silentPcm(),
+      encodeFn: wavEncode,
+    });
+    const ready = await waitForJobSettled(uid, date);
+    assert.equal(ready?.status, 'ready');
+    assert.deepEqual(ready?.newMistakeIds, ['m1', 'm2']);
+    assert.deepEqual(ready?.inputNewIds, ['m1', 'm2', 'm3']);
+    assert.deepEqual(ready?.droppedIds, ['m3']);
+
+    // PR-02 filter: taught ids are excluded the next day, the dropped one is not
+    const prev = previousLectureInputNewIds(uid, nextDate);
+    assert.deepEqual([...prev].sort(), ['m1', 'm2']);
+
+    let candidates: string[] = [];
+    buildFeedToday(ai, stFor(uid, [...inputs, { id: 'm4', myPhrase: 'new one', naturalPhrase: 'a new one' }]), 'https://example.test', {
+      date: nextDate,
+      now: Date.parse(`${nextDate}T01:00:00.000Z`),
+      genRemote: null,
+      startJob: ((_a: any, _u: string, d: string, n: LectureMistakeInput[]) => {
+        candidates = n.map((m) => m.id);
+        return { ...ready!, date: d, status: 'generating' };
+      }) as any,
+    });
+    assert.deepEqual(candidates, ['m3', 'm4'], 'm3 (dropped) is a candidate again; m1/m2 (taught) are not');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-11: an id that is both dropped and taught (stale droppedIds) stays excluded', () => {
+  const uid = uidFor('dropped_taught');
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    const nowIso = '2026-11-25T01:00:00.000Z';
+    fs.writeFileSync(path.join(dir, '2026-11-25.json'), JSON.stringify({
+      uid, date: '2026-11-25', status: 'ready', newMistakeIds: ['a', 'b'], reviewMistakeIds: [], inputNewIds: ['a', 'b', 'c'],
+      droppedIds: ['b', 'c'], ttsEngine: 'gemini', createdAt: nowIso, updatedAt: nowIso,
+    }));
+    assert.deepEqual([...previousLectureInputNewIds(uid, '2026-11-26')].sort(), ['a', 'b']);
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-13: playback recovery (ignoreCooldown false) waits out the failure cooldown, an explicit rebuild (true) does not', () => {
+  const uid = uidFor('rebuild_cd');
+  const date = '2026-11-25';
+  const dir = path.join(DATA_DIR, 'lectures', uid);
+  fs.mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  try {
+    fs.writeFileSync(path.join(dir, `${date}.gen.json`), JSON.stringify({ genCount: 1, cooldownUntil: new Date(now + 3 * 3600_000).toISOString(), cooldownCode: 'AUTH' }));
+    const payload = {
+      script: twoScriptItems(), title: 't', coachNote: '첫 문장. 둘째 문장.', newMistakeIds: ['m1', 'm2'], reviewMistakeIds: [],
+      inputNewIds: ['m1', 'm2'], inputReviewIds: [], ttsEngine: 'gemini', createdAt: new Date(now - 3600_000).toISOString(), itemCount: 2,
+    };
+    const blocked = startLectureAudioRebuild(ai, uid, date, payload, { ignoreCooldown: false, synthesizeFn: async () => silentPcm(), encodeFn: wavEncode });
+    assert.equal(blocked.error, LECTURE_GEN_SKIPPED);
+    assert.ok(blocked.audioRetryAfter && Date.parse(blocked.audioRetryAfter) > now);
+    assert.equal(lectureRebuildInFlight(uid, date), undefined);
+    const forced = startLectureAudioRebuild(ai, uid, date, payload, { ignoreCooldown: true, synthesizeFn: async () => silentPcm(), encodeFn: wavEncode });
+    assert.notEqual(forced.error, LECTURE_GEN_SKIPPED);
+    assert.equal(forced.audioStatus, 'rebuilding');
+  } finally {
+    cleanup(uid);
+  }
+});
+
+test('LG-13 wiring: the rebuild route and the client send ignoreCooldown only when asked', () => {
+  const server = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  assert.match(server, /ignoreCooldown: req\.body\?\.ignoreCooldown === true/);
+  const client = fs.readFileSync(new URL('../src/services/lecture/lectureService.ts', import.meta.url), 'utf8');
+  assert.match(client, /if \(opts\.ignoreCooldown\) body\.ignoreCooldown = true;/);
+  assert.match(client, /rebuildLectureAudio\(lecture, \{ ignoreCooldown: opts\.ignoreCooldown === true \}\)/);
+});

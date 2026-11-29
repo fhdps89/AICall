@@ -402,6 +402,8 @@ export interface SessionData {
   b5AppliedAt?: string;
   advancePending?: boolean;
   usageRecordedAt?: string;
+  /** The final-transcription minutes of this call were added to usage (once per session, QZ-16). */
+  sttUsageRecordedAt?: string;
   lastChunkAt?: string;
   lastTranscriptAt?: string;
   status: "in-progress" | "pending_review" | "done";
@@ -631,6 +633,23 @@ export async function markSessionUsageRecorded(userId: string, sessionId: string
   try {
     await updateDoc(sessionRef, {
       usageRecordedAt: now,
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * The post-call review recorded this session's transcription minutes: a retried review must not add them again.
+ * (Separate from `usageRecordedAt`, which marks the recovered call minutes of an interrupted call.)
+ */
+export async function markSessionSttUsageRecorded(userId: string, sessionId: string): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  try {
+    await updateDoc(sessionRef, {
+      sttUsageRecordedAt: now,
       updatedAt: now,
     });
   } catch (error) {

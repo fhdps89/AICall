@@ -99,8 +99,9 @@ test('failedJobScriptBackup: only a failed state with a script becomes ready/mis
   assert.equal(out.script?.length, 1);
   assert.equal(failedJobScriptBackup({ ...st, script: [] }), null);
   assert.equal(failedJobScriptBackup({ ...st, status: 'ready' }), null);
-  // TIMED_OUT / INTERRUPTED are retried right away on the same server, so no cooldown is carried over.
-  assert.equal(out.audioRetryAfter, undefined);
+  // INTERRUPTED is retried right away on the same server, so no cooldown is carried over (PR-11, LG-12: TIMED_OUT keeps its).
+  assert.equal(failedJobScriptBackup({ ...st, error: 'INTERRUPTED' })!.audioRetryAfter, undefined);
+  assert.equal(out.audioRetryAfter, st.audioRetryAfter);
   assert.equal(failedJobScriptBackup({ ...st, error: 'GENERATION_FAILED' })!.audioRetryAfter, st.audioRetryAfter);
 });
 
@@ -272,14 +273,14 @@ test('saveLectureFailureBackup: a days doc holding only genControl (lease + coun
   }
 });
 
-test('same server after TIMED_OUT: the script-only backup does not replace the local failed state, so the feed retries right away', async () => {
+test('same server after INTERRUPTED: the script-only backup does not replace the local failed state, so the feed retries right away', async () => {
   const uid = uidFor('same_server');
   const date = '2026-11-27';
   const realFetch = globalThis.fetch;
   const fs_ = fakeFirestore();
   (globalThis as any).fetch = fs_.fetchFn;
   try {
-    const local = { ...failedWithScript(uid, date), audioRetryAfter: new Date(Date.now() + 30 * 60_000).toISOString() };
+    const local = { ...failedWithScript(uid, date), error: 'INTERRUPTED', audioRetryAfter: new Date(Date.now() + 30 * 60_000).toISOString() };
     const dir = path.join(DATA_DIR, 'lectures', uid);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(local));
@@ -295,28 +296,28 @@ test('same server after TIMED_OUT: the script-only backup does not replace the l
     await ensureTodayLecture(ai, st, date, { restoreLecture: (() => { restored += 1; return null; }) as any, genRemote: null });
     assert.equal(restored, 0);
     assert.equal(readLectureState(uid, date)?.status, 'failed');
-    assert.equal(readLectureState(uid, date)?.error, 'TIMED_OUT');
+    assert.equal(readLectureState(uid, date)?.error, 'INTERRUPTED');
 
     let started = 0;
     buildFeedToday(ai, st, 'https://example.test', {
       date, genRemote: null,
       startJob: ((..._a: any[]) => { started += 1; return readLectureState(uid, date)!; }) as any,
     });
-    assert.equal(started, 1, 'TIMED_OUT is retried immediately from the local script');
+    assert.equal(started, 1, 'INTERRUPTED is retried immediately from the local script');
   } finally {
     (globalThis as any).fetch = realFetch;
     cleanup(uid);
   }
 });
 
-test('new server after a TIMED_OUT job: audio rebuild starts without waiting for a cooldown', async () => {
+test('new server after an INTERRUPTED job: audio rebuild starts without waiting for a cooldown', async () => {
   const uid = uidFor('new_server_timeout');
   const date = '2026-11-27';
   const realFetch = globalThis.fetch;
   const fs_ = fakeFirestore();
   (globalThis as any).fetch = fs_.fetchFn;
   try {
-    await saveLectureFailureBackup(secret, { ...failedWithScript(uid, date), audioRetryAfter: new Date(Date.now() + 30 * 60_000).toISOString() });
+    await saveLectureFailureBackup(secret, { ...failedWithScript(uid, date), error: 'INTERRUPTED', audioRetryAfter: new Date(Date.now() + 30 * 60_000).toISOString() });
     const st: FeedSyncState = {
       uid, secret, quizCount: 10,
       newMistakes: [{ id: 'm1', myPhrase: 'I go yesterday', naturalPhrase: 'I went yesterday' }],

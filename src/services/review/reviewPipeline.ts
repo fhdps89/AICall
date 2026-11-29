@@ -40,6 +40,7 @@ import {
   advanceGoalAfterCompletedCall,
   deleteCallMistakesForSession,
   markSessionB5Applied,
+  markSessionSttUsageRecorded,
   saveSessionSttFinalDraft,
   setSessionAdvancePending,
   updateSessionReviewFields,
@@ -57,6 +58,8 @@ import {
   REVIEW_REQUEST_TIMEOUT_MS,
   reusableSttDraft,
   runWithConcurrency,
+  transcribeStopReason,
+  type TranscribeStopReason,
   shouldAdvanceLesson,
   TRANSCRIBE_CONCURRENCY,
 } from "./reviewRules";
@@ -162,11 +165,10 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
 
     // QZ-08: an earlier try of this call's review already ran the whole final transcription and
     // saved it right away. Reuse it: no chunk download, no transcription request.
-    const draftText = reusableSttDraft(
-      await getSessionById(userId, sessionId)
-        .then((s) => s?.sttFinal)
-        .catch(() => null)
-    );
+    // QZ-16: the session document is read once here and reused by every step below (it used to be read up to
+    // five times per run). The call is over, so its transcript, chunk list and partials no longer change.
+    const sessionSnap = await getSessionById(userId, sessionId).catch(() => null);
+    const draftText = reusableSttDraft(sessionSnap?.sttFinal);
     if (draftText) {
       sttFinalText = draftText;
       sourceStt = "sttFinal";
@@ -188,13 +190,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
         if (chunks.length === 0) {
           const validLocal = localChunks.filter((c) => c && c.blob && c.blob.size > 0);
           const localMap = new Map<number, Blob>(validLocal.map((c) => [c.index, c.blob]));
-          let remoteChunks: RecordingChunkMeta[] | undefined;
-          try {
-            const sessionDoc = await getSessionById(userId, sessionId);
-            remoteChunks = sessionDoc?.recordingChunks;
-          } catch (fetchErr) {
-            console.warn("[ReviewPipeline] Failed to fetch session chunks:", fetchErr);
-          }
+          const remoteChunks: RecordingChunkMeta[] | undefined = sessionSnap?.recordingChunks;
 
           const sources = planChunkSources(remoteChunks, Array.from(localMap.keys()));
           if (sources.length > 0) {
@@ -266,7 +262,10 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
             body: JSON.stringify({ audioBase64: base64, mimeType: (audio.type || "audio/webm").split(";")[0] }),
           });
           const data = await res.json();
-          if (!data.ok || typeof data.transcript !== "string") throw new Error(`transcribe-final ${res.status}`);
+          if (!data.ok || typeof data.transcript !== "string") {
+            // `code` (NO_SERVER_KEY ...) lets the loop below stop instead of retrying (QZ-17).
+            throw Object.assign(new Error(`transcribe-final ${res.status}`), { code: data?.code, status: res.status });
+          }
           return data.transcript.trim();
         };
 
@@ -285,6 +284,9 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
         };
 
         let completedMinutes = 0;
+        // QZ-17: set by the first request that fails because the user's request limit is used up or the server has
+        // no key. Retrying, or sending the next minutes, only burns more of the limit the review request needs.
+        let stopReason: TranscribeStopReason | null = null;
         // One entry per minute: text ("" = silence), or null when the request failed twice or the
         // minute has no chunk at all (both are filled from the same minute's in-call backup).
         // Two minutes at a time (QZ-08); results keep the minute order.
@@ -293,13 +295,22 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           TRANSCRIBE_CONCURRENCY,
           async (group, i): Promise<string | null> => {
             if (!group) return null;
+            if (stopReason) {
+              completedMinutes += 1;
+              return null;
+            }
             let text: string | null = null;
             // One retry: a single dropped request must not cost the whole verbatim transcript.
-            for (let attempt = 0; attempt < 2 && text === null; attempt++) {
+            for (let attempt = 0; attempt < 2 && text === null && !stopReason; attempt++) {
               try {
                 text = await transcribeMinute(group);
               } catch (minuteErr) {
                 console.warn(`[ReviewPipeline] Final transcribe for minute ${i + 1} failed (try ${attempt + 1}):`, minuteErr);
+                const why = transcribeStopReason(minuteErr);
+                if (why) {
+                  stopReason = why;
+                  console.warn(`[ReviewPipeline] Transcription stopped (${why}); the rest is filled from the in-call transcript`);
+                }
               }
             }
             completedMinutes += 1;
@@ -310,25 +321,25 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
 
         let partials: MinutePartial[] = [];
         if (minuteTexts.some((t) => t === null)) {
-          try {
-            partials = (await getSessionById(userId, sessionId))?.sttPartial || [];
-          } catch (partErr) {
-            console.warn("[ReviewPipeline] Could not load sttPartial to fill failed minutes:", partErr);
-          }
+          partials = sessionSnap?.sttPartial || [];
         }
         const mergedStt = mergeMinuteTranscripts(minuteTexts, partials);
         if (mergedStt.missingMinutes.length > 0) {
           console.warn(`[ReviewPipeline] ${mergedStt.missingMinutes.length}/${slots.length} minutes could not be transcribed`);
         }
         if (mergedStt.text) {
-          // B-10 usage: verbatim transcription minutes (from session start/end)
-          getSessionById(userId, sessionId)
-            .then((sd) => {
-              const end = sd?.endedAt || sd?.lastChunkAt;
-              const mins = sd?.startedAt && end ? Math.max(0, (Date.parse(end) - Date.parse(sd.startedAt)) / 60000) : 0;
-              if (mins > 0) return recordUsage(userId, { sttMinutes: mins, sttEngine: "gemini" });
-            })
-            .catch(() => {});
+          // B-10 usage: verbatim transcription minutes (from session start/end), once per session: a retried
+          // review (QZ-16) finds `sttUsageRecordedAt` and adds nothing.
+          if (!sessionSnap?.sttUsageRecordedAt) {
+            const end = sessionSnap?.endedAt || sessionSnap?.lastChunkAt;
+            const mins =
+              sessionSnap?.startedAt && end ? Math.max(0, (Date.parse(end) - Date.parse(sessionSnap.startedAt)) / 60000) : 0;
+            if (mins > 0) {
+              void Promise.resolve(recordUsage(userId, { sttMinutes: mins, sttEngine: "gemini" }))
+                .then(() => markSessionSttUsageRecorded(userId, sessionId))
+                .catch(() => {});
+            }
+          }
 
           finalTextCandidate = mergedStt.text;
           finalSourceCandidate = mergedStt.source;
@@ -368,15 +379,8 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
     if (!sttFinalText) {
       timer.start("fallback");
       try {
-        let fallbackPartials: SttPartialItem[] = [];
-        try {
-          const sessionDoc = await getSessionById(userId, sessionId);
-          if (sessionDoc?.sttPartial && sessionDoc.sttPartial.length > 0) {
-            fallbackPartials = sessionDoc.sttPartial;
-          }
-        } catch (partErr) {
-          console.warn("[ReviewPipeline] Could not load sttPartial fallback:", partErr);
-        }
+        const fallbackPartials: SttPartialItem[] =
+          sessionSnap?.sttPartial && sessionSnap.sttPartial.length > 0 ? sessionSnap.sttPartial : [];
 
         const decided = decideSttSource({
           finalText: finalTextCandidate,
@@ -458,7 +462,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
     // Step 4 & 5: Build today lesson directive prompt and call /api/review
     let currentLessonTitle = "";
     let review!: SessionReviewData;
-    const sess = await getSessionById(userId, sessionId).catch(() => null);
+    const sess = sessionSnap;
     const qaNow = sess?.source === "qa" || isQaMode();
     const startMs = sess?.startedAt ? Date.parse(sess.startedAt) : Number.NaN;
     const endMs = resolveSessionEndMs(sess);

@@ -84,6 +84,8 @@ export interface GenRenewReq {
   now: number;
   /** The slot holds a remote lease it acquired: its absence means someone else finished the day (lost). */
   expectLease?: boolean;
+  /** Billable calls made since the last heartbeat that has not been added to callCount yet (LG-14). */
+  calls?: number;
 }
 
 export interface GenReleaseReq {
@@ -114,13 +116,23 @@ export interface GenRemote {
     | { ok: 'unavailable' }
   >;
   release(date: string, rel: GenReleaseReq): Promise<void>;
-  /** Heartbeat. 'lost' = another live holder owns the lease now (fence this job). Optional for old fakes. */
-  renew?(date: string, req: GenRenewReq): Promise<'ok' | 'lost' | 'unavailable'>;
+  /**
+   * Heartbeat. 'lost' = another live holder owns the lease now (fence this job). Optional for old fakes.
+   * The object form also reports the day's callCount after this heartbeat so the slot can check the budget.
+   */
+  renew?(date: string, req: GenRenewReq): Promise<RenewStatus | { status: RenewStatus; callCount?: number }>;
 }
+
+export type RenewStatus = 'ok' | 'lost' | 'unavailable';
 
 export interface GenSlot {
   token: string;
   billable: { calls: number };
+  /**
+   * Set by `renew` once the day's billable calls (this slot's included) reach the call budget (LG-14):
+   * the job must stop (`aborted = true`) instead of spending the next unit.
+   */
+  overBudget: boolean;
   /** Heartbeat; false when another holder took the lease over (the job must stop). */
   renew(now?: number): Promise<boolean>;
   release(o: {
@@ -272,7 +284,7 @@ export function decideGenAcquire(
     at,
     until: nextMidnightKstIso(req.now),
   };
-  const callBudget = req.callBudget ?? req.cap * LECTURE_DAILY_CALLS_PER_GEN;
+  const callBudget = genCallBudget(req);
   if ((gc.callCount ?? 0) >= callBudget) return { ok: false, skip: capSkip };
   if (req.kind === 'rebuild') {
     if ((gc.rebuildCount ?? 0) >= (req.rebuildCap ?? LECTURE_DAILY_REBUILD_CAP_DEFAULT)) {
@@ -309,11 +321,21 @@ export function applyGenRenew(
 ): { ok: true; next: GenControl; write: boolean } | { ok: false } {
   if (!gc.lease) return req.expectLease ? { ok: false } : { ok: true, next: gc, write: false };
   if (gc.lease.token !== req.token) return { ok: false };
+  const calls = Math.max(0, Math.trunc(req.calls ?? 0));
   return {
     ok: true,
     write: true,
-    next: { ...gc, lease: { ...gc.lease, beatAt: new Date(req.now).toISOString() } },
+    next: {
+      ...gc,
+      ...(calls > 0 ? { callCount: Math.min(100_000, (gc.callCount ?? 0) + calls) } : {}),
+      lease: { ...gc.lease, beatAt: new Date(req.now).toISOString() },
+    },
   };
+}
+
+/** The call budget a slot of this request runs under (same formula as the acquire check). */
+export function genCallBudget(req: Pick<GenAcquireReq, 'callBudget' | 'cap'>): number {
+  return req.callBudget ?? req.cap * LECTURE_DAILY_CALLS_PER_GEN;
 }
 
 export function applyGenRelease(gc: GenControl, rel: GenReleaseReq): GenControl {
@@ -457,28 +479,43 @@ function makeSlot(
   const billable = { calls: 0 };
   let released = false;
   let fenced = false;
+  // Calls already added to callCount by heartbeats, per store: release adds only the rest (LG-14).
+  let localReported = 0;
+  let remoteReported = 0;
   const until = new Date(req.now + req.ttlMs).toISOString();
+  const budget = genCallBudget(req);
   const slot: GenSlot = {
     token,
     billable,
+    overBudget: false,
     renew: async (nowOverride?: number) => {
       if (released) return !fenced;
       if (fenced) return false;
       const now = nowOverride ?? Date.now();
+      const total = slot.billable.calls;
       const rr: GenRenewReq = { owner: req.owner, token, kind: req.kind, until, now, ...(remoteAcquired ? { expectLease: true } : {}) };
       const cur = readLocalGenFile(dir, date);
-      const localRes = applyGenRenew(sanitizeGenControl(cur), { ...rr, expectLease: false });
+      const localRes = applyGenRenew(sanitizeGenControl(cur), { ...rr, expectLease: false, calls: total - localReported });
+      let dayCalls = cur.callCount ?? 0;
       if (localRes.ok && localRes.write) {
         writeLocalGenFile(dir, date, {
           ...localRes.next,
           ...(cur.leaseMode ? { leaseMode: cur.leaseMode } : {}),
           ...(cur.lastSkip ? { lastSkip: cur.lastSkip } : {}),
         });
+        localReported = total;
+        dayCalls = localRes.next.callCount ?? 0;
       }
       let remoteLost = false;
       if (remote?.renew) {
         try {
-          remoteLost = (await remote.renew(date, rr)) === 'lost';
+          const raw = await remote.renew(date, { ...rr, calls: total - remoteReported });
+          const status = typeof raw === 'string' ? raw : raw.status;
+          if (status === 'ok') {
+            remoteReported = total;
+            if (typeof raw === 'object' && typeof raw.callCount === 'number') dayCalls = Math.max(dayCalls, raw.callCount);
+          }
+          remoteLost = status === 'lost';
         } catch (err: any) {
           console.warn('[lecture] remote gen renew failed:', err?.name || 'error');
         }
@@ -488,6 +525,8 @@ function makeSlot(
         fenced = true;
         return false;
       }
+      // Budget was only checked at acquire; a job that keeps calling past it is stopped here (LG-14).
+      if (dayCalls >= budget) slot.overBudget = true;
       return true;
     },
     release: async (o) => {
@@ -512,7 +551,7 @@ function makeSlot(
       };
 
       const cur = readLocalGenFile(dir, date);
-      const nextGc = applyGenRelease(sanitizeGenControl(cur), rel);
+      const nextGc = applyGenRelease(sanitizeGenControl(cur), { ...rel, calls: Math.max(0, calls - localReported) });
       const nextLocal: LocalGenFile = {
         ...nextGc,
         ...(cur.leaseMode ? { leaseMode: cur.leaseMode } : {}),
@@ -520,8 +559,9 @@ function makeSlot(
       writeLocalGenFile(dir, date, nextLocal);
 
       if (remote) {
+        const remoteRel = { ...rel, calls: Math.max(0, calls - remoteReported) };
         try {
-          await remote.release(date, remoteAcquired ? { ...rel, expectLease: true } : rel);
+          await remote.release(date, remoteAcquired ? { ...remoteRel, expectLease: true } : remoteRel);
         } catch (err: any) {
           console.warn('[lecture] remote gen release failed:', err?.name || 'error');
         }

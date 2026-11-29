@@ -34,6 +34,7 @@ import { LIVE_STATUS_TEXT } from "../../services/providers/liveStatusText";
 import { getChunkRecorder } from "../../services/recording/chunkRecorder";
 import { formatWrittenAnswer, WRITTEN_ANSWER_MAX_LENGTH } from "./micCheck";
 import { RECONNECT_NOTICE_DELAY_MS, resolveReconnectUiState } from "./reconnectNotice";
+import { createLatestDebouncer, type LatestDebouncer } from "../../services/session/latestDebouncer";
 import { getPreferredVoice } from "../../services/settings/voicePreferenceDefault";
 import {
   PhoneOff,
@@ -127,6 +128,20 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
   // Guards 통화 종료 against a double tap (it would finalize and review the call twice).
   const hangingUpRef = useRef<boolean>(false);
   const [hangingUp, setHangingUp] = useState<boolean>(false);
+
+  // CL-07: the live transcript is written 3 s after the last piece (at most 20 s late), at once on turnComplete and
+  // when the effect is torn down; the hang-up path cancels it because finalizeCallSession writes the full transcript.
+  // Lives in a ref so a "다시 시도" re-connect (same call, PR-07) keeps one queue and one pending value.
+  const transcriptWriterRef = useRef<LatestDebouncer<LiveTranscriptItem[]> | null>(null);
+  if (!transcriptWriterRef.current) {
+    transcriptWriterRef.current = createLatestDebouncer<LiveTranscriptItem[]>(
+      (all) =>
+        (sessionCreatePromiseRef.current || Promise.resolve())
+          .then(() => (userId ? updateSessionLiveTranscript(userId, sessionIdRef.current, all) : undefined))
+          .catch(() => {}),
+      { delayMs: 3000, maxWaitMs: 20000 }
+    );
+  }
 
   const ensureSessionCreated = (): Promise<void> => {
     if (!userId) return Promise.resolve();
@@ -295,10 +310,11 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         onTranscriptLogged: (_item, allTranscripts) => {
           // B-3 Requirement 3: Continuous live transcript saving to Firestore
           if (userId && !isCancelled && sessionCreatedRef.current) {
-            (sessionCreatePromiseRef.current || Promise.resolve())
-              .then(() => updateSessionLiveTranscript(userId, currentSessionId, allTranscripts))
-              .catch(() => {});
+            transcriptWriterRef.current?.push(allTranscripts);
           }
+        },
+        onTurnComplete: () => {
+          if (!isCancelled) void transcriptWriterRef.current?.flush();
         },
         onStatusChange: (newStatus, msg) => {
           if (isCancelled) return;
@@ -345,6 +361,8 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
       }
       if (modelSpeakingTimeoutRef.current) clearTimeout(modelSpeakingTimeoutRef.current);
       getChunkRecorder().stop().catch(() => {});
+      // Leaving without the hang-up path (error exit, re-connect): what was said so far must not be lost.
+      if (!hangingUpRef.current) void transcriptWriterRef.current?.flush();
       provider.disconnect().catch(() => {});
     };
   }, [userId, goal, lessonIndex, placeholders, enablePartialTranscribe, attempt, textOnly]);
@@ -460,6 +478,7 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
     }
 
     if (userId) {
+      transcriptWriterRef.current?.cancel(); // the full transcript goes out with the finalize write below
       await finalizeCallSession(userId, sessionIdRef.current, {
         liveTranscript: finalTranscripts,
         connectionPath: stats.connectionPath,

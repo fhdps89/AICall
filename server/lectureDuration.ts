@@ -9,7 +9,8 @@ export const LECTURE_MAX_SEC_HARD = 370;
 export const LECTURE_MAX_SEC_GUARD = 369.8;
 export const LECTURE_TARGET_SEC = 365;
 export const LECTURE_MAX_FALLBACK_PAD_SEC = 5;
-export const LECTURE_EST_MAX_SEC = 420;
+/** Pre-TTS estimate budget; equal to the post-TTS hard cap so items are dropped before TTS is paid for (LG-11). */
+export const LECTURE_EST_MAX_SEC = LECTURE_MAX_SEC_HARD;
 
 export const SLOT = {
   open: { base: 0.6, min: 0.3, max: 1.5 },

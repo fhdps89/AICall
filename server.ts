@@ -11,7 +11,7 @@ import { ensureUserGeminiKey, getUserSuppliedKey } from './server/userKey.ts';
 import { backupAndRetirePrevious, persistLectureBackups, saveLectureFailureBackup, createFeedGenRemote } from './server/feedStore.ts';
 import { issueWsTicket, authenticateWsUpgrade } from './server/wsTicket.ts';
 import { getFeedSegStore } from './server/lectureSegStore.ts';
-import { geminiLimit, clusterLimit, checkLiveSessionStart } from './server/rateLimit.ts';
+import { geminiLimit, clusterLimit, checkGeminiCall, checkLiveSessionStart, isTtsTextTooLong, TTS_MAX_TEXT_CHARS, feedIpLimit, feedMissCache } from './server/rateLimit.ts';
 import { DATA_DIR, startLectureJob, startLectureAudioRebuild, readLectureState, lectureAudioPath, lectureHasLocalScript, lectureStatusPayload, recordLectureBackupResult, kstToday, LECTURE_AUDIO_MISSING, LECTURE_AUDIO_SCRIPT_MISSING, LECTURE_AUDIO_REBUILD_TIMED_OUT, LECTURE_GEN_SKIPPED } from './server/lecture.ts';
 import type { LectureState } from './server/lecture.ts';
 import { sanitizeLectureInputs } from './server/lectureMaterial.ts';
@@ -343,6 +343,15 @@ app.post('/api/gemini/token', requireAuth, geminiLimit, async (req: Request, res
       return;
     }
 
+    // CL-08: a direct connection never touches the WebSocket upgrade, so the daily Live session cap is counted here.
+    // The client sends the same sessionId on the proxy fallback that may follow; that second start is not charged again.
+    const live = checkLiveSessionStart(res.locals.user.uid as string, req.body?.sessionId);
+    if (!live.ok) {
+      res.setHeader('Retry-After', String(live.retryAfterSec));
+      res.status(429).json({ ok: false, error: live.error, code: 'rate_limited' });
+      return;
+    }
+
     // GoogleGenAI with apiVersion v1alpha for authTokens support
     const ai = new GoogleGenAI({
       apiKey: key,
@@ -388,6 +397,11 @@ app.post('/api/gemini/tts', requireAuth, geminiLimit, async (req: Request, res: 
 
   if (!text || typeof text !== 'string' || !text.trim()) {
     res.status(400).json({ error: '변환할 텍스트가 없습니다.' });
+    return;
+  }
+  // CL-20: previews and review phrases are short; a longer text is a bug or abuse and TTS is billed by length.
+  if (isTtsTextTooLong(text)) {
+    res.status(400).json({ error: `텍스트가 너무 깁니다. ${TTS_MAX_TEXT_CHARS}자 이하로 보내 주세요.`, code: 'TEXT_TOO_LONG' });
     return;
   }
 
@@ -1425,7 +1439,8 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, async (req: Req
       : undefined;
     const feed = await feedForUidRestoring(uid, bearerToken(req));
     const state = startLectureAudioRebuild(ai, uid, day, payload, {
-      ignoreCooldown: true,
+      // LG-13: playback recovery waits out the failure cooldown; only an explicit rebuild sends ignoreCooldown.
+      ignoreCooldown: req.body?.ignoreCooldown === true,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
       segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s, isCurrent) => {
@@ -1490,6 +1505,7 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
     autoRegenerate: autoRegenerate !== false,
   };
   writeFeedSync(state);
+  feedMissCache.delete(secret); // a secret that was a miss a minute ago is a real feed now (DL-05)
   const today = kstToday();
   const ai = createGenAI();
   try {
@@ -1533,10 +1549,10 @@ function feedBaseUrl(req: Request): string {
   });
 }
 
-app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request, res: Response) => {
+app.get(['/feed/:secret/today', '/feed/:secret/today.json'], feedIpLimit, async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForRoute(String(req.params.secret), res);
+  const st = await loadFeedForRoute(String(req.params.secret), res, { missCache: feedMissCache });
   if (!st) return;
   const date = kstToday();
   const ai = createGenAI();
@@ -1552,28 +1568,30 @@ app.get(['/feed/:secret/today', '/feed/:secret/today.json'], async (req: Request
   else res.type('html').send(renderFeedHtml(today));
 });
 
-// PR-10: the box reports a Telegram delivery (secret-only like the GET routes; no rate limit here, that is PR-11).
-app.post('/feed/:secret/delivered', async (req: Request, res: Response) => {
+// PR-10: the box reports a Telegram delivery (secret-only like the GET routes). PR-11 puts it behind the same
+// per-IP bucket and miss cache: it reads Firestore for an unknown secret just like the GETs, and the box calls it
+// a few times a day, far below 30 requests a minute.
+app.post('/feed/:secret/delivered', feedIpLimit, async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  await handleFeedDelivered(String(req.params.secret), req.body, res);
+  await handleFeedDelivered(String(req.params.secret), req.body, res, { missCache: feedMissCache });
 });
 
-app.get('/feed/:secret/today/diag.json', async (req: Request, res: Response) => {
+app.get('/feed/:secret/today/diag.json', feedIpLimit, async (req: Request, res: Response) => {
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex');
-  const st = await loadFeedForRoute(String(req.params.secret), res);
+  const st = await loadFeedForRoute(String(req.params.secret), res, { missCache: feedMissCache });
   if (!st) return;
   res.json(buildFeedDiag(st, { date: kstToday() }));
 });
 
-app.get('/feed/:secret/audio/:file', async (req: Request, res: Response) => {
+app.get('/feed/:secret/audio/:file', feedIpLimit, async (req: Request, res: Response) => {
   const m = /^(\d{4}-\d{2}-\d{2})\.(wav|m4a|mp3)$/.exec(String(req.params.file));
   if (!m) {
     res.status(404).send('Not found');
     return;
   }
-  const st = await loadFeedForRoute(String(req.params.secret), res);
+  const st = await loadFeedForRoute(String(req.params.secret), res, { missCache: feedMissCache });
   if (!st) return;
   const date = m[1];
   if (date === kstToday()) {
@@ -1710,7 +1728,7 @@ app.post('/api/mistakes/clusters', requireAuth, clusterLimit, async (req: Reques
 
   try {
     const result = await computeMistakeClusters(
-      { getGenAI: createGenAI },
+      { getGenAI: createGenAI, allowNamingCall: () => checkGeminiCall(res.locals.user.uid as string).ok },
       res.locals.user.uid,
       validated.items
     );
@@ -1760,7 +1778,7 @@ async function startServer() {
         authenticateWsUpgrade(request.url || '/', { verifyIdToken: verifyFirebaseIdToken })
           .then(async (user) => {
             if (needsUserKey()) await ensureUserGeminiKey(user.idToken, user.uid).catch(() => {});
-            const lim = checkLiveSessionStart(user.uid);
+            const lim = checkLiveSessionStart(user.uid, new URL(request.url || '/', 'http://localhost').searchParams.get('sid') || undefined);
             if (!lim.ok) {
               console.warn('[Gemini Live] stage=ws_rate_limited', user.uid);
               const body = JSON.stringify({ ok: false, error: lim.error, code: 'rate_limited' });

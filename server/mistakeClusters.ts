@@ -111,6 +111,11 @@ export interface MistakeClustersDeps {
   namingTimeoutMs?: number;
   generateClusterNames?: (clusters: ClusterNamingInput[]) => Promise<ClusterNamingResult>;
   getGenAI?: () => GoogleGenAI | null;
+  /**
+   * Asked right before a naming (Gemini) call. False = the user's Gemini call limit is used up: no call is made and
+   * the clusters get their fallback names (QZ-15). The server passes `checkGeminiCall(uid)`.
+   */
+  allowNamingCall?: () => boolean;
   logger?: (message: string) => void;
 }
 
@@ -199,9 +204,46 @@ function readUserClusterCache(filePath: string): UserClusterCache {
 function writeUserClusterCacheAtomic(filePath: string, cache: UserClusterCache): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(cache), 'utf-8');
   fs.renameSync(tmpPath, filePath);
+}
+
+/**
+ * Cache writes go one after another per file (QZ-15). Each one re-reads the file, merges this request's view on
+ * top of it and writes atomically, so two requests of the same user (two tabs) no longer overwrite each other's
+ * read-modify-write. The promise resolves when that write has been attempted; it never rejects.
+ */
+const cacheWriteChains = new Map<string, Promise<void>>();
+
+function enqueueCacheWrite(
+  filePath: string,
+  build: (onDisk: UserClusterCache) => UserClusterCache,
+  onError: (err: unknown) => void
+): Promise<void> {
+  const prev = cacheWriteChains.get(filePath) ?? Promise.resolve();
+  const next = prev.then(() => {
+    try {
+      writeUserClusterCacheAtomic(filePath, build(readUserClusterCache(filePath)));
+    } catch (err) {
+      onError(err);
+    }
+  });
+  cacheWriteChains.set(filePath, next);
+  void next.then(() => {
+    if (cacheWriteChains.get(filePath) === next) cacheWriteChains.delete(filePath);
+  });
+  return next;
+}
+
+function mergeCaches(onDisk: UserClusterCache, mine: UserClusterCache): UserClusterCache {
+  const names: Record<string, CachedNameEntry> = { ...mine.names };
+  // Names another request saved meanwhile stay, but only the ones that are still valid (this request cleaned its own).
+  for (const [key, entry] of Object.entries(onDisk.names)) {
+    if (key in names) continue;
+    if (isValidClusterName(sanitizeLine(entry?.name), sanitizeLine(entry?.description))) names[key] = entry;
+  }
+  return { v: 1, embeddings: { ...onDisk.embeddings, ...mine.embeddings }, names };
 }
 
 function pruneCache(
@@ -425,12 +467,19 @@ export async function computeMistakeClusters(
             vec: encodeVecBase64(vec),
           };
         }
-        try {
-          writeUserClusterCacheAtomic(cacheFile, pruneCache(cache, activeIds));
-        } catch (err) {
-          const name = err instanceof Error ? err.name : 'Error';
-          log(`[MistakeClusters] cache write warning name=${name}`);
+        const batchEmbeddings: Record<string, CachedEmbeddingEntry> = {};
+        for (let k = 0; k < batchVectors.length; k++) {
+          const id = items[missIndices[batchStart + k]].id;
+          batchEmbeddings[id] = cache.embeddings[id];
         }
+        void enqueueCacheWrite(
+          cacheFile,
+          (onDisk) => pruneCache({ ...onDisk, embeddings: { ...onDisk.embeddings, ...batchEmbeddings } }, activeIds),
+          (err) => {
+            const name = err instanceof Error ? err.name : 'Error';
+            log(`[MistakeClusters] cache write warning name=${name}`);
+          }
+        );
       },
     });
 
@@ -509,16 +558,18 @@ export async function computeMistakeClusters(
 
     try {
       let namingRes: ClusterNamingResult | null = null;
-      if (deps.generateClusterNames) {
+      const ai = deps.generateClusterNames ? null : (deps.getGenAI?.() ?? null);
+      if (!deps.generateClusterNames && !ai) {
+        // no Gemini client: nothing to call, fallback names
+      } else if (deps.allowNamingCall && !deps.allowNamingCall()) {
+        log('[MistakeClusters] naming skipped: Gemini call limit');
+      } else if (deps.generateClusterNames) {
         namingRes = await runWithTimeout(
           () => deps.generateClusterNames!(missingForNaming),
           namingTimeout
         );
-      } else {
-        const ai = deps.getGenAI?.() ?? null;
-        if (ai) {
-          namingRes = await defaultGenerateClusterNames(ai, missingForNaming, namingTimeout);
-        }
+      } else if (ai) {
+        namingRes = await defaultGenerateClusterNames(ai, missingForNaming, namingTimeout);
       }
 
       if (namingRes) {
@@ -590,12 +641,14 @@ export async function computeMistakeClusters(
   }
   cache.names = cleanedNames;
 
-  try {
-    writeUserClusterCacheAtomic(cacheFile, pruneCache(cache, activeIds, activeKeys));
-  } catch (err) {
-    const name = err instanceof Error ? err.name : 'Error';
-    log(`[MistakeClusters] cache write warning name=${name}`);
-  }
+  await enqueueCacheWrite(
+    cacheFile,
+    (onDisk) => pruneCache(mergeCaches(onDisk, cache), activeIds, activeKeys),
+    (err) => {
+      const name = err instanceof Error ? err.name : 'Error';
+      log(`[MistakeClusters] cache write warning name=${name}`);
+    }
+  );
 
   return {
     ok: true,

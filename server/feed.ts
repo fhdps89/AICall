@@ -264,6 +264,8 @@ export interface FeedRouteResponse {
 
 export interface LoadFeedRouteDeps extends LoadFeedDeps {
   loadFeed?: (secret: string, deps?: LoadFeedDeps) => Promise<FeedSyncState | null>;
+  /** Remembers "no such secret" for a few minutes so repeated guesses skip Firestore (DL-05). Opt-in; the server passes one. */
+  missCache?: { has(secret: string, now?: number): boolean; add(secret: string, now?: number): void };
 }
 
 /** Resolve feed state for public /feed/:secret/* routes, writing 404 or 503 Retry-After responses. */
@@ -273,9 +275,17 @@ export async function loadFeedForRoute(
   deps: LoadFeedRouteDeps = {}
 ): Promise<FeedSyncState | null> {
   const load = deps.loadFeed || loadFeedForSecret;
+  const cacheable = !!deps.missCache && isValidFeedSecret(secret);
+  const now = deps.now ?? Date.now();
+  if (cacheable && deps.missCache!.has(secret, now)) {
+    res.status(404).send('Not found');
+    return null;
+  }
   try {
     const st = await load(secret, deps);
     if (!st) {
+      // Only a definite "not found" is remembered; a Firestore failure throws below and is never cached.
+      if (cacheable) deps.missCache!.add(secret, now);
       res.status(404).send('Not found');
       return null;
     }
@@ -812,8 +822,9 @@ export function buildFeedToday(
     (Number.isFinite(retryAfterMs)
       ? now >= retryAfterMs
       : now - Date.parse(lecture.updatedAt || lecture.createdAt) > FAILED_RETRY_COOLDOWN_MS);
-  // A job cut off by a server restart did not fail on its own, so it is retried right away.
-  const interrupted = lecture?.status === 'failed' && (lecture.error === 'INTERRUPTED' || lecture.error === 'TIMED_OUT');
+  // A job cut off by a server restart did not fail on its own, so it is retried right away. A job that timed out
+  // (TIMED_OUT, code JOB_TIMEOUT) did fail: it follows its retry ladder cooldown like any other failure (LG-12).
+  const interrupted = lecture?.status === 'failed' && lecture.error === 'INTERRUPTED';
   const startJob = opts.startJob || startLectureJob;
   const genRemote = opts.genRemote !== undefined ? opts.genRemote : createFeedGenRemote(st.secret);
   const beforeStart = isBeforeFeedStartKst(now);
