@@ -9,6 +9,8 @@ import { db } from "../firebase/config";
 import { uploadAudioFile } from "../firebase/storage";
 import {
   createPendingRetryRunner,
+  isServerRelayUrl,
+  RELAY_KEPT_CHUNK_TTL_MS,
   type RetryPendingOptions,
   type RetryPendingResult,
 } from "../firebase/uploadPolicy";
@@ -27,6 +29,11 @@ export interface LocalRecordingChunk {
   createdAt: string;
   uploaded: boolean;
   uploadError?: string;
+  /**
+   * 서버 중계(컨테이너 로컬 파일)로만 올라간 조각. 서버가 재시작되면 그 파일이 사라질 수 있어
+   * 복기가 끝날 때까지 이 기기의 사본을 지우지 않는다(CL-03/X-09). 재업로드 대상에서도 빠진다.
+   */
+  relayUploaded?: boolean;
 }
 
 const DB_NAME = "OneCallRecordingsDB";
@@ -94,7 +101,8 @@ export async function deleteChunkLocally(id: string): Promise<void> {
 }
 
 /**
- * Get all unuploaded chunks for a specific session
+ * Get every local chunk of a session, including the ones kept only because the server relay
+ * holds their sole remote copy (review source; see LocalRecordingChunk.relayUploaded).
  */
 export async function getPendingChunksForSession(sessionId: string): Promise<LocalRecordingChunk[]> {
   try {
@@ -125,11 +133,12 @@ async function readAllPendingChunksFromDb(): Promise<LocalRecordingChunk[]> {
 }
 
 /**
- * Get all unuploaded chunks across all sessions (for recovery)
+ * Get all unuploaded chunks across all sessions (for recovery). Chunks kept after a server-relay
+ * upload are not pending uploads, so they are left out (use getPendingChunksForSession for review).
  */
 export async function getAllPendingChunks(): Promise<LocalRecordingChunk[]> {
   try {
-    return await readAllPendingChunksFromDb();
+    return (await readAllPendingChunksFromDb()).filter((c) => c.relayUploaded !== true);
   } catch (err) {
     console.warn("[IndexedDB] Failed to get all pending chunks:", err);
     return [];
@@ -180,8 +189,24 @@ export async function deletePendingChunks(
   });
 }
 
+/**
+ * 복기가 저장된 통화의, 중계로만 올라가 남겨 둔 조각을 이 기기에서 지운다(CL-03/X-09).
+ * 아직 올라가지 않은 조각은 건드리지 않는다(재업로드 대상).
+ */
+export async function deleteRelayKeptChunks(sessionId: string): Promise<number> {
+  return deletePendingChunks((c) => c.sessionId === sessionId && c.relayUploaded === true);
+}
+
+/** 복기를 끝내지 않은 채 오래 남은 중계 보관 조각(기본 7일 초과)을 정리한다. */
+async function purgeExpiredRelayKeptChunks(nowMs: number = Date.now()): Promise<number> {
+  return deletePendingChunks((c) => c.relayUploaded === true && nowMs - c.timestamp > RELAY_KEPT_CHUNK_TTL_MS);
+}
+
 const pendingRetryRunner = createPendingRetryRunner<LocalRecordingChunk, string>({
-  getPending: getAllPendingChunks,
+  getPending: async () => {
+    purgeExpiredRelayKeptChunks().catch(() => {});
+    return getAllPendingChunks();
+  },
   onStart: (count) => {
     console.log(`[IndexedDB] Found ${count} pending unuploaded chunks. Retrying upload...`);
   },
@@ -224,6 +249,12 @@ const pendingRetryRunner = createPendingRetryRunner<LocalRecordingChunk, string>
       console.warn(`[IndexedDB] Could not sync re-uploaded chunk #${chunk.index} to Firestore:`, dbErr);
     }
 
+    if (isServerRelayUrl(storageUrl)) {
+      // 중계 파일은 서버 재시작 때 사라질 수 있다: 사본을 남기고 재업로드 대상에서만 뺀다(CL-03).
+      await saveChunkLocally({ ...chunk, uploaded: true, relayUploaded: true });
+      console.log(`[IndexedDB] Relayed chunk #${chunk.index} (${chunk.sessionId}); local copy kept until review`);
+      return;
+    }
     // 업로드 성공 후 IndexedDB에서 로컬 조각 제거
     await deleteChunkLocally(chunk.id);
     console.log(`[IndexedDB] Re-uploaded and removed chunk #${chunk.index} (${chunk.sessionId})`);

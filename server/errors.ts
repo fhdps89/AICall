@@ -12,6 +12,7 @@ export type ApiErrorCode =
   | 'TTS_FAILED'
   | 'TRANSCRIBE_FAILED'
   | 'REVIEW_FAILED'
+  | 'REVIEW_TIMEOUT'
   | 'QUIZ_FAILED'
   | 'COACH_FAILED'
   | 'LECTURE_FAILED'

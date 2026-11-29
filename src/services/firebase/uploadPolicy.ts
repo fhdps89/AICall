@@ -7,6 +7,14 @@ export const DEFAULT_DIRECT_TIMEOUT_MS = 12_000;
 export const DEFAULT_DIRECT_COOLDOWN_MS = 10 * 60 * 1000;
 export const RECENT_CHUNK_GRACE_MS = 30_000;
 
+/** 서버 중계 업로드(/api/recordings/upload-chunk)가 돌려주는, 컨테이너 로컬 파일을 가리키는 URL 인가. */
+export function isServerRelayUrl(url?: string | null): boolean {
+  return typeof url === "string" && url.startsWith("/api/recordings/file");
+}
+
+/** 중계로만 올라간 조각을 복기 완료 뒤에도 기기에 남겨 두는 최대 기간(복기를 끝내지 않은 통화 정리용). */
+export const RELAY_KEPT_CHUNK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface ChunkUploaderOptions<TBlob = unknown> {
   direct: (path: string, blob: TBlob) => Promise<string>;
   relay: (path: string, blob: TBlob) => Promise<string>;

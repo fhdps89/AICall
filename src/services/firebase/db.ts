@@ -748,6 +748,24 @@ export async function saveSessionReview(
 }
 
 /**
+ * Save the finished final transcript on the session right after transcription, before the review
+ * is generated, so a failed review request can be redone without transcribing the audio again.
+ * Writes the same sttFinal field saveSessionReview later overwrites; status stays as it is.
+ */
+export async function saveSessionSttFinalDraft(
+  userId: string,
+  sessionId: string,
+  sttFinal: SttFinalData
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  try {
+    await updateDoc(sessionRef, { sttFinal, updatedAt: new Date().toISOString() });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
  * Record when B-5 mistake outcomes (usedCorrectly/repeatedMistakes) were applied to this session
  * so retrying a failed review save does not re-apply them.
  */

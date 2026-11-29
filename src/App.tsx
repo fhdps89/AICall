@@ -31,7 +31,7 @@ import {
   SessionReviewData,
   SttFinalData,
 } from "./services/firebase/db";
-import { getAllPendingChunks, retryPendingUploads } from "./services/recording/chunkIndexedDb";
+import { getPendingChunksForSession, retryPendingUploads } from "./services/recording/chunkIndexedDb";
 import { isPartialTranscribeEnabled } from "./services/recording/partialTranscribeSetting";
 import { createRecoveredUsageRecorder } from "./services/session/recoveredUsage";
 import { recordUsage } from "./services/usage/usageService";
@@ -670,9 +670,11 @@ export const App: React.FC = () => {
       setIsGeneratingReview(true);
       setReviewProgressStep("1/3 저장된 녹음을 정리하고 받아쓰는 중...");
       try {
-        const localChunks = (await getAllPendingChunks())
-          .filter((c) => c.sessionId === session.id)
-          .map((c) => ({ index: c.index, blob: c.blob }));
+        // Includes chunks kept only because the server relay holds their sole remote copy (CL-03).
+        const localChunks = (await getPendingChunksForSession(session.id)).map((c) => ({
+          index: c.index,
+          blob: c.blob,
+        }));
         const result = await runPostCallReview({
           userId: sessionUser.uid,
           sessionId: session.id,

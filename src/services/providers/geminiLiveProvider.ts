@@ -29,7 +29,7 @@ import {
   describeClientMessage,
   redactSocketUrl,
 } from "./liveWire";
-import { MAX_KICKOFF_ATTEMPTS, shouldSendKickoff, isTutorOutput } from "./liveKickoff";
+import { MAX_KICKOFF_ATTEMPTS, keepsCallState, shouldSendKickoff, isTutorOutput } from "./liveKickoff";
 import { isCorrectionMemoEnabled } from "../settings/correctionMemoSetting";
 import {
   appendMemoToSystemPrompt,
@@ -147,6 +147,10 @@ export class GeminiLiveProvider implements LiveProvider {
   private recordDest: MediaStreamAudioDestinationNode | null = null;
   private deviceChangeTimer: ReturnType<typeof setTimeout> | null = null;
   private swappingMic = false;
+  /** 마이크 캡처(getUserMedia~그래프 구성)가 진행 중인지. retryMic 중복 호출 방지. */
+  private micInitInFlight = false;
+  /** Which initAudioCapture owns `micInitInFlight`: an older one finishing late must not clear a newer one's flag. */
+  private micInitToken = 0;
   private playbackScheduler: PlaybackSchedulerState = createScheduler();
   private interruptCount = 0;
   private activeSources: AudioBufferSourceNode[] = [];
@@ -183,10 +187,11 @@ export class GeminiLiveProvider implements LiveProvider {
     this.connectStartedAt = Date.now();
     this.playbackScheduler = createScheduler();
     this.interruptCount = 0;
-    // resumeToken 없이 새 Live 맥락을 열 때만 튜터 발화 여부·kickoff 횟수·토큰 누적기를 초기화한다.
+    // 새 통화(resumeToken도 sameCall도 없음)일 때만 튜터 발화 여부·kickoff 횟수·토큰 누적기·교정 메모를 초기화한다.
     // 내부 재연결(triggerReconnection -> establishConnection)은 connect()를 거치지 않고,
-    // resumeToken 재개 역시 동일 통화 맥락이므로 누적 합계를 유지한 채 직전 pending 턴만 커밋한다.
-    if (!options.resumeToken) {
+    // resumeToken 재개와 같은 화면의 「다시 시도」(sameCall)도 동일 통화 맥락이므로
+    // 누적 합계를 유지한 채 직전 pending 턴만 커밋한다(CL-02).
+    if (!keepsCallState(options)) {
       this.tutorSpoke = false;
       this.kickoffAttempts = 0;
       this.liveUsage.reset();
@@ -210,7 +215,7 @@ export class GeminiLiveProvider implements LiveProvider {
     // block or fail the connection. On failure we only show guidance.
     const micPromise = options.skipMic
       ? Promise.resolve()
-      : this.initAudioCapture()
+      : this.initAudioCapture(connectGen)
           .then(() => console.log("[Live] stage=mic_ready"))
           .catch((err: any) => {
             if (connectGen !== this.connectionGeneration) return;
@@ -1221,8 +1226,46 @@ export class GeminiLiveProvider implements LiveProvider {
     this.sendTextPrompt(promptText);
   }
 
+  /**
+   * 마이크 배너 「다시 시도」(CL-02): Live 연결·토큰 누적값·튜터 발화 상태는 그대로 두고 마이크 캡처만 다시 연다.
+   * 연결 자체가 없거나(options 없음) 이미 마이크가 열려 있거나 캡처가 진행 중이면 false.
+   */
+  public async retryMic(): Promise<boolean> {
+    if (!this.options || this.options.skipMic || this.mediaStream || this.micInitInFlight) return false;
+    const gen = this.connectionGeneration;
+    try {
+      await this.initAudioCapture(gen);
+      if (gen !== this.connectionGeneration) return false;
+      console.log("[Live] stage=mic_ready (retry)");
+      return this.mediaStream !== null;
+    } catch (err: any) {
+      if (gen !== this.connectionGeneration) return false;
+      console.warn("[Live] stage=mic_failed (retry)", err?.cause || err);
+      this.options?.onMicWarning?.(
+        err?.message || "마이크를 쓸 수 없어요. 튜터 목소리는 들을 수 있지만 말하려면 마이크를 확인해 주세요."
+      );
+      return false;
+    }
+  }
+
+  /** 마이크 캡처 도중(await 이후) 세대가 바뀌었을 때 방금 연 장치를 즉시 닫는다(CL-09). */
+  private releaseStaleMic(stream: MediaStream | null, ctx: AudioContext | null): void {
+    stream?.getTracks().forEach((t) => t.stop());
+    if (this.mediaStream === stream) this.mediaStream = null;
+    if (ctx) {
+      if (this.inputAudioCtx === ctx) this.inputAudioCtx = null;
+      try {
+        void Promise.resolve(ctx.close()).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   // Audio Capture Setup (16kHz 16-bit PCM little-endian)
-  private async initAudioCapture(): Promise<void> {
+  // connectGen: 이 캡처를 시작한 연결 세대. 권한 팝업·resume 대기 중 연결 실패/종료로 세대가 바뀌면
+  // 열린 마이크 트랙과 AudioContext 를 즉시 닫고 조용히 끝낸다(CL-09).
+  private async initAudioCapture(connectGen: number): Promise<void> {
     if (this.mediaStream) return;
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1237,26 +1280,54 @@ export class GeminiLiveProvider implements LiveProvider {
     } catch {
       // ignore
     }
+    this.micInitInFlight = true;
+    const micInitToken = ++this.micInitToken;
     try {
-      this.mediaStream = await navigator.mediaDevices.getUserMedia(GeminiLiveProvider.MIC_CONSTRAINTS);
-    } catch (err: any) {
-      const name = err?.name || "";
-      const e: any = new Error(
-        name === "NotAllowedError" || name === "SecurityError"
-          ? "마이크 권한이 꺼져 있어요. 브라우저 주소창의 마이크 권한을 허용해 주세요."
-          : "마이크를 찾지 못했어요. 이어폰·브라우저 권한을 확인해 주세요."
-      );
-      e.code = "MIC_UNAVAILABLE";
-      e.cause = err;
-      throw e;
-    }
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(GeminiLiveProvider.MIC_CONSTRAINTS);
+      } catch (err: any) {
+        const name = err?.name || "";
+        const e: any = new Error(
+          name === "NotAllowedError" || name === "SecurityError"
+            ? "마이크 권한이 꺼져 있어요. 브라우저 주소창의 마이크 권한을 허용해 주세요."
+            : "마이크를 찾지 못했어요. 이어폰·브라우저 권한을 확인해 주세요."
+        );
+        e.code = "MIC_UNAVAILABLE";
+        e.cause = err;
+        throw e;
+      }
+      if (connectGen !== this.connectionGeneration) {
+        this.releaseStaleMic(stream, null);
+        return;
+      }
+      this.mediaStream = stream;
 
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
-    if (this.inputAudioCtx.state === "suspended") {
-      await this.inputAudioCtx.resume().catch(() => {});
+      let ctx: AudioContext | null = null;
+      try {
+        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+        ctx = new AudioContextClass({ sampleRate: 16000 }) as AudioContext;
+        this.inputAudioCtx = ctx;
+        if (ctx.state === "suspended") {
+          await ctx.resume().catch(() => {});
+        }
+        if (connectGen !== this.connectionGeneration) {
+          this.releaseStaleMic(stream, ctx);
+          return;
+        }
+        this.setupMicGraph();
+      } catch (err) {
+        // 그래프를 만들지 못하면 열린 장치를 남기지 않는다(재시도가 막히지 않게).
+        this.releaseStaleMic(stream, ctx);
+        throw err;
+      }
+    } finally {
+      if (this.micInitToken === micInitToken) this.micInitInFlight = false;
     }
+  }
 
+  private setupMicGraph(): void {
+    if (!this.inputAudioCtx || !this.mediaStream) return;
     const source = this.inputAudioCtx.createMediaStreamSource(this.mediaStream);
     this.micSource = source;
     this.recordDest = this.inputAudioCtx.createMediaStreamDestination();
