@@ -279,3 +279,74 @@ test('synthesizeGemini: with less than 30 s of the job budget left no call is ma
   );
   assert.equal(calls, 0);
 });
+
+test('synthesizeGemini: flex:true with too little job budget skips the Flex side trip (0 calls at all)', async () => {
+  const tiers: unknown[] = [];
+  const fakeAi = {
+    models: {
+      generateContent: async (req: any) => {
+        tiers.push(req.config?.serviceTier ?? 'standard');
+        return {};
+      },
+    },
+  } as unknown as GoogleGenAI;
+  await assert.rejects(
+    synthesizeGemini(fakeAi, 'Coach: hi', false, undefined, {
+      deadlineAt: Date.now() + 20_000,
+      sleepFn: async () => {},
+      flex: true,
+    })
+  );
+  assert.deepEqual(tiers, [], 'neither Flex nor standard was called');
+});
+
+test('synthesizeGemini: LECTURE_TTS_FLEX=off beats a per-call flex:true', async () => {
+  const prev = process.env.LECTURE_TTS_FLEX;
+  process.env.LECTURE_TTS_FLEX = 'off';
+  const tiers: unknown[] = [];
+  const fakeAi = {
+    models: {
+      generateContent: async (req: any) => {
+        tiers.push(req.config?.serviceTier ?? 'standard');
+        throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+      },
+    },
+  } as unknown as GoogleGenAI;
+  try {
+    await assert.rejects(
+      synthesizeGemini(fakeAi, 'Coach: hi', false, undefined, { sleepFn: async () => {}, flex: true })
+    );
+    assert.deepEqual(tiers, ['standard']);
+  } finally {
+    if (prev === undefined) delete process.env.LECTURE_TTS_FLEX;
+    else process.env.LECTURE_TTS_FLEX = prev;
+  }
+});
+
+test('synthesizeGemini: maxAttempts 1 (retry pass) makes one standard call with the longest timeout', async () => {
+  let calls = 0;
+  const seenMs: number[] = [];
+  const fakeAi = {
+    models: {
+      generateContent: (req: any) =>
+        new Promise((_res, rej) => {
+          calls += 1;
+          const t0 = Date.now();
+          req.config.abortSignal.addEventListener('abort', () => {
+            seenMs.push(Date.now() - t0);
+            rej(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+        }),
+    },
+  } as unknown as GoogleGenAI;
+  await assert.rejects(
+    synthesizeGemini(fakeAi, 'Coach: hi', false, undefined, {
+      attemptTimeoutsMs: [20, 40, 80],
+      maxAttempts: 1,
+      sleepFn: async () => {},
+      flex: false,
+    })
+  );
+  assert.equal(calls, 1);
+  assert.ok(seenMs[0] >= 70, `used the last (longest) timeout, took ${seenMs[0]} ms`);
+});

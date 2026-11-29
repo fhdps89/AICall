@@ -79,7 +79,10 @@ test('store: put uploads the encrypted segment, prefetch restores it into the ca
   await store.flush(5000);
   const patched = fs_.calls.filter((c) => c.method === 'PATCH');
   assert.ok(patched.length >= 3 && patched.length <= SEG_PART_MAX);
-  for (const c of patched) assert.match(c.url, /\/days\/2026-11-29\/seg\/4_[0-7]$/);
+  for (const c of patched) {
+    assert.match(c.url, /\/feeds\/[0-9a-f]+\/seg\/4_[0-7]$/);
+    assert.equal(c.url.includes('/days/'), false, 'no date in the path: slots are reused every day');
+  }
   assert.match(patched[patched.length - 1].url, /seg\/4_0$/, 'part 0 is written last');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'segstore-'));
@@ -94,6 +97,11 @@ test('store: put uploads the encrypted segment, prefetch restores it into the ca
       await store.prefetch('2026-11-29', 'a'.repeat(24), [{ ...want, textHash: 'e'.repeat(16) }], dir2, fileFor),
       0,
       'other text'
+    );
+    assert.equal(
+      await store.prefetch('2026-11-30', 'a'.repeat(24), [want], dir2, fileFor),
+      0,
+      'the next day finds yesterday\'s blob in the same slot and rejects it (date is in the AAD)'
     );
     assert.equal(fs.readdirSync(dir2).length, 0);
     fs.rmSync(dir2, { recursive: true, force: true });
@@ -143,14 +151,19 @@ test('firestore.rules: seg/{sid} accepts only the fields and slot ids the store 
   const rules = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'firestore.rules'), 'utf8');
   const i = rules.indexOf('match /seg/{sid}');
   assert.ok(i > 0, 'seg rule exists');
-  const block = rules.slice(i, rules.indexOf('\n        }\n', i));
+  const end = rules.indexOf('\n      }\n', i);
+  const block = rules.slice(i, end);
   assert.match(block, /allow get:\s*if true;/);
   assert.match(block, /exists\(\/databases\/\$\(database\)\/documents\/feeds\/\$\(feedId\)\)/);
   assert.match(block, /hasOnly\(\['data',\s*'n',\s*'updatedAt'\]\)/);
-  assert.ok(block.includes("sid.matches('^[0-9]{1,2}_[0-7]$')"), 'slot_part id pattern');
+  assert.ok(block.includes("sid.matches('^([0-9]|[1-5][0-9]|6[0-3])_[0-7]$')"), 'slot 0..63, part 0..7 only');
   assert.match(block, /size\(\) <= 800000/);
-  assert.equal(/allow delete/.test(block), false, 'the server has no login, so no delete rule');
-  // the seg rule lives inside match /days/{date} (not reachable from another path)
+  // only the owner may delete; the login-less server never can
+  const del = block.match(/allow delete:[^;]*;/);
+  assert.ok(del && /isSingleAllowedUser\(/.test(del[0]), 'owner-only delete');
+  // no date segment in the path: the seg rule sits beside /days/{date}, not inside it, so slots are reused daily
   const days = rules.indexOf('match /days/{date}');
-  assert.ok(days > 0 && days < i);
+  assert.ok(days > 0);
+  const daysEnd = rules.indexOf('\n      }\n', rules.indexOf('match /audio/{n}', days) + 1);
+  assert.ok(i > daysEnd, 'seg rule is outside the days block');
 });

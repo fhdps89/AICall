@@ -2,7 +2,9 @@
  * Encrypted Firestore store for finished morning-lecture TTS segments (PCM), so a retry after a
  * server restart or redeploy continues from the failed segment instead of paying for TTS again.
  *
- * - Doc path: feeds/{feedDocId(secret)}/days/{date}/seg/{slot}_{part}. `slot` is the position of the
+ * - Doc path: feeds/{feedDocId(secret)}/seg/{slot}_{part} (no date in the path, so each day overwrites the
+ *   same ≤512 documents and storage stays bounded; the date lives in the encrypted header/AAD, a blob from
+ *   another day fails to authenticate and is treated as a miss). `slot` is the position of the
  *   segment/chunk in the speech plan (0..63), `part` splits one encrypted segment into <=600 KB pieces
  *   (0..7). The same slots are overwritten the next day, so storage stays bounded without delete rights.
  * - Blob layout: "OCS1"(4) | iv(12) | ciphertext | authTag(16), AES-256-GCM with feedCipherKey(secret),
@@ -127,7 +129,7 @@ export function createFeedSegStore(
   opts: { fetchFn?: typeof fetch; now?: () => number } = {}
 ): LectureSegStore | null {
   if (!secret) return null;
-  if (!firestoreDocUrl(`feeds/${feedDocId(secret)}/days/2000-01-01/seg/0_0`)) return null;
+  if (!firestoreDocUrl(`feeds/${feedDocId(secret)}/seg/0_0`)) return null;
   const fetchFn = opts.fetchFn ?? fetch;
   const nowFn = opts.now ?? Date.now;
   const docId = feedDocId(secret);
@@ -137,8 +139,7 @@ export function createFeedSegStore(
   let idleWaiters: Array<() => void> = [];
   let ac = new AbortController();
 
-  const urlFor = (date: string, slot: number, part: number) =>
-    firestoreDocUrl(`feeds/${docId}/days/${date}/seg/${slot}_${part}`);
+  const urlFor = (slot: number, part: number) => firestoreDocUrl(`feeds/${docId}/seg/${slot}_${part}`);
 
   const disable = (why: string) => {
     if (nowFn() >= disabledUntil) console.warn('[LectureSegStore] off for 30m:', why);
@@ -172,7 +173,7 @@ export function createFeedSegStore(
     part: number,
     signal?: AbortSignal
   ): Promise<{ status: 'ok'; data: string; n: number } | { status: 'miss' } | { status: 'error' }> {
-    const url = urlFor(date, slot, part);
+    const url = urlFor(slot, part);
     if (!url) return { status: 'error' };
     try {
       const timeout = AbortSignal.timeout(SEG_FETCH_TIMEOUT_MS);
@@ -267,7 +268,7 @@ export function createFeedSegStore(
         if (parts.length === 0 || parts.length > SEG_PART_MAX) return;
         // Part 0 last: a half-written segment never looks complete (decryption would fail anyway).
         for (let p = parts.length - 1; p >= 0; p--) {
-          const url = urlFor(date, want.slot, p);
+          const url = urlFor(want.slot, p);
           if (!url || signal.aborted) return;
           try {
             const res = await fetchFn(url, {

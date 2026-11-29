@@ -400,6 +400,8 @@ export type LecturePcm = { data: Buffer; rate: number };
 export interface LectureSynthOpts {
   flex?: boolean;
   deadlineAt?: number;
+  /** Standard attempts for this call (default 3). The in-job retry pass uses 1 with the longest timeout. */
+  maxAttempts?: number;
 }
 export type LectureSynthesizeFn = (
   ai: GoogleGenAI,
@@ -1699,6 +1701,8 @@ export interface SynthesizeGeminiOpts {
   deadlineAt?: number;
   /** Per-attempt timeouts. Default: the step timeout, then 5/3x, then 7/3x of it (90 s, 150 s, 210 s). */
   attemptTimeoutsMs?: number[];
+  /** Standard attempts (1..3, default 3). */
+  maxAttempts?: number;
 }
 
 /** A TTS call that is merely slow gets longer on each retry; a stuck one is replaced by a fresh request. */
@@ -1779,8 +1783,14 @@ export async function synthesizeGemini(
     return parseAudio(part.inlineData.data, part.inlineData.mimeType || '');
   };
 
-  const flexEnabled = opts.flex ?? process.env.LECTURE_TTS_FLEX !== 'off';
-  if (flexEnabled) {
+  // LECTURE_TTS_FLEX=off is a kill switch: it wins over a per-call `flex: true`.
+  const flexEnabled = (opts.flex ?? true) && process.env.LECTURE_TTS_FLEX !== 'off';
+  // Flex is a 20 s side trip: only take it when the job budget still fits it plus a real standard attempt.
+  const flexFitsBudget =
+    opts.deadlineAt === undefined ||
+    opts.deadlineAt - nowFn() - LECTURE_TTS_DEADLINE_RESERVE_MS >=
+      LECTURE_TTS_MIN_ATTEMPT_MS + LECTURE_TTS_FLEX_TIMEOUT_MS;
+  if (flexEnabled && flexFitsBudget) {
     if (signal?.aborted) throw new Error('lecture job superseded');
     const flexStart = nowFn();
     if (flexStart >= lectureTtsFlexDisabledUntil) {
@@ -1816,9 +1826,12 @@ export async function synthesizeGemini(
     opts.attemptTimeoutsMs && opts.attemptTimeoutsMs.length > 0
       ? opts.attemptTimeoutsMs
       : LECTURE_TTS_ATTEMPT_GROWTH.map((g) => Math.round(stepTimeoutMs * g));
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const maxAttempts = Math.max(1, Math.min(3, Math.trunc(opts.maxAttempts ?? 3)));
+  // A single-attempt call (retry pass) takes the longest timeout of the plan.
+  const planOffset = maxAttempts === 1 ? timeoutPlan.length - 1 : 0;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw new Error('lecture job superseded');
-    let attemptTimeoutMs = timeoutPlan[Math.min(attempt, timeoutPlan.length - 1)];
+    let attemptTimeoutMs = timeoutPlan[Math.min(attempt + planOffset, timeoutPlan.length - 1)];
     if (opts.deadlineAt !== undefined) {
       attemptTimeoutMs = Math.min(
         attemptTimeoutMs,
@@ -1879,7 +1892,7 @@ export async function synthesizeGemini(
           code: classified.code,
         })
       );
-      if (!retryableFor(classified.code) || attempt === 2) {
+      if (!retryableFor(classified.code) || attempt === maxAttempts - 1) {
         throw lastErr;
       }
       const delayMs = 1500 * (attempt + 1);
@@ -1907,6 +1920,7 @@ async function synthesize(
   return synthesizeGemini(ai, text, twoSpeakers, signal, {
     ...(synthOpts?.flex !== undefined ? { flex: synthOpts.flex } : {}),
     ...(synthOpts?.deadlineAt !== undefined ? { deadlineAt: synthOpts.deadlineAt } : {}),
+    ...(synthOpts?.maxAttempts !== undefined ? { maxAttempts: synthOpts.maxAttempts } : {}),
   });
 }
 
@@ -2160,6 +2174,7 @@ async function renderAndSaveAudio(
   }
   ensureCurrent();
   const seenSynth = new Set<string>();
+  let inRetryPass = false;
   const segSynth = createCachedSegmentSynth({
     segDir,
     rate: RATE,
@@ -2171,6 +2186,7 @@ async function renderAndSaveAudio(
       return synth(ai, state.ttsEngine, text, two, ctx?.signal, {
         flex: (ctx?.useFlex ?? true) && first,
         ...(ctx?.deadlineAt !== undefined ? { deadlineAt: ctx.deadlineAt } : {}),
+        ...(inRetryPass ? { maxAttempts: 1 } : {}),
       });
     },
     onMiss: () => {
@@ -2288,6 +2304,7 @@ async function renderAndSaveAudio(
       : ctx.deadlineAt - Date.now() - LECTURE_TTS_DEADLINE_RESERVE_MS >= LECTURE_TTS_MIN_ATTEMPT_MS;
   if (failedSegs.length > 0 && !aborted && retryRoom()) {
     const again = failedSegs.splice(0, failedSegs.length);
+    inRetryPass = true; // one standard attempt per failed segment (3 + 1 in total), longest timeout
     console.log('[Lecture] TTS retry pass:', JSON.stringify({ segs: again }));
     let next = 0;
     const retryWorker = async () => {
