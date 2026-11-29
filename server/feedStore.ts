@@ -193,6 +193,11 @@ export function sanitizeReadyLectureForBackup(
     ...(state.durationFit && typeof state.durationFit === 'object'
       ? { durationFit: state.durationFit }
       : {}),
+    // PR-10: the Telegram delivery of this version survives a container restart (restore copies the backup).
+    ...(validIsoOrUndef(state.deliveredAt) ? { deliveredAt: validIsoOrUndef(state.deliveredAt) } : {}),
+    ...(typeof state.tgMessageId === 'string' && /^[1-9]\d{0,19}$/.test(state.tgMessageId)
+      ? { tgMessageId: state.tgMessageId }
+      : {}),
     createdAt: state.createdAt,
     updatedAt: state.updatedAt || new Date().toISOString(),
   };
@@ -559,7 +564,13 @@ async function writeLectureBackupCas(
         }
       }
     }
-    return { write: true, next: gc, raw: clean as unknown as Record<string, unknown>, result: true };
+    // PR-10: any writer of the same version (late retry, audio backup result) keeps a delivery already recorded.
+    const out: Record<string, unknown> = { ...(clean as unknown as Record<string, unknown>) };
+    if (!out.deliveredAt && typeof raw.deliveredAt === 'string' && raw.createdAt === clean.createdAt) {
+      out.deliveredAt = raw.deliveredAt;
+      if (typeof raw.tgMessageId === 'string' && !out.tgMessageId) out.tgMessageId = raw.tgMessageId;
+    }
+    return { write: true, next: gc, raw: out, result: true };
   });
   if (cas.ok === 'unavailable') return 'unavailable';
   if (!cas.ok) return 'conflict';
