@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import { LIVE_MODEL } from "../src/config/models.ts";
 import { DEFAULT_VOICE, LIVE_LANGUAGE_CODE, VOICE_OPTIONS } from "../src/config/voices.ts";
 import { buildDirectSetup } from "../src/services/providers/liveWire.ts";
-import { buildLiveConfigAttempts, buildSpeechConfig } from "../server/liveConfig.ts";
+import {
+  UPSTREAM_CLOSED_WS_CODE,
+  UPSTREAM_CLOSED_WS_REASON,
+  buildLiveConfigAttempts,
+  buildSpeechConfig,
+  closeClientOnUpstreamEnd,
+  finishUpstreamAttempt,
+  isActiveUpstreamAttempt,
+} from "../server/liveConfig.ts";
 
 test("buildLiveConfigAttempts speechConfig matches buildDirectSetup across all attempts and voices", () => {
   const inputs: Array<string | undefined> = [
@@ -119,4 +127,142 @@ test("compression state: one connection without compression makes the call off; 
   assert.equal(merge("off", "on"), "off");
   assert.equal(merge("unknown", "unknown"), "unknown");
   assert.equal(merge("on", "unknown"), "on");
+});
+
+test("CL-01: closeClientOnUpstreamEnd closes open client WS with 4001 once and skips already closed WS", () => {
+  const calls: Array<{ code: number | undefined; reason: string | undefined }> = [];
+  const openWs = {
+    readyState: 1, // WebSocket.OPEN
+    close(code?: number, reason?: string) {
+      calls.push({ code, reason });
+      openWs.readyState = 2; // WebSocket.CLOSING
+    },
+  };
+
+  assert.equal(closeClientOnUpstreamEnd(openWs, true), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].code, UPSTREAM_CLOSED_WS_CODE);
+  assert.equal(calls[0].reason, UPSTREAM_CLOSED_WS_REASON);
+  assert.equal(UPSTREAM_CLOSED_WS_CODE, 4001);
+
+  // Calling again when already closing/closed must not call close a second time.
+  assert.equal(closeClientOnUpstreamEnd(openWs, true), false);
+  assert.equal(calls.length, 1);
+
+  // When isConnected is false (client disconnected first) or WS already closed, never close.
+  const closedWs = {
+    readyState: 3, // WebSocket.CLOSED
+    close(code?: number, reason?: string) {
+      calls.push({ code, reason });
+    },
+  };
+  assert.equal(closeClientOnUpstreamEnd(closedWs, true), false);
+  assert.equal(closeClientOnUpstreamEnd({ readyState: 1, close: closedWs.close }, false), false);
+  assert.equal(calls.length, 1);
+});
+
+test("upstream attempt ownership: attempt 1 timeout + late onclose is ignored after attempt 2 establishes, while attempt 2 onclose closes client with 4001", async () => {
+  assert.equal(isActiveUpstreamAttempt(null, 1), false);
+  assert.equal(isActiveUpstreamAttempt(undefined, 1), false);
+  assert.equal(isActiveUpstreamAttempt(0, 0), false);
+  assert.equal(isActiveUpstreamAttempt(2, 1), false);
+  assert.equal(isActiveUpstreamAttempt(2, 2), true);
+
+  const sent: string[] = [];
+  const closeCalls: Array<{ code: number | undefined; reason: string | undefined }> = [];
+  const clientWs = {
+    readyState: 1,
+    send(data: string) {
+      sent.push(data);
+    },
+    close(code?: number, reason?: string) {
+      closeCalls.push({ code, reason });
+      clientWs.readyState = 2;
+    },
+  };
+
+  let activeAttemptId: number | null = null;
+  let nextAttemptId = 0;
+  let liveSession: { id: string; close: () => void } | null = null;
+  let sessionEstablished = false;
+  let isConnected = true;
+
+  const finishUpstream = (attemptId: number, payload: Record<string, string>) => {
+    const result = finishUpstreamAttempt({
+      activeAttemptId,
+      attemptId,
+      sessionEstablished,
+      isConnected,
+      clientWs,
+      payload,
+    });
+    if (!result.handled) return false;
+    liveSession = null;
+    isConnected = result.isConnected;
+    return true;
+  };
+
+  type Callbacks = {
+    onmessage: (msg: unknown) => void;
+    onerror: (err: unknown) => void;
+    onclose: () => void;
+  };
+
+  const createCallbacks = (attemptId: number): Callbacks => ({
+    onmessage: (msg: unknown) => {
+      if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) return;
+      if (!isConnected) return;
+      clientWs.send(JSON.stringify(msg));
+    },
+    onerror: () => {
+      if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) return;
+      finishUpstream(attemptId, { type: "error", error: "live_session_error" });
+    },
+    onclose: () => {
+      if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) return;
+      finishUpstream(attemptId, { type: "sessionClosed" });
+    },
+  });
+
+  // Attempt 1 starts and times out before resolving.
+  const attempt1Id = ++nextAttemptId;
+  const cb1 = createCallbacks(attempt1Id);
+  let resolveAttempt1!: (s: { id: string; close: () => void }) => void;
+  const connectPromise1 = new Promise<{ id: string; close: () => void }>((res) => {
+    resolveAttempt1 = res;
+  });
+  let timedOut1 = false;
+  connectPromise1.then((late) => {
+    if (timedOut1) late.close();
+  });
+  timedOut1 = true;
+
+  // Attempt 2 starts and succeeds.
+  const attempt2Id = ++nextAttemptId;
+  const cb2 = createCallbacks(attempt2Id);
+  const session2 = { id: "session-2", close: () => cb2.onclose() };
+  liveSession = session2;
+  sessionEstablished = true;
+  activeAttemptId = attempt2Id;
+
+  // Attempt 1 resolves late -> late.close() triggers cb1.onclose(), plus stale onerror/onmessage.
+  const session1 = { id: "session-1", close: () => cb1.onclose() };
+  resolveAttempt1(session1);
+  await Promise.resolve();
+  cb1.onerror(new Error("late error"));
+  cb1.onmessage({ type: "stale" });
+
+  assert.equal(closeCalls.length, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(liveSession, session2);
+  assert.equal(isConnected, true);
+
+  // Active attempt 2 onclose is handled -> 4001 close once and session cleared.
+  cb2.onclose();
+  assert.equal(closeCalls.length, 1);
+  assert.equal(closeCalls[0].code, UPSTREAM_CLOSED_WS_CODE);
+  assert.equal(closeCalls[0].reason, UPSTREAM_CLOSED_WS_REASON);
+  assert.equal(liveSession, null);
+  assert.equal(isConnected, false);
+  assert.deepEqual(sent, [JSON.stringify({ type: "sessionClosed" })]);
 });

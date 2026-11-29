@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { friendlyError } from "../common/friendlyError";
 import { useDevMode } from "../../data/devMode";
 import { User } from "firebase/auth";
@@ -136,7 +136,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     initialMistakeState(user.uid)
   );
   const today = getKSTToday();
-  const view = reviewCardView(mistakeState, today);
+  const view = useMemo(() => reviewCardView(mistakeState, today), [mistakeState, today]);
   const dueMistakes = view.kind === "counts" ? view.due : EMPTY_MISTAKES;
   const allMistakes = mistakeState.status === "ready" ? mistakeState.all : EMPTY_MISTAKES;
   const [showDebugSection, setShowDebugSection] = useState<boolean>(false);

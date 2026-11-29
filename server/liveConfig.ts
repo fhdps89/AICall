@@ -38,6 +38,97 @@ export function buildSpeechConfig(
   return speechConfig;
 }
 
+export const UPSTREAM_CLOSED_WS_CODE = 4001;
+export const UPSTREAM_CLOSED_WS_REASON = 'upstream_closed';
+
+export interface CloseableClientWs {
+  readyState: number;
+  close: (code?: number, reason?: string) => void;
+}
+
+export interface UpstreamClientWs extends CloseableClientWs {
+  send?: (data: string) => void;
+}
+
+const WS_READY_STATE_OPEN = 1;
+
+/**
+ * 상류 Live 연결 시도 콜백이 현재 활성화된 시도의 소유인지 판정한다.
+ * 아직 어떤 시도도 성립하지 않았거나(null) 다른 시도의 콜백이면 false.
+ */
+export function isActiveUpstreamAttempt(
+  activeAttemptId: number | null | undefined,
+  attemptId: number,
+): boolean {
+  return (
+    typeof activeAttemptId === 'number' &&
+    Number.isInteger(activeAttemptId) &&
+    activeAttemptId > 0 &&
+    activeAttemptId === attemptId
+  );
+}
+
+/**
+ * 상류 Live 세션이 오류·종료되었을 때 클라이언트 WS가 아직 열려 있으면 4001로 닫아 재연결을 유도한다.
+ * 이미 닫혔거나 닫히는 중이면 아무것도 하지 않는다.
+ */
+export function closeClientOnUpstreamEnd(
+  clientWs: CloseableClientWs | null | undefined,
+  isConnected = true,
+): boolean {
+  if (!isConnected || !clientWs) return false;
+  if (clientWs.readyState !== WS_READY_STATE_OPEN) return false;
+  try {
+    clientWs.close(UPSTREAM_CLOSED_WS_CODE, UPSTREAM_CLOSED_WS_REASON);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface FinishUpstreamAttemptInput {
+  activeAttemptId: number | null | undefined;
+  attemptId: number;
+  sessionEstablished: boolean;
+  isConnected: boolean;
+  clientWs: UpstreamClientWs | null | undefined;
+  payload: Record<string, string>;
+}
+
+export interface FinishUpstreamAttemptResult {
+  handled: boolean;
+  isConnected: boolean;
+}
+
+/**
+ * 현재 활성 시도의 상류 종료/오류만 처리한다.
+ * 타임아웃 뒤 늦게 닫힌 이전 시도의 콜백은 무시해 활성 세션과 클라이언트 WS를 보존한다.
+ */
+export function finishUpstreamAttempt({
+  activeAttemptId,
+  attemptId,
+  sessionEstablished,
+  isConnected,
+  clientWs,
+  payload,
+}: FinishUpstreamAttemptInput): FinishUpstreamAttemptResult {
+  if (!isActiveUpstreamAttempt(activeAttemptId, attemptId)) {
+    return { handled: false, isConnected };
+  }
+  if (isConnected && clientWs && clientWs.readyState === WS_READY_STATE_OPEN && typeof clientWs.send === 'function') {
+    try {
+      clientWs.send(JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+  }
+  let nextIsConnected = isConnected;
+  if (sessionEstablished && closeClientOnUpstreamEnd(clientWs, isConnected)) {
+    nextIsConnected = false;
+  }
+  return { handled: true, isConnected: nextIsConnected };
+}
+
 /**
  * 서버 중계(/api/gemini/live)에서 순차 시도할 Live 세션 설정 목록을 만든다.
  */

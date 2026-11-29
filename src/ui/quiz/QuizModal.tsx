@@ -89,9 +89,15 @@ export const QuizModal: React.FC<QuizModalProps> = ({
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [meaningMap, setMeaningMap] = useState<Record<string, string>>({});
 
-  // Initialize Quiz
+  // Keep latest dueMistakes in a ref so opening reads current items without resetting mid-quiz.
+  const dueMistakesRef = useRef<MistakeData[]>(dueMistakes);
+  dueMistakesRef.current = dueMistakes;
+  const wasOpenRef = useRef<boolean>(false);
+
+  // Initialize Quiz only on isOpen false -> true
   useEffect(() => {
     if (!isOpen) {
+      wasOpenRef.current = false;
       setQueue([]);
       setCurrentIndex(0);
       setGraduatedIds(new Set());
@@ -101,8 +107,11 @@ export const QuizModal: React.FC<QuizModalProps> = ({
       return;
     }
 
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     // Limit to max 10 mistakes for today's quiz
-    const selected = dueMistakes.slice(0, 10);
+    const selected = dueMistakesRef.current.slice(0, 10);
     const initialItems: QuizQueueItem[] = selected.map((m) => ({
       mistake: m,
       isRetry: false,
@@ -116,18 +125,18 @@ export const QuizModal: React.FC<QuizModalProps> = ({
     setTypedAnswer("");
     setSpokenTranscript("");
 
+    const map: Record<string, string> = {};
+    selected.forEach((m) => {
+      if (m.id && m.meaningKo) map[m.id] = m.meaningKo;
+    });
+    setMeaningMap(map);
+
     // Check if any mistakes lack meaningKo and generate them
     const missing = selected.filter((m) => !m.meaningKo && m.id);
     if (missing.length > 0) {
       fetchMissingMeanings(missing);
-    } else {
-      const map: Record<string, string> = {};
-      selected.forEach((m) => {
-        if (m.id && m.meaningKo) map[m.id] = m.meaningKo;
-      });
-      setMeaningMap(map);
     }
-  }, [isOpen, dueMistakes]);
+  }, [isOpen]);
 
   // Fetch Korean meanings via /api/quiz/meaning-ko
   const fetchMissingMeanings = async (items: MistakeData[]) => {
@@ -147,15 +156,15 @@ export const QuizModal: React.FC<QuizModalProps> = ({
 
       const data = await res.json();
       if (data.ok && Array.isArray(data.meanings)) {
-        const newMap: Record<string, string> = { ...meaningMap };
+        const added: Record<string, string> = {};
         for (const item of data.meanings) {
           if (item.id && item.meaningKo) {
-            newMap[item.id] = item.meaningKo;
+            added[item.id] = item.meaningKo;
             // Persist to Firestore for permanent reuse
             updateMistakeMeaningKo(user.uid, item.id, item.meaningKo).catch(console.warn);
           }
         }
-        setMeaningMap(newMap);
+        setMeaningMap((prev) => ({ ...prev, ...added }));
       }
     } catch (err) {
       console.warn("[QuizModal] Error fetching meanings:", err);
