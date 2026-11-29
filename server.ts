@@ -43,7 +43,7 @@ import {
   storageMediaUrl,
   storageObjectPath,
 } from './server/storageRelay.ts';
-import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, feedForUid, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
+import { isValidFeedSecret, writeFeedSync, loadFeedForRoute, feedForUid, feedForUidRestoring, ensureTodayLecture, buildFeedToday, buildFeedDiag, maybeAutoRegenerateToday, feedAudioFile, renderFeedHtml, publicFeedBaseUrl } from './server/feed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1270,6 +1270,11 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
 
 
 
+/** The caller's Firebase ID token (already verified by requireAuth); only handed to Firestore reads. */
+function bearerToken(req: Request): string | undefined {
+  return /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1]?.trim();
+}
+
 // Health check endpoints for Cloud Run container probes
 // B-7 Morning Lecture (auth required: Firebase ID token of the single allowed user)
 app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request, res: Response) => {
@@ -1286,7 +1291,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
     return;
   }
   const isForce = Boolean(force);
-  const feed = feedForUid(uid);
+  const feed = await feedForUidRestoring(uid, bearerToken(req));
   if (!isForce && feed) {
     try {
       await ensureTodayLecture(ai, feed, day);
@@ -1303,7 +1308,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
       segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s: LectureState, isCurrent: () => boolean) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           const result = await persistLectureBackups(f.secret, s, isCurrent);
@@ -1315,7 +1320,7 @@ app.post('/api/lecture/generate', requireAuth, geminiLimit, async (req: Request,
         }
       },
       onFailed: async (s: LectureState, isCurrent: () => boolean) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           await saveLectureFailureBackup(f.secret, s, isCurrent);
@@ -1377,7 +1382,7 @@ app.get('/api/lecture/audio', requireAuth, (req: Request, res: Response) => {
 });
 
 
-app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, res: Response) => {
+app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, async (req: Request, res: Response) => {
   const uid = res.locals.user.uid as string;
   const {
     date,
@@ -1425,13 +1430,13 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, 
           itemCount,
         }
       : undefined;
-    const feed = feedForUid(uid);
+    const feed = await feedForUidRestoring(uid, bearerToken(req));
     const state = startLectureAudioRebuild(ai, uid, day, payload, {
       ignoreCooldown: true,
       genRemote: feed ? createFeedGenRemote(feed.secret) : undefined,
       segStore: feed ? getFeedSegStore(feed.secret) : undefined,
       onReady: async (s, isCurrent) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           const result = await persistLectureBackups(f.secret, s, isCurrent);
@@ -1443,7 +1448,7 @@ app.post('/api/lecture/audio/rebuild', requireAuth, geminiLimit, (req: Request, 
         }
       },
       onFailed: async (s, isCurrent) => {
-        const f = feedForUid(uid);
+        const f = feedForUid(uid) ?? feed;
         if (!f) return;
         try {
           await saveLectureFailureBackup(f.secret, s, isCurrent);

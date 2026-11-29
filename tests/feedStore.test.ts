@@ -37,7 +37,8 @@ function fakeFirestore() {
   const docs: Record<string, any> = {};
   const headersByKey: Record<string, any> = {};
   const fetchFn = async (url: string, init: any = {}) => {
-    const id = String(url).split('/feeds/')[1];
+    // The days-doc PATCH is conditional (?currentDocument.*), the fake keys docs by path only.
+    const id = String(url).split('/feeds/')[1].split('?')[0];
     const method = init.method || 'GET';
     if (method === 'PATCH') {
       docs[id] = JSON.parse(init.body);

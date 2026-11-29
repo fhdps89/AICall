@@ -451,6 +451,8 @@ export function lectureHasLocalScript(uid: string, date: string): boolean {
 export interface LectureStatusPayload extends LectureState {
   hasAudio: boolean;
   audioMime?: string;
+  /** A force regeneration is running; `status` is 'generating' for the app while the ready lecture keeps serving. */
+  regenerating?: boolean;
 }
 
 /** Safe status for the client to poll during TTS rebuild (no audio bytes). */
@@ -458,6 +460,17 @@ export function lectureStatusPayload(uid: string, date: string): LectureStatusPa
   const st = readLectureState(uid, date);
   if (!st) return null;
   const file = lectureAudioPath(uid, date);
+  const regen = lectureRegenerating(uid, date) ? pendingRegen.get(`${uid}:${date}`) : undefined;
+  if (regen) {
+    // The app asked for a new version: it keeps polling until the pending slot is swapped in (or failed).
+    return {
+      ...regen.state,
+      status: 'generating',
+      hasAudio: Boolean(file),
+      regenerating: true,
+      audioMime: st.audioMime || mimeForAudioFile(st.audioFile),
+    };
+  }
   const audioStatus = st.audioStatus || (file ? 'ready' : st.status === 'ready' ? 'missing' : undefined);
   return {
     ...st,
@@ -474,6 +487,32 @@ function removeLegacyAudioFiles(dir: string, date: string, keepName?: string): v
     if (keepName && name === keepName) continue;
     const p = path.join(dir, name);
     try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* ignore */ }
+  }
+}
+
+/** Staged audio of a force regeneration. Never equals a live `{date}.{ext}` name, so a pending slot cannot collide. */
+export function pendingAudioName(date: string, ext: string): string {
+  return `${date}.pending.${ext}`;
+}
+
+const PENDING_AUDIO_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.pending\./;
+
+/**
+ * Removes staged regeneration audio (and its leftover tmp files). With `date` only that day's slot is cleared;
+ * without it every day whose pending job is not running is swept (orphans of a crash or a restart).
+ */
+function removePendingLectureAudio(dir: string, uid: string, date?: string): void {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const m = PENDING_AUDIO_FILE_RE.exec(name);
+    if (!m) continue;
+    if (date !== undefined ? m[1] !== date : pendingRegen.has(`${uid}:${m[1]}`)) continue;
+    try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
   }
 }
 
@@ -1187,6 +1226,20 @@ export function startLectureAudioRebuild(
 const running = new Set<string>();
 const jobEpoch = new Map<string, number>();
 const jobAbort = new Map<string, AbortController>();
+/**
+ * Force regeneration of a ready lecture runs in a pending slot: its state lives here (and its audio in a staged
+ * `{date}.pending.{ext}` file) while `{date}.json` and the live audio keep serving the ready lecture.
+ */
+const pendingRegen = new Map<string, { epoch: number; startedAt: number; state: LectureState }>();
+
+/** True while a force regeneration of today's ready lecture is running in its pending slot. */
+export function lectureRegenerating(uid: string, date: string, now = Date.now()): boolean {
+  const key = `${uid}:${safeDate(date)}`;
+  const entry = pendingRegen.get(key);
+  if (!entry || !running.has(key) || jobEpoch.get(key) !== entry.epoch) return false;
+  // Same wall-clock guard as a generating state: a throttled host may never fire the job timeout.
+  return now - entry.startedAt <= LECTURE_JOB_TIMEOUT_MS;
+}
 
 export interface LectureJobContext {
   key: string;
@@ -1200,6 +1253,8 @@ export interface LectureJobContext {
   deadlineAt?: number;
   /** Flex-tier TTS on a segment's first try. False for retry runs (rebuild of a failed lecture). */
   useFlex?: boolean;
+  /** Pending slot (force regeneration of a ready lecture): audio is staged and swapped in with the ready state. */
+  pending?: boolean;
 }
 
 function bumpJobEpoch(key: string): number {
@@ -1244,6 +1299,7 @@ function abortCurrentJob(key: string): void {
   }
   running.delete(key);
   rebuildDone.delete(key);
+  pendingRegen.delete(key);
   bumpJobEpoch(key);
 }
 
@@ -1396,17 +1452,29 @@ export function startLectureJob(
   const dir = userDirNoMkdir(uid);
   // A failed lecture whose saved script still covers the inputs is retried as an audio rebuild
   // (no new script, so it must be gated as a rebuild, not as a new generation).
-  const delegatesToRebuild =
-    !opts.force &&
+  const failedWithScript =
     !opts.runJobFn &&
     existing?.status === 'failed' &&
     Array.isArray(existing.script) &&
-    existing.script.length > 0 &&
-    scriptCoversInputs(existing, newList);
-  const blocked = peekGenGate(dir, date, nowMs, {
+    existing.script.length > 0;
+  let delegatesToRebuild = !opts.force && failedWithScript && scriptCoversInputs(existing!, newList);
+  let blocked = peekGenGate(dir, date, nowMs, {
     ignoreCooldown: Boolean(opts.ignoreCooldown),
     kind: delegatesToRebuild ? 'rebuild' : 'job',
   });
+  // LG-10: new candidates made the job a new generation and the daily script cap said no, yet a failed lecture
+  // still holds its script. Retry that script as an audio rebuild (own counter, same call budget); the new
+  // candidates wait for tomorrow. Other reasons (lease, cooldown) block a rebuild just the same.
+  if (blocked?.reason === 'daily_cap' && !delegatesToRebuild && failedWithScript) {
+    const rebuildBlocked = peekGenGate(dir, date, nowMs, {
+      ignoreCooldown: Boolean(opts.ignoreCooldown),
+      kind: 'rebuild',
+    });
+    if (!rebuildBlocked) {
+      delegatesToRebuild = true;
+      blocked = null;
+    }
+  }
   if (blocked) {
     const engine = process.env.LECTURE_TTS_ENGINE === 'elevenlabs' ? 'elevenlabs' : 'gemini';
     const nowIso = new Date(nowMs).toISOString();
@@ -1454,6 +1522,10 @@ export function startLectureJob(
   }
 
   const snapshot = existing;
+  // LG-09/DL-10: a force regeneration of a ready lecture never touches `{date}.json` or the live audio until the
+  // new lecture is ready. It builds in a pending slot and is swapped in as a whole; a failure leaves the ready one.
+  const pendingSlot = Boolean(opts.force && existing?.status === 'ready');
+  removePendingLectureAudio(dir, uid);
   const engine = process.env.LECTURE_TTS_ENGINE === 'elevenlabs' ? 'elevenlabs' : 'gemini';
   const now = new Date(nowMs).toISOString();
   const inputNewIds = newList.map((m) => m.id);
@@ -1480,10 +1552,23 @@ export function startLectureJob(
     key,
     epoch,
     signal: ac.signal,
-    write: (st) => writeLectureStateForJob(st, key, epoch),
+    // Pending slot: progress stays in memory, only the finished (ready) state replaces `{date}.json`.
+    write: pendingSlot
+      ? (st) => {
+          if (!isCurrentJob(key, epoch)) return false;
+          if (st.status === 'ready') writeLectureState(st);
+          return true;
+        }
+      : (st) => writeLectureStateForJob(st, key, epoch),
     billable: { calls: 0 },
+    ...(pendingSlot ? { pending: true } : {}),
   };
-  ctx.write(state);
+  if (pendingSlot) {
+    removePendingLectureAudio(dir, uid, date);
+    pendingRegen.set(key, { epoch, startedAt: Date.now(), state });
+  } else {
+    ctx.write(state);
+  }
   running.add(key);
   const timeoutMs = opts.jobTimeoutMs ?? LECTURE_JOB_TIMEOUT_MS;
   ctx.segStore = opts.segStore ?? null;
@@ -1543,6 +1628,7 @@ export function startLectureJob(
         const currentFn = () => isCurrentJob(key, epoch);
         if (!currentFn()) return;
         running.delete(key);
+        if (pendingRegen.get(key)?.epoch === epoch) pendingRegen.delete(key);
         if (jobAbort.get(key) === ac) jobAbort.delete(key);
         if (state.status !== 'ready') return;
         if (opts.onReady) {
@@ -1560,8 +1646,12 @@ export function startLectureJob(
         if (!currentFn()) return;
         if (err instanceof GenSkipError) {
           running.delete(key);
+          if (pendingRegen.get(key)?.epoch === epoch) pendingRegen.delete(key);
           if (jobAbort.get(key) === ac) jobAbort.delete(key);
-          if (snapshot?.status === 'ready') {
+          if (pendingSlot) {
+            // Nothing was written: the ready lecture is still on disk.
+            removePendingLectureAudio(dir, uid, date);
+          } else if (snapshot?.status === 'ready') {
             ctx.write(snapshot);
           } else {
             const skipUntil =
@@ -1591,6 +1681,7 @@ export function startLectureJob(
           retryDelaySec: classified.retryDelaySec,
         });
         running.delete(key);
+        if (pendingRegen.get(key)?.epoch === epoch) pendingRegen.delete(key);
         try { ac.abort(); } catch { /* ignore */ }
         if (jobAbort.get(key) === ac) jobAbort.delete(key);
         state.status = 'failed';
@@ -1598,9 +1689,15 @@ export function startLectureJob(
         state.error = timedOut ? 'TIMED_OUT' : 'GENERATION_FAILED';
         state.audioError = classified;
         state.audioRetryAfter = new Date(failedNowMs + cooldownMs).toISOString();
-        writeLectureState(state);
+        if (pendingSlot) {
+          // The ready lecture (and its backup) stay as they are; only the cooldown below records the failure.
+          console.warn('[Lecture] regeneration failed, ready lecture kept');
+          removePendingLectureAudio(dir, uid, date);
+        } else {
+          writeLectureState(state);
+        }
         releaseScheduled = true;
-        if (opts.onFailed) {
+        if (opts.onFailed && !pendingSlot) {
           let onFailPromise: Promise<unknown>;
           try {
             onFailPromise = Promise.resolve(opts.onFailed(state, currentFn)).catch((onFailErr: any) => {
@@ -1625,6 +1722,7 @@ export function startLectureJob(
       stopBeat();
       if (isCurrentJob(key, epoch)) {
         running.delete(key);
+        if (pendingRegen.get(key)?.epoch === epoch) pendingRegen.delete(key);
         if (jobAbort.get(key) === ac) jobAbort.delete(key);
       }
       if (!releaseScheduled) {
@@ -2642,11 +2740,14 @@ async function renderAndSaveAudio(
   const fileName = `${state.date}.${encoded.ext}`;
   const dir = userDir(state.uid);
   const finalPath = path.join(dir, fileName);
-  const tmpPath = path.join(dir, `${fileName}.${process.pid}.tmp`);
+  // Pending slot: the new audio is staged under its own name and only renamed over the live file together with
+  // the ready state, so the ready lecture's audio is never replaced by a half-done regeneration.
+  const stagePath = ctx?.pending ? path.join(dir, pendingAudioName(state.date, encoded.ext)) : finalPath;
+  const tmpPath = `${stagePath}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(tmpPath, encoded.buffer);
-    fs.renameSync(tmpPath, finalPath);
-    removeLegacyAudioFiles(dir, state.date, fileName);
+    fs.renameSync(tmpPath, stagePath);
+    if (!ctx?.pending) removeLegacyAudioFiles(dir, state.date, fileName);
   } catch (err) {
     try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
     throw attachErrorMeta(err, { stage: 'save', attempts: 0, completed: speechDone, total: speechTotal });
@@ -2673,7 +2774,20 @@ async function renderAndSaveAudio(
   delete state.audioBackup;
   delete state.audioRebuildStartedAt;
   delete state.audioRebuildFailedAt;
-  write(state);
+  if (ctx?.pending) {
+    // Swap in: audio and `{date}.json` change in the same synchronous step, no await in between.
+    ensureCurrent();
+    try {
+      fs.renameSync(stagePath, finalPath);
+    } catch (err) {
+      try { fs.unlinkSync(stagePath); } catch { /* ignore */ }
+      throw attachErrorMeta(err, { stage: 'save', attempts: 0, completed: speechDone, total: speechTotal });
+    }
+    write(state);
+    removeLegacyAudioFiles(dir, state.date, fileName);
+  } else {
+    write(state);
+  }
   try {
     fs.rmSync(path.join(userDir(state.uid), 'segcache', state.date), { recursive: true, force: true });
   } catch {

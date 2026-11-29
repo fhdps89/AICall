@@ -105,7 +105,8 @@ test('1) backup doc fields are only iv/data/updatedAt, wrong secret fails decryp
   const realFetch = globalThis.fetch;
   const docs: Record<string, any> = {};
   (globalThis as any).fetch = async (url: string, init: any = {}) => {
-    const id = String(url).split('/feeds/')[1];
+    // The days-doc PATCH is conditional (?currentDocument.*), the fake keys docs by path only.
+    const id = String(url).split('/feeds/')[1].split('?')[0];
     if (init.method === 'PATCH') {
       docs[id] = JSON.parse(init.body);
       return { ok: true, status: 200 };
