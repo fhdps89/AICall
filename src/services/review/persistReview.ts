@@ -200,10 +200,13 @@ export async function persistReviewOutcome(
     input.validationCorpus ?? sttFinal.transcript
   );
   const evidenceById = new Map(usedClaims.map((c) => [c.id, c.evidence]));
+  // A mistake that came back as a duplicate in this call is repeated, not "used correctly", so it
+  // is left out of both the saved summary and the DB update.
+  const mergedSet = new Set(mergedMistakeIds);
   const usedList = keepKnownIds(
     usedClaims.map((c) => c.id),
     reviewingMistakes.map((m) => m.id)
-  );
+  ).filter((id) => !mergedSet.has(id));
   const repeatedList = keepKnownIds(
     review.repeatedMistakes,
     graduatedMistakes.map((m) => m.id)
@@ -224,9 +227,7 @@ export async function persistReviewOutcome(
         myPhrase: m.myPhrase || "",
         naturalPhrase: m.naturalPhrase || "",
       }));
-      // A mistake that came back as a duplicate is repeated, not "used correctly".
-      const mergedSet = new Set(mergedMistakeIds);
-      const usedForApply = usedList.filter((id) => !mergedSet.has(id));
+      const usedForApply = usedList;
       const repeatedForApply = Array.from(new Set([...repeatedList, ...mergedMistakeIds]));
       if (!input.session?.b5AppliedAt && (usedForApply.length > 0 || repeatedForApply.length > 0)) {
         const updateResult = await deps.applyCallMistakeUpdates(userId, usedForApply, repeatedForApply);
