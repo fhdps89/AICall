@@ -305,3 +305,12 @@ export function redactSocketUrl(url: string): string {
     return url.split(/[?#]/)[0];
   }
 }
+
+/**
+ * 재개 핸들은 세션을 이어 붙일 수 있는 값이므로 로그에는 앞 6자만 남긴다(CL-18).
+ * 6자 이하·비문자열은 전부 가린다.
+ */
+export function maskResumeHandle(handle: unknown): string {
+  if (typeof handle !== "string" || handle.length === 0) return "(none)";
+  return handle.length > 6 ? `${handle.slice(0, 6)}…` : "…";
+}

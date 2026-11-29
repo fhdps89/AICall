@@ -9,6 +9,7 @@
  * - Triggers 1-minute asynchronous partial transcription via gemini-3.5-transcribe VERBATIM.
  */
 
+import { chunkStoragePath } from "./recordingFormat";
 import {
   saveChunkLocally,
   deleteChunkLocally,
@@ -264,7 +265,7 @@ export class ChunkRecorder {
 
     const timestamp = Date.now();
     const chunkId = `${sessionId}_chunk_${index}`;
-    const storagePath = `recordings/${sessionId}/chunk_${String(index).padStart(4, "0")}_${timestamp}.webm`;
+    const storagePath = chunkStoragePath(sessionId, index, timestamp, this.mimeType);
 
     const localChunk: LocalRecordingChunk = {
       id: chunkId,

@@ -23,6 +23,8 @@ import { preferredUserTranscript, buildUserCorpus, markUnverifiedMistakes } from
 import { knownPhrasesForSupplement, REVIEW_GENERATE_TIMEOUT_MS } from './src/services/review/reviewRules.ts';
 import { verifiedUsedCorrectly } from './src/services/review/usedCorrectly.ts';
 import { assemblyAvailable, transcribeGemini, transcribeAssembly, transcribeLive } from './server/sttBench.ts';
+import { pruneOldFeedDays } from './server/feedPrune.ts';
+import { buildQuizGradePrompt } from './server/quizGradePrompt.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
 import { LIVE_LANGUAGE_CODE, normalizeVoiceName } from './src/config/voices.ts';
 import { buildLiveConfigAttempts, finishUpstreamAttempt, isActiveUpstreamAttempt } from './server/liveConfig.ts';
@@ -374,6 +376,9 @@ app.post('/api/gemini/token', requireAuth, geminiLimit, async (req: Request, res
           uses: 1,
           expireTime: new Date(now + 30 * 60 * 1000).toISOString(),
           newSessionExpireTime: new Date(now + 60 * 1000).toISOString(),
+          // CL-15: the token only opens the Live model the app uses. Only the model is locked; the client still
+          // sets systemInstruction, voice and the rest per call, so a mismatch cannot reject a normal connect.
+          liveConnectConstraints: { model: LIVE_MODEL },
         },
       });
 
@@ -1007,27 +1012,7 @@ app.post('/api/quiz/grade', requireAuth, geminiLimit, async (req: Request, res: 
   }
 
   try {
-    const prompt = `당신은 공정하고 격려하는 영어 학습 튜터입니다.
-사용자가 영어 표현 퀴즈에 응답했습니다.
-
-[목표 자연스러운 표현 (naturalPhrase)]:
-"${naturalPhrase}"
-
-[핵심 교정 포인트 및 이유 (reason)]:
-"${reason || ''}"
-
-[사용자가 과거에 했던 오답 (myPhrase)]:
-"${myPhrase || ''}"
-
-[사용자가 이번 퀴즈에 제출한 답변 (answer)]:
-"${answer}"
-
-[채점 규칙 - 엄격 준수]:
-1. "핵심 교정 포인트(reason이 고친 부분)가 맞으면 통과(passed: true)" 처리합니다.
-2. 사소한 철자(minor typo), 관사(a/an/the 누락 또는 교체), 구두점, 대소문자 차이는 통과(passed: true)로 너그럽게 허용합니다.
-3. 반면 핵심 교정 포인트를 여전히 틀렸거나 과거 오답("${myPhrase || ''}") 패턴을 반복한 경우, 또는 문장의 핵심 의미가 통하지 않는 경우에는 불통과(passed: false)로 처리합니다.
-4. feedback: 사용자가 잘한 부분이나 고칠 핵심을 다정하게 격려하는 한국어 1~2문장으로 작성하십시오.
-5. correctAnswer: "${naturalPhrase}"를 정확히 전달하십시오.`;
+    const prompt = buildQuizGradePrompt({ naturalPhrase, reason, myPhrase, answer });
 
     const response = await ai.models.generateContent({
       model: FALLBACK_CHAT_MODEL, // gemini-3.8-flash
@@ -1255,6 +1240,7 @@ app.post('/api/coach/chat', requireAuth, geminiLimit, async (req: Request, res: 
         const progressResult = buildProgressProposal((progressCall.args as any) || {}, {
           goals: safeGoals,
           weeklyPattern: plan?.weeklyPattern,
+          lessonTime: plan?.lessonTime,
           todayKst: todayKey,
           userText: text,
           todayGoalId,
@@ -1557,6 +1543,8 @@ app.post('/api/feed/sync', requireAuth, async (req: Request, res: Response) => {
     console.warn('[feed] could not list delivered lectures:', err?.message || err);
   }
   res.json({ ok: true, backedUp, deletedPrevious, delivered });
+  // LG-15: after the answer is sent, drop lecture backups older than a week with the owner's token (best effort).
+  if (backedUp) void pruneOldFeedDays(idToken, secret, today);
 });
 
 function feedBaseUrl(req: Request): string {
@@ -2105,20 +2093,6 @@ async function startServer() {
             } catch (memoErr) {
               console.error('Error forwarding correction memo to Live session:', memoErr);
             }
-          }
-        } else if (msg.type === 'control_command' && liveSession) {
-          const commandPrompts: Record<string, string> = {
-            Done: "Done. (I have finished my answer. Please provide concise feedback, estimated level, and AL upgrade expression under 40 seconds.)",
-            Feedback: "Feedback. (Please provide quick feedback on what I just said.)",
-            "Model answer": "Model answer. (Please give a 60-second AL model answer to this question using my details.)",
-            Pause: "Pause. (Let's pause here. How did I sound in this scene?)",
-            Slow: "Please speak a bit slower and enunciate clearly.",
-          };
-          const prompt = commandPrompts[msg.command] || msg.command;
-          try {
-            liveSession.sendRealtimeInput({ text: prompt });
-          } catch (cmdErr) {
-            console.error('Error forwarding control command to Live session:', cmdErr);
           }
         } else if (msg.type === 'interrupt' && liveSession) {
           try {

@@ -17,6 +17,7 @@ import {
   type LiveContextCompressionState,
 } from "../../config/liveCompression";
 import { LIVE_STATUS_TEXT } from "./liveStatusText";
+import { controlCommandPrompt } from "./controlCommandPrompt";
 import {
   LiveWireKind,
   LiveClientMessage,
@@ -28,6 +29,7 @@ import {
   validateClientMessage,
   describeClientMessage,
   redactSocketUrl,
+  maskResumeHandle,
 } from "./liveWire";
 import { decideGoAwayReconnect, isSetupRejection, parseGoAwayTimeLeftMs } from "./liveReconnect";
 import { MAX_KICKOFF_ATTEMPTS, keepsCallState, shouldSendKickoff, isTutorOutput } from "./liveKickoff";
@@ -947,7 +949,7 @@ export class GeminiLiveProvider implements LiveProvider {
       if (msg.sessionResumptionUpdate) {
         if (msg.sessionResumptionUpdate.newHandle) {
           this.resumeHandle = msg.sessionResumptionUpdate.newHandle;
-          console.log("[GeminiLiveProvider] Direct session resume handle updated:", this.resumeHandle);
+          console.log("[GeminiLiveProvider] Direct session resume handle updated:", maskResumeHandle(this.resumeHandle));
         }
       }
 
@@ -985,7 +987,7 @@ export class GeminiLiveProvider implements LiveProvider {
         this.onTurnCompleteForGoAway();
       } else if (msg.type === "session_resumption_update" && msg.handle) {
         this.resumeHandle = msg.handle;
-        console.log("[GeminiLiveProvider] Proxy session resume handle updated:", this.resumeHandle);
+        console.log("[GeminiLiveProvider] Proxy session resume handle updated:", maskResumeHandle(this.resumeHandle));
       } else if (msg.type === "go_away") {
         console.warn("[GeminiLiveProvider] Proxy GoAway received.");
         this.onGoAway(msg.timeLeft ?? msg.timeLimit);
@@ -1068,13 +1070,13 @@ export class GeminiLiveProvider implements LiveProvider {
     this.reconnectTimer = setTimeout(async () => {
       if (reconnectGen !== this.connectionGeneration) return;
       try {
-        console.log("[Live] Reconnecting... resume handle:", this.resumeHandle);
+        console.log("[Live] Reconnecting... resume handle:", maskResumeHandle(this.resumeHandle));
         const connected = await this.establishConnection();
         if (!connected || reconnectGen !== this.connectionGeneration) return;
         this.maybeSendKickoff("reconnect");
       } catch (err) {
         if (reconnectGen !== this.connectionGeneration) return;
-        console.error("[Live] Reconnection attempt failed with handle:", this.resumeHandle, err);
+        console.error("[Live] Reconnection attempt failed with handle:", maskResumeHandle(this.resumeHandle), err);
         // B-3 Requirement 3 / CL-05: only when the server REFUSED the setup (expired or invalid handle) is the handle dropped
         // and the session rebuilt from a conversation summary. A timeout, an offline phone or a failed token request
         // keeps the handle: the next round resumes the same session instead of silently starting a fresh one.
@@ -1306,15 +1308,7 @@ export class GeminiLiveProvider implements LiveProvider {
    * Send control buttons: Done / Feedback / Model answer / Pause / Slow (B-2 requirement 5)
    */
   public sendControlCommand(command: LiveCommand): void {
-    const commandPrompts: Record<LiveCommand, string> = {
-      Done: "Done. (I have finished my answer. Please provide concise feedback, estimated level, and AL upgrade expression under 40 seconds.)",
-      Feedback: "Feedback. (Please provide quick feedback on what I just said.)",
-      "Model answer": "Model answer. (Please give a 60-second AL model answer to this question using my details.)",
-      Pause: "Pause. (Let's pause here. How did I sound in this scene?)",
-      Slow: "Please speak a bit slower and enunciate clearly.",
-    };
-
-    const promptText = commandPrompts[command] || command;
+    const promptText = controlCommandPrompt(command, this.options?.goalType);
     console.log(`[GeminiLiveProvider] Sending command: [${command}] -> "${promptText}"`);
     this.sendTextPrompt(promptText);
   }

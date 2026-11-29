@@ -4,6 +4,7 @@
  * Once successfully uploaded to Cloud Storage, the chunk is removed from IndexedDB.
  */
 
+import { chunkStoragePath } from "./recordingFormat";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { db } from "../firebase/config";
 import { uploadAudioFile } from "../firebase/storage";
@@ -211,7 +212,7 @@ const pendingRetryRunner = createPendingRetryRunner<LocalRecordingChunk, string>
     console.log(`[IndexedDB] Found ${count} pending unuploaded chunks. Retrying upload...`);
   },
   uploadChunk: async (chunk, userId) => {
-    const storagePath = `recordings/${chunk.sessionId}/chunk_${String(chunk.index).padStart(4, "0")}_${chunk.timestamp}.webm`;
+    const storagePath = chunkStoragePath(chunk.sessionId, chunk.index, chunk.timestamp, chunk.mimeType);
     const storageUrl = await uploadAudioFile(userId, storagePath, chunk.blob);
 
     // 업로드 성공 시 Firestore 세션 문서의 recordingChunks 메타데이터 동기화

@@ -269,17 +269,18 @@ test('no barge-in when the tutor is silent; a client interrupt stops a speaking 
   assert.ok(types(sent).includes('interrupted'));
 });
 
-test('control commands use the same prompts as the normal engine (server.ts)', async () => {
+test('control commands use the same prompts as the normal engine (controlCommandPrompt.ts, OPIc wording)', async () => {
   const fake = makeFakeAi();
   const { session } = makeSession(fake);
   await session.start();
-  const serverSrc = readFileSync('server.ts', 'utf8');
+  // CL-16: the Live prompts moved from server.ts into controlCommandPrompt.ts; the PoC has no goal type, so it keeps the OPIc wording.
+  const serverSrc = readFileSync('src/services/providers/controlCommandPrompt.ts', 'utf8');
   for (const cmd of ['Done', 'Feedback', 'Model answer', 'Pause', 'Slow']) {
     session.handleClientMessage({ type: 'control_command', command: cmd });
     await flush();
     const c = fake.textCalls[fake.textCalls.length - 1].contents;
     const prompt = c[c.length - 1].parts[0].text.split('\n').pop();
-    assert.ok(serverSrc.includes(JSON.stringify(prompt)), `${cmd} prompt differs from server.ts: ${prompt}`);
+    assert.ok(serverSrc.includes(JSON.stringify(prompt)), `${cmd} prompt differs from controlCommandPrompt.ts: ${prompt}`);
   }
 });
 

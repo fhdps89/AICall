@@ -103,7 +103,9 @@ export function buildTrackOptions({
   const reviewDaySelected = Boolean(isPlanReviewDay && !overrideGoalId);
   const selectedGoalId = overrideGoalId || (isPlanReviewDay ? null : routineGoalId);
 
+  // PG-13: a paused track is not offered as a pick.
   const sortedGoals = goals
+    .filter((goal) => goal.status !== "paused")
     .map((goal, index) => ({ goal, index }))
     .sort((a, b) => {
       const diff = sortablePriority(a.goal.priority) - sortablePriority(b.goal.priority);

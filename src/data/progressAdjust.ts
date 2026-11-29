@@ -22,9 +22,19 @@ export interface ProgressGoal {
   lessons: { index: number }[];
 }
 
+/** Lesson time shown in coach replies when the plan has none (PG-17). */
+export const DEFAULT_LESSON_TIME = "23:00";
+
+/** `plan.lessonTime` if it is a valid HH:MM, else the default. */
+export function lessonTimeLabel(raw: unknown): string {
+  return typeof raw === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw) ? raw : DEFAULT_LESSON_TIME;
+}
+
 export interface ProgressContext {
   goals: ProgressGoal[];
   weeklyPattern?: Partial<Record<DayKey, string[]>>;
+  /** plan.lessonTime (HH:MM); omitted = 23:00. */
+  lessonTime?: string;
   todayKst: string; // YYYY-MM-DD
   userText?: string;
   todayGoalId?: string;
@@ -53,6 +63,7 @@ export interface PostponeInfoItem {
 
 export interface PostponeInfo {
   reviewDay: boolean;
+  lessonTime?: string;
   items: PostponeInfoItem[];
 }
 
@@ -393,6 +404,7 @@ export function describeProgressChange(
       lessons?: { index: number }[];
     }[];
     weeklyPattern?: Partial<Record<DayKey, string[]>>;
+    lessonTime?: string;
     todayKst: string;
   }
 ): string[] {
@@ -426,7 +438,7 @@ export function describeProgressChange(
       const nextDate = nextLessonDate(ctx.weeklyPattern, goalId, ctx.todayKst, true);
       lines.push(
         nextDate
-          ? `다음 ${name} 수업: ${formatKstDay(nextDate)} 23:00부터 ${to}과`
+          ? `다음 ${name} 수업: ${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)}부터 ${to}과`
           : `다음 ${name} 수업부터 ${to}과`
       );
       nextPaces.add(normalizeLessonsPerCall(goal?.lessonsPerCall));
@@ -486,7 +498,7 @@ function buildPostponeResult(args: ProgressArgs, ctx: ProgressContext): Progress
       });
       if (nextDate) {
         upcoming.push(
-          `${formatKstDay(nextDate)} 23:00 ${name} ${goal.nextLessonIndex}과`
+          `${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)} ${name} ${goal.nextLessonIndex}과`
         );
       }
     }
@@ -494,7 +506,7 @@ function buildPostponeResult(args: ProgressArgs, ctx: ProgressContext): Progress
     return {
       type: "info",
       reply: `오늘(${formatKstDay(ctx.todayKst)})은 주간 복기 날이라 정해진 진도 수업이 없어요. 진도는 통화를 마칠 때만 올라가니 그대로 둘게요.${schedulePart} ${CALENDAR_INVARIANT}.`,
-      info: { reviewDay: true, items: infoItems },
+      info: { reviewDay: true, lessonTime: ctx.lessonTime, items: infoItems },
     };
   }
 
@@ -503,7 +515,7 @@ function buildPostponeResult(args: ProgressArgs, ctx: ProgressContext): Progress
     if (goal) {
       const name = goalShortName(goal.id, ctx.goals);
       const nextDate = nextLessonDate(ctx.weeklyPattern, goal.id, ctx.todayKst, false);
-      const nextStr = nextDate ? `${formatKstDay(nextDate)} 23:00` : "다음 배정 요일";
+      const nextStr = nextDate ? `${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)}` : "다음 배정 요일";
       return {
         type: "info",
         reply: `오늘 고르신 ${name} ${goal.nextLessonIndex}과 그대로 둘게요. 다음 ${name} 수업: ${nextStr}. 진도는 통화를 마칠 때만 올라가니 오늘 못 하셔도 다음 수업에서 그대로 이어집니다. ${CALENDAR_INVARIANT}.`,
@@ -529,7 +541,7 @@ function buildPostponeResult(args: ProgressArgs, ctx: ProgressContext): Progress
     if (!goal) continue;
     const name = goalShortName(id, ctx.goals);
     const nextDate = nextLessonDate(ctx.weeklyPattern, id, ctx.todayKst, false);
-    const nextStr = nextDate ? `${formatKstDay(nextDate)} 23:00` : "다음 배정 요일";
+    const nextStr = nextDate ? `${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)}` : "다음 배정 요일";
     items.push(`${name} ${goal.nextLessonIndex}과 그대로(다음 수업: ${nextStr})`);
     infoItems.push({
       goalId: id,
@@ -542,7 +554,7 @@ function buildPostponeResult(args: ProgressArgs, ctx: ProgressContext): Progress
   return {
     type: "info",
     reply: `${items.join(", ")}으로 유지할게요. 진도는 통화를 마칠 때만 올라가니 오늘 못 하셔도 다음 수업에서 그대로 이어집니다. ${CALENDAR_INVARIANT}.`,
-    info: { reviewDay: false, items: infoItems },
+    info: { reviewDay: false, lessonTime: ctx.lessonTime, items: infoItems },
   };
 }
 
@@ -640,7 +652,7 @@ function buildPullForwardResult(args: ProgressArgs, ctx: ProgressContext): Progr
     const { goal, from, to } = changedGoals[0];
     const name = goalShortName(goal.id, ctx.goals);
     const nextDate = nextLessonDate(ctx.weeklyPattern, goal.id, ctx.todayKst, true);
-    const nextStr = nextDate ? `${formatKstDay(nextDate)} 23:00` : "다음";
+    const nextStr = nextDate ? `${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)}` : "다음";
     const skipped = formatSkippedList(from, to);
     const summary = `${name} ${from}과 → ${to}과 (${paceNote})`;
     const reply =
@@ -848,7 +860,7 @@ function buildSetLessonResult(args: ProgressArgs, ctx: ProgressContext): Progres
     const { goal, from, to } = changedGoals[0];
     const name = goalShortName(goal.id, ctx.goals);
     const nextDate = nextLessonDate(ctx.weeklyPattern, goal.id, ctx.todayKst, true);
-    const nextStr = nextDate ? `${formatKstDay(nextDate)} 23:00` : "다음";
+    const nextStr = nextDate ? `${formatKstDay(nextDate)} ${lessonTimeLabel(ctx.lessonTime)}` : "다음";
     const direction =
       to > from ? `${formatSkippedPhrase(from, to)}.` : `${to}과로 돌아갑니다.`;
 
@@ -921,6 +933,7 @@ export function buildProgressCardView(
       lessons?: { index: number }[];
     }[];
     weeklyPattern?: Partial<Record<DayKey, string[]>>;
+    lessonTime?: string;
     todayKst: string;
   }
 ): {
@@ -974,6 +987,7 @@ export function formatAppliedProgressReply(
   ctx: {
     goals: readonly { id: string; title?: string }[];
     weeklyPattern?: Partial<Record<DayKey, string[]>>;
+    lessonTime?: string;
     todayKst: string;
   }
 ): string {
@@ -1234,7 +1248,7 @@ export function buildPostponeInfoCard(info: PostponeInfo): CoachInfoCard {
   const title = info.reviewDay ? "오늘은 주간 복기" : "오늘 건너뜀";
   const lines = info.items.map((item) =>
     item.nextDate
-      ? `다음 ${item.name} ${item.lessonIndex}과 · ${formatKstDay(item.nextDate)} 23:00`
+      ? `다음 ${item.name} ${item.lessonIndex}과 · ${formatKstDay(item.nextDate)} ${lessonTimeLabel(info.lessonTime)}`
       : `다음 ${item.name} ${item.lessonIndex}과 · 다음 배정 요일`
   );
   lines.push("구글 캘린더는 바뀌지 않습니다");

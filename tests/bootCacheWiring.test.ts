@@ -120,7 +120,7 @@ test("HomeScreen.tsx disables 트랙 골라 통화 and 진도 바꾸기 while sy
   const allLessonChange = homeSrc.match(/onClick=\{\(\) => setLessonChangeGoal\(/g) || [];
   assert.ok(allLessonChange.length > 0);
   assert.equal(lessonChangeButtons.length, allLessonChange.length, "every 진도 바꾸기 button is disabled while syncing");
-  assert.match(homeSrc, /const handleLessonChange[\s\S]*?if \(goalsSyncing\) return;/);
+  assert.match(homeSrc, /const handleLessonChange[\s\S]*?if \(goalsSyncing\) throw new Error\(/); // PG-15: throw, not a silent return
 
   assert.ok(homeSrc.includes('data-testid="goals-sync-retry"'));
   assert.ok(homeSrc.includes("최신 진도를 확인하지 못했어요"));

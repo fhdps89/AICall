@@ -59,7 +59,7 @@ import { SettingsModal } from "./ui/settings/SettingsModal";
 import { ReviewModal } from "./ui/review/ReviewModal";
 import { ReviewFlowScreen } from "./ui/review/ReviewFlowScreen";
 import { LiveTranscriptItem } from "./services/providers/types";
-import { syncFeedNow, isAfterFeedDeliveryCutoffKst } from "./services/feed/feedService";
+import { syncFeedNow, generateFeedSecret, isAfterFeedDeliveryCutoffKst } from "./services/feed/feedService";
 import { loadProfileAndGoals } from "./services/session/bootLoad";
 import {
   clearBootCache,
@@ -259,7 +259,7 @@ export const App: React.FC = () => {
               sttEngine: "gemini",
               ttsEngine: "gemini",
               lectureTime: "07:00",
-              feedSecret: "secret-" + Math.random().toString(36).substring(2, 9),
+              feedSecret: generateFeedSecret(),
               initialProgressConfigured: false,
               updatedAt: new Date().toISOString(),
             }),
@@ -390,6 +390,8 @@ export const App: React.FC = () => {
       commitBootGoals(defaultBootStore(), uid, latestGoals, Date.now(), readStartedAt);
     } catch (err) {
       console.warn("[App] Could not refresh goals:", err);
+      // PG-15: the goals on screen may be older than Firestore now; stop calls until a retry works.
+      if (activeUidRef.current === uid) setGoalsSync(nextGoalsSyncState("failed"));
     }
   };
 

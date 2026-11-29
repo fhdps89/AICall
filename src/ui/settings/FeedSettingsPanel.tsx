@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { friendlyError } from "../common/friendlyError";
 import { Copy, RefreshCw, Rss, Loader2 } from "lucide-react";
-import { syncFeedNow, rotateFeedSecret, feedUrls, grokBotInstruction } from "../../services/feed/feedService";
+import { ensureFeedSecret, syncFeedNow, rotateFeedSecret, feedUrls, grokBotInstruction } from "../../services/feed/feedService";
 import { useDevMode } from "../../data/devMode";
 
 /** B-8 settings: feed URL, Grok Bot instruction, rotate secret */
@@ -11,11 +11,25 @@ export const FeedSettingsPanel: React.FC<{ userId?: string }> = ({ userId }) => 
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
+  // DL-14: the address comes from the profile right away (a new one is created there if missing); the server sync
+  // runs behind it. A failed sync only adds a note, the address stays usable.
   useEffect(() => {
     if (!userId) return;
-    syncFeedNow(userId)
-      .then(setSecret)
-      .catch((e) => setMsg(`알림 주소 준비 실패: ${friendlyError(e)}`));
+    let cancelled = false;
+    ensureFeedSecret(userId)
+      .then((s) => {
+        if (cancelled) return;
+        setSecret(s);
+        syncFeedNow(userId).catch((e) => {
+          if (!cancelled) setMsg(`서버에 최신 상태를 알리지 못했어요. 주소는 그대로 쓸 수 있어요. (${friendlyError(e)})`);
+        });
+      })
+      .catch((e) => {
+        if (!cancelled) setMsg(`알림 주소 준비 실패: ${friendlyError(e)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
 
   const copy = async (text: string) => {
@@ -50,7 +64,7 @@ export const FeedSettingsPanel: React.FC<{ userId?: string }> = ({ userId }) => 
       <div className="p-3 rounded-lg bg-sky-500/5 border border-sky-500/20 text-xs text-sky-300 flex gap-2">
         <Rss className="w-4 h-4 shrink-0 mt-0.5" />
         <div className="space-y-1">
-          <p>알림 봇(AI 비서 앱)에 아래 주소와 말을 알려 주면, 매일 아침 강의가 준비됐는지 대신 확인해서 알려 줘요.</p>
+          <p>알림 봇에 아래 주소와 말을 알려 주면, 매일 아침 강의가 준비됐는지 대신 확인해서 텔레그램으로 알려 줘요.</p>
           <p>이 주소는 로그인 없이 열려요. 비밀키가 곧 열쇠이니 알림 봇 외에는 공유하지 마세요. 주소가 열렸을 때 오늘 강의가 없고 새 실수·복습 대상이 있으면 그 자리에서 강의 생성을 시작해요.</p>
         </div>
       </div>
