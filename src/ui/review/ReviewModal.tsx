@@ -1,9 +1,10 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   SessionReviewData,
   SttFinalData,
   createQualityReport,
   hideReportedMistake,
+  saveSessionReview,
 } from "../../services/firebase/db";
 import {
   Check,
@@ -19,6 +20,7 @@ import {
   ChevronUp,
   ShieldCheck,
   CheckCircle,
+  Clock,
 } from "lucide-react";
 import { authFetch } from "../../services/api/authFetch";
 import { useDevMode } from "../../data/devMode";
@@ -27,6 +29,7 @@ import {
   isEmptyReview,
   levelBadge,
   reviewSaveNotice,
+  shortCallNotice,
   shouldShowLessonAdvanced,
   sourceSttLabel,
 } from "../../services/review/reviewView";
@@ -43,6 +46,7 @@ export interface ReviewModalProps {
   timing?: ReviewTiming;
   onClose: () => void;
   onOpenPodcast?: () => void;
+  onReviewSaved?: (savedReview: SessionReviewData) => void;
 }
 
 export const ReviewModal: React.FC<ReviewModalProps> = ({
@@ -57,6 +61,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   timing,
   onClose,
   onOpenPodcast,
+  onReviewSaved,
 }) => {
   const devMode = useDevMode();
   const [copied, setCopied] = useState<boolean>(false);
@@ -67,6 +72,31 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   );
   const [reportedMessage, setReportedMessage] = useState<string | null>(null);
   const [showFullTranscript, setShowFullTranscript] = useState<boolean>(false);
+  const [saveFailed, setSaveFailed] = useState<boolean>(review?.reviewSaved === false);
+  const [isRetryingSave, setIsRetryingSave] = useState<boolean>(false);
+  const [retrySaveError, setRetrySaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSaveFailed(review?.reviewSaved === false);
+    setRetrySaveError(null);
+  }, [sessionId, review?.reviewSaved]);
+
+  const handleRetrySaveReview = async () => {
+    if (!userId || !sessionId || isRetryingSave) return;
+    setIsRetryingSave(true);
+    setRetrySaveError(null);
+    try {
+      const { reviewSaved: _omit, ...cleanReview } = review || {};
+      await saveSessionReview(userId, sessionId, cleanReview as SessionReviewData, sttFinal);
+      setSaveFailed(false);
+      onReviewSaved?.(cleanReview as SessionReviewData);
+    } catch (err) {
+      console.warn("[ReviewModal] Retry saveSessionReview failed:", err);
+      setRetrySaveError("저장에 실패했어요. 네트워크를 확인한 뒤 다시 눌러 주세요.");
+    } finally {
+      setIsRetryingSave(false);
+    }
+  };
 
   // All mistakes from review
   const allMistakes: any[] = review?.mistakes || [];
@@ -238,6 +268,34 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           </div>
         )}
 
+        {/* Warning banner when session review save failed */}
+        {saveFailed && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-500/40 text-rose-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-semibold text-rose-200">
+                  이 복기를 아직 저장하지 못했어요. 창을 닫기 전에 다시 저장해 주세요.
+                </p>
+                {retrySaveError && (
+                  <p className="text-[11px] text-rose-300">{retrySaveError}</p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleRetrySaveReview}
+              disabled={isRetryingSave || !userId || !sessionId}
+              className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition cursor-pointer"
+            >
+              {isRetryingSave ? "저장 중..." : "복기 다시 저장"}
+            </button>
+          </div>
+        )}
+
         {/* Floating feedback alert when a mistake is reported */}
         {reportedMessage && (
           <div className="p-3 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2 animate-in fade-in duration-200">
@@ -271,6 +329,16 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           </div>
         </div>
 
+        {shortCallNotice(review) && (
+          <div
+            data-testid="short-call-notice"
+            className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 text-slate-200 text-xs flex items-center gap-2"
+          >
+            <Clock size={14} className="text-amber-400 shrink-0" />
+            <span>{shortCallNotice(review)}</span>
+          </div>
+        )}
+
         {/* This-call outcomes (graduated, repeated, lesson advanced) */}
         {hasOutcomes && (
           <div className="bg-[#1C2433] border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
@@ -282,14 +350,14 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             {shouldShowLessonAdvanced(review) && (
               <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
                 <CheckCircle size={14} className="shrink-0" />
-                <span>다음 수업으로 넘어갔어요</span>
+                <span>{review?.trackCompleted ? "이 트랙을 모두 마쳤어요" : "다음 수업으로 넘어갔어요"}</span>
               </div>
             )}
 
             {usedCorrectlyItems.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-xs font-semibold text-emerald-400">
-                  통화에서 맞게 써서 졸업
+                  통화에서 맞게 써서 복습 단계가 올라갔어요(14일 단계면 졸업)
                 </div>
                 <ul className="space-y-1.5">
                   {usedCorrectlyItems.map((item, idx) => (
@@ -361,11 +429,18 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
                       {/* My Phrase (Copied word-for-word from sttFinal) */}
                       <div className="p-3 rounded-xl bg-red-950/20 border border-red-900/30 flex flex-col justify-between">
                         <div>
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span className="text-xs font-semibold text-red-400">
-                              내가 한 말
-                            </span>
-                            <span className="text-[10px] font-mono text-slate-500">
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-red-400">
+                                내가 한 말
+                              </span>
+                              {m.unverified === true && (
+                                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                                  받아쓰기에서 확인 안 됨
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-500 shrink-0">
                               {formatSourceLabel(m.sourceStt || sttFinal?.sourceStt)}
                             </span>
                           </div>
@@ -477,7 +552,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             const notice = reviewSaveNotice({
               qaCall: review?.qaCall,
               mistakesSaved: review?.mistakesSaved,
-              visibleCount: visibleMistakes.length,
+              visibleCount: visibleMistakes.filter((m) => m.unverified !== true).length,
             });
             const noticeToneClass =
               notice.tone === "warn" ? "text-amber-300" : "text-slate-200";

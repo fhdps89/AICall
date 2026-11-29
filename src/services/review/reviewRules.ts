@@ -11,6 +11,34 @@ export function keepKnownIds(ids: unknown, allowed: Iterable<string | undefined>
   return Array.from(new Set(ids.filter((id): id is string => typeof id === "string" && known.has(id))));
 }
 
+/** A call must last this long (seconds) ... */
+export const MIN_ADVANCE_CALL_SEC = 180;
+/** ... or the learner must have spoken in at least this many turns, before the lesson counts as done. */
+export const MIN_ADVANCE_USER_TURNS = 4;
+
+/**
+ * PG-02: whether a finished call moves the learner on to the next lesson. Only the learner's own
+ * speech was recorded (`sourceStt !== "none"`) AND the call was long enough (>= 180 s) or the
+ * learner spoke enough (>= 4 turns). A call hung up after one sentence keeps the same lesson.
+ * An unknown duration / turn count (undefined, NaN) counts as not met.
+ */
+export function shouldAdvanceLesson(o: {
+  sourceStt: string | undefined;
+  callDurationSec?: number;
+  userTurnCount?: number;
+}): boolean {
+  if (!o.sourceStt || o.sourceStt === "none") return false;
+  const sec = typeof o.callDurationSec === "number" && Number.isFinite(o.callDurationSec) ? o.callDurationSec : 0;
+  const turns = typeof o.userTurnCount === "number" && Number.isFinite(o.userTurnCount) ? o.userTurnCount : 0;
+  return sec >= MIN_ADVANCE_CALL_SEC || turns >= MIN_ADVANCE_USER_TURNS;
+}
+
+/** Number of non-empty learner turns in a live transcript (each item is one merged turn). */
+export function countUserTurns(transcript: ReadonlyArray<{ role?: string; text?: string }> | null | undefined): number {
+  if (!Array.isArray(transcript)) return 0;
+  return transcript.filter((t) => t && t.role === "user" && typeof t.text === "string" && t.text.trim() !== "").length;
+}
+
 export interface MinutePartial {
   minuteIndex: number;
   transcript: string;
@@ -49,4 +77,112 @@ export function mergeMinuteTranscripts(finalByMinute: Array<string | null>, part
     }
   });
   return { text: texts.join("\n"), source: usedBackup ? "sttPartial_fallback" : "sttFinal", missingMinutes };
+}
+
+/**
+ * Resolve the end timestamp (ms) for a session, using endedAt when present and falling back to
+ * lastChunkAt || lastTranscriptAt for recovered sessions before falling back to nowMs.
+ */
+export function resolveSessionEndMs(
+  session: { endedAt?: string; lastChunkAt?: string; lastTranscriptAt?: string } | null | undefined,
+  nowMs: number = Date.now()
+): number {
+  for (const raw of [session?.endedAt, session?.lastChunkAt, session?.lastTranscriptAt]) {
+    if (!raw) continue;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return nowMs;
+}
+
+/**
+ * Resolve the goal for reviewing a session without silently substituting goals[0].
+ * When the session's goalId is missing from the user's goals, canAdvanceGoal is false.
+ */
+export function resolveReviewSessionGoal<
+  G extends {
+    id: string;
+    title: string;
+    type: string;
+    why: string;
+    priority: number;
+    tutorPrompt: string;
+    lessons: { index: number; title: string; completed?: boolean }[];
+    nextLessonIndex: number;
+    status: "active" | "paused" | "done";
+    updatedAt: string;
+  },
+>(
+  goals: G[],
+  session: { goalId?: string; lessonIndex: number },
+  nowIso: string = new Date().toISOString()
+): { goal: G; canAdvanceGoal: boolean } {
+  const found = goals.find((g) => g.id === session.goalId);
+  if (found) {
+    return { goal: found, canAdvanceGoal: true };
+  }
+  const fallback = {
+    id: session.goalId || "opic",
+    title: session.goalId?.toUpperCase() || "영어 회화",
+    type: "opic",
+    why: "",
+    priority: 1,
+    tutorPrompt: "",
+    lessons: [{ index: session.lessonIndex, title: `${session.lessonIndex}과` }],
+    nextLessonIndex: session.lessonIndex,
+    status: "active",
+    updatedAt: nowIso,
+  } as G;
+  return { goal: fallback, canAdvanceGoal: false };
+}
+
+/**
+ * Exclude unverified mistakes when passing knownPhrases to the supplement pass so an
+ * unverified primary item cannot suppress a real mistake in the transcript.
+ */
+export function knownPhrasesForSupplement<T extends { myPhrase?: string; unverified?: boolean }>(
+  mistakes: readonly T[] | null | undefined
+): T[] {
+  if (!Array.isArray(mistakes)) return [];
+  return mistakes.filter((m): m is T => Boolean(m) && m.unverified !== true);
+}
+
+/** Per-minute final transcription requests in flight at once (QZ-08). */
+export const TRANSCRIBE_CONCURRENCY = 2;
+/** Client wait for /api/review. The server gives up on the model after REVIEW_GENERATE_TIMEOUT_MS (QZ-08). */
+export const REVIEW_REQUEST_TIMEOUT_MS = 90_000;
+export const REVIEW_GENERATE_TIMEOUT_MS = 75_000;
+
+/**
+ * Run `worker` over `items` with at most `limit` in flight; results keep the input order.
+ * A rejecting worker rejects the whole call (workers here handle their own failures).
+ */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const lanes = Array.from({ length: Math.max(1, Math.min(Math.floor(limit) || 1, items.length)) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
+    }
+  });
+  await Promise.all(lanes);
+  return results;
+}
+
+/**
+ * The transcript saved right after the final transcription of an earlier try of this call's
+ * review, when it can be used as is: a complete final pass (every minute from the final model),
+ * not a fallback text. Returns null when the audio has to be transcribed again (QZ-08).
+ */
+export function reusableSttDraft(
+  sttFinal: { transcript?: unknown; sourceStt?: unknown } | null | undefined
+): string | null {
+  if (!sttFinal || sttFinal.sourceStt !== "sttFinal") return null;
+  const text = typeof sttFinal.transcript === "string" ? sttFinal.transcript.trim() : "";
+  return text ? text : null;
 }

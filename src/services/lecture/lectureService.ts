@@ -3,7 +3,7 @@
  * Firestore: users/{uid}/lectures/{YYYY-MM-DD}
  * Server job: /api/lecture/* (auth required). Audio is copied to Cloud Storage; DB keeps audioUrl only.
  */
-import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { db, storage } from "../firebase/config";
 import {
@@ -19,6 +19,7 @@ import {
   type SessionData,
 } from "../firebase/db";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
+import { completeLectureWith } from "./lectureComplete";
 import { authFetch, authJson } from "../api/authFetch";
 import { recordUsage } from "../usage/usageService";
 import {
@@ -661,18 +662,25 @@ export async function cacheLectureAudio(
   }
 }
 
-/** Called when the lecture was fully heard (or 「강의 완료」). Advances only included review mistakes, once. */
+/**
+ * Called when the lecture was fully heard (or 「강의 완료」). Advances only included review mistakes,
+ * once: `listenedAt` is claimed first inside a transaction, so a double tap, a second tab, or a
+ * partial failure cannot promote the same mistake twice (NEW-05).
+ */
 export async function completeLecture(uid: string, lecture: LectureDoc): Promise<number> {
-  if (lecture.listenedAt) return 0;
-  let advanced = 0;
-  for (const id of lecture.reviewMistakeIds || []) {
-    try {
-      await advanceMistakeAfterLesson(uid, id);
-      advanced++;
-    } catch (err) {
-      console.warn("[Lecture] advance failed", id, err);
-    }
-  }
-  await updateDoc(lectureRef(uid, lecture.date), { listenedAt: new Date().toISOString() });
-  return advanced;
+  return completeLectureWith(
+    {
+      claimListened: (userId, date) =>
+        runTransaction(db, async (tx) => {
+          const ref = lectureRef(userId, date);
+          const snap = await tx.get(ref);
+          if (snap.exists() && snap.data()?.listenedAt) return false;
+          tx.update(ref, { listenedAt: new Date().toISOString() });
+          return true;
+        }),
+      advanceMistake: advanceMistakeAfterLesson,
+    },
+    uid,
+    lecture
+  );
 }

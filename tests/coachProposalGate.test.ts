@@ -7,6 +7,8 @@ import {
   QA_PREVIEW_APPROVE_REPLY,
   QA_PREVIEW_REJECT_REPLY,
   canApplyPendingProposal,
+  isSystemProposal,
+  systemProposalExpiryMs,
   resolveQaProgressQuickReply,
   selectQuickReplyTarget,
   type GateChange,
@@ -290,4 +292,81 @@ test("33. resolveQaProgressQuickReply handles approve/reject/closed/expired/real
     }),
     { kind: "reply", text: QA_PREVIEW_APPROVE_REPLY, closeChangeIds: ["qpExp"] }
   );
+});
+
+// PR-06 (PG-04): system proposals have no 10-minute window.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+function makeSystem(ageMs: number, expiresAt: string | undefined, extra: Partial<GateChange> = {}): GateChange {
+  return { ...makeChange('sys-1', ageMs), source: 'system', ...(expiresAt ? { expiresAt } : {}), ...extra };
+}
+
+test('PR-06: a system proposal can be approved by button long after 10 minutes (until its deadline)', () => {
+  const res = canApplyPendingProposal(makeSystem(3 * DAY_MS, '2026-11-30'), {
+    nowMs: BASE_NOW,
+    sessionChangeIds: new Set(),
+    viaQuickReply: false,
+  });
+  assert.deepEqual(res, { ok: true });
+});
+
+test('PR-06: a coach proposal still expires after 10 minutes (unchanged), also when it merely claims an expiresAt', () => {
+  const coach = canApplyPendingProposal(makeChange('c1', QUICK_APPROVE_MAX_AGE_MS + 1), {
+    nowMs: BASE_NOW,
+    sessionChangeIds: new Set(),
+    viaQuickReply: false,
+  });
+  assert.equal(coach.ok, false);
+  const coachWithExpiry = canApplyPendingProposal(
+    { ...makeChange('c1', QUICK_APPROVE_MAX_AGE_MS + 1), source: 'coach', expiresAt: '2099-01-01' },
+    { nowMs: BASE_NOW, sessionChangeIds: new Set(), viaQuickReply: false }
+  );
+  assert.equal(coachWithExpiry.ok, false);
+});
+
+test('PR-06: a system proposal expires after its deadline day (KST end of day), not before', () => {
+  // BASE_NOW = 2026-11-22T12:00Z = 2026-11-22 21:00 KST
+  const sameDay = canApplyPendingProposal(makeSystem(DAY_MS, '2026-11-22'), {
+    nowMs: BASE_NOW,
+    sessionChangeIds: new Set(),
+    viaQuickReply: false,
+  });
+  assert.equal(sameDay.ok, true);
+  const yesterday = canApplyPendingProposal(makeSystem(DAY_MS, '2026-11-21'), {
+    nowMs: BASE_NOW,
+    sessionChangeIds: new Set(),
+    viaQuickReply: false,
+  });
+  assert.equal(yesterday.ok, false);
+  if (!yesterday.ok) {
+    assert.equal(yesterday.reason, 'expired');
+    assert.match(yesterday.reply, /기한/);
+  }
+  assert.equal(systemProposalExpiryMs('2026-11-22'), Date.parse('2026-11-22T14:59:59.999Z'));
+});
+
+test('PR-06: a system proposal without a usable expiresAt falls back to the 10-minute rule', () => {
+  for (const bad of [undefined, '', 'not-a-date']) {
+    const res = canApplyPendingProposal(makeSystem(DAY_MS, bad), {
+      nowMs: BASE_NOW,
+      sessionChangeIds: new Set(),
+      viaQuickReply: false,
+    });
+    assert.equal(res.ok, false);
+  }
+  assert.equal(systemProposalExpiryMs(undefined), null);
+  assert.equal(systemProposalExpiryMs(12), null);
+});
+
+test('PR-06: system proposals keep the other gates (status, QA preview, quick reply needs the session)', () => {
+  const opts = { nowMs: BASE_NOW, sessionChangeIds: new Set<string>(), viaQuickReply: false };
+  const handled = canApplyPendingProposal(makeSystem(DAY_MS, '2026-12-01', { status: 'approved' }), opts);
+  assert.equal(handled.ok === false && handled.reason, 'not_pending');
+  const qa = canApplyPendingProposal(makeSystem(DAY_MS, '2026-12-01', { qaPreview: true }), opts);
+  assert.equal(qa.ok === false && qa.reason, 'qa_preview');
+  const quick = canApplyPendingProposal(makeSystem(DAY_MS, '2026-12-01'), { ...opts, viaQuickReply: true });
+  assert.equal(quick.ok === false && quick.reason, 'not_in_session');
+  assert.equal(isSystemProposal({ source: 'system' }), true);
+  assert.equal(isSystemProposal({ source: 'coach' }), false);
+  assert.equal(isSystemProposal(undefined), false);
 });

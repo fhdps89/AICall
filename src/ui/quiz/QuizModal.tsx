@@ -5,10 +5,12 @@ import React, { useState, useEffect, useRef } from "react";
 import { User } from "firebase/auth";
 import {
   MistakeData,
-  graduateMistakeAfterQuiz,
+  recordQuizOutcome,
   updateMistakeMeaningKo,
   saveQuizAttempt,
 } from "../../services/firebase/db";
+import { persistQuizResult } from "../../services/mistakes/quizPersist";
+import { maskNaturalTokens } from "../../services/mistakes/quizHint";
 import {
   X,
   Mic,
@@ -53,6 +55,12 @@ interface GradeResult {
   passed: boolean;
   feedback: string;
   correctAnswer: string;
+  /** The review state was written (false → show 「저장 실패」). */
+  stateSaved: boolean;
+  /** This pass was the last (14-day) step. */
+  graduated: boolean;
+  /** Days until the next review after a pass that did not graduate. */
+  nextStage?: number;
 }
 
 export const QuizModal: React.FC<QuizModalProps> = ({
@@ -88,21 +96,36 @@ export const QuizModal: React.FC<QuizModalProps> = ({
   // MeaningKo loading state
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [meaningMap, setMeaningMap] = useState<Record<string, string>>({});
+  const [meaningFailed, setMeaningFailed] = useState<boolean>(false);
 
-  // Initialize Quiz
+  // Hint (reason) stays folded until asked for, so it cannot give the answer away (QZ-10).
+  const [showHint, setShowHint] = useState<boolean>(false);
+
+  // Keep latest dueMistakes in a ref so opening reads current items without resetting mid-quiz.
+  const dueMistakesRef = useRef<MistakeData[]>(dueMistakes);
+  dueMistakesRef.current = dueMistakes;
+  const wasOpenRef = useRef<boolean>(false);
+
+  // Initialize Quiz only on isOpen false -> true
   useEffect(() => {
     if (!isOpen) {
+      wasOpenRef.current = false;
       setQueue([]);
       setCurrentIndex(0);
       setGraduatedIds(new Set());
       setGradeResult(null);
       setTypedAnswer("");
       setSpokenTranscript("");
+      setShowHint(false);
+      setMeaningFailed(false);
       return;
     }
 
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     // Limit to max 10 mistakes for today's quiz
-    const selected = dueMistakes.slice(0, 10);
+    const selected = dueMistakesRef.current.slice(0, 10);
     const initialItems: QuizQueueItem[] = selected.map((m) => ({
       mistake: m,
       isRetry: false,
@@ -115,24 +138,28 @@ export const QuizModal: React.FC<QuizModalProps> = ({
     setGradeResult(null);
     setTypedAnswer("");
     setSpokenTranscript("");
+    setShowHint(false);
+    setMeaningFailed(false);
+
+    const map: Record<string, string> = {};
+    selected.forEach((m) => {
+      if (m.id && m.meaningKo) map[m.id] = m.meaningKo;
+    });
+    setMeaningMap(map);
 
     // Check if any mistakes lack meaningKo and generate them
     const missing = selected.filter((m) => !m.meaningKo && m.id);
     if (missing.length > 0) {
       fetchMissingMeanings(missing);
-    } else {
-      const map: Record<string, string> = {};
-      selected.forEach((m) => {
-        if (m.id && m.meaningKo) map[m.id] = m.meaningKo;
-      });
-      setMeaningMap(map);
     }
-  }, [isOpen, dueMistakes]);
+  }, [isOpen]);
 
   // Fetch Korean meanings via /api/quiz/meaning-ko
   const fetchMissingMeanings = async (items: MistakeData[]) => {
+    let failed = false;
     try {
       setIsTranslating(true);
+      setMeaningFailed(false);
       const res = await authFetch("/api/quiz/meaning-ko", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -147,21 +174,39 @@ export const QuizModal: React.FC<QuizModalProps> = ({
 
       const data = await res.json();
       if (data.ok && Array.isArray(data.meanings)) {
-        const newMap: Record<string, string> = { ...meaningMap };
+        const added: Record<string, string> = {};
         for (const item of data.meanings) {
           if (item.id && item.meaningKo) {
-            newMap[item.id] = item.meaningKo;
+            added[item.id] = item.meaningKo;
             // Persist to Firestore for permanent reuse
             updateMistakeMeaningKo(user.uid, item.id, item.meaningKo).catch(console.warn);
           }
         }
-        setMeaningMap(newMap);
+        setMeaningMap((prev) => ({ ...prev, ...added }));
+        failed = items.some((m) => m.id && !added[m.id]);
+      } else {
+        failed = true;
       }
     } catch (err) {
+      failed = true;
       console.warn("[QuizModal] Error fetching meanings:", err);
     } finally {
       setIsTranslating(false);
+      setMeaningFailed(failed);
     }
+  };
+
+  // Ask again for the cards that still have no Korean meaning.
+  const handleRetryMeanings = () => {
+    const seen = new Set<string>();
+    const missing = queue
+      .map((q) => q.mistake)
+      .filter((m) => {
+        if (!m.id || seen.has(m.id) || meaningMap[m.id] || m.meaningKo) return false;
+        seen.add(m.id);
+        return true;
+      });
+    if (missing.length > 0) fetchMissingMeanings(missing);
   };
 
   if (!isOpen) return null;
@@ -301,36 +346,47 @@ export const QuizModal: React.FC<QuizModalProps> = ({
         throw new Error(data.error || "채점 실패");
       }
 
+      const passed = Boolean(data.passed);
+      // Review state first (QZ-09/QZ-11), then the attempt log; each can fail on its own.
+      let stateSaved = true;
+      let graduated = false;
+      let nextStage: number | undefined;
+      if (m.id) {
+        const saved = await persistQuizResult(
+          { recordOutcome: recordQuizOutcome, saveAttempt: saveQuizAttempt },
+          user.uid,
+          {
+            mistakeId: m.id,
+            mode: submissionMode,
+            answer: cleanAnswer,
+            passed,
+            feedback: data.feedback || "",
+            createdAt: new Date().toISOString(),
+          }
+        );
+        stateSaved = saved.stateSaved;
+        if (saved.stateSaved && passed && saved.outcome) {
+          graduated = saved.outcome.status === "graduated";
+          if (!graduated) nextStage = saved.outcome.stage;
+        }
+        if (graduated) {
+          setGraduatedIds((prev) => new Set([...prev, m.id!]));
+        }
+      }
+
       const result: GradeResult = {
-        passed: Boolean(data.passed),
+        passed,
         feedback: data.feedback || "",
         correctAnswer: data.correctAnswer || m.naturalPhrase,
+        stateSaved,
+        graduated,
+        nextStage,
       };
       setGradeResult(result);
 
-      // Save quiz attempt in users/{uid}/quizAttempts
-      if (m.id) {
-        await saveQuizAttempt(user.uid, {
-          mistakeId: m.id,
-          mode: submissionMode,
-          answer: cleanAnswer,
-          passed: result.passed,
-          feedback: result.feedback,
-          createdAt: new Date().toISOString(),
-        });
-      }
-
-      if (result.passed) {
-        // Graduate mistake!
-        if (m.id) {
-          await graduateMistakeAfterQuiz(user.uid, m.id);
-          setGraduatedIds((prev) => new Set([...prev, m.id!]));
-        }
-      } else {
+      if (!passed && !currentItem.isRetry) {
         // Failed: add back to end of queue for 1 same-day retry if not already a retry
-        if (!currentItem.isRetry) {
-          setQueue((prev) => [...prev, { mistake: m, isRetry: true }]);
-        }
+        setQueue((prev) => [...prev, { mistake: m, isRetry: true }]);
       }
     } catch (err: any) {
       alert(`채점 중 오류가 발생했습니다: ${friendlyError(err)}`);
@@ -342,6 +398,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({
   // Move to next card
   const handleNext = () => {
     setGradeResult(null);
+    setShowHint(false);
     setTypedAnswer("");
     setSpokenTranscript("");
     setCurrentIndex((prev) => prev + 1);
@@ -354,9 +411,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({
 
   // Get meaningKo for current mistake
   const currentMeaning = currentItem
-    ? meaningMap[currentItem.mistake.id || ""] ||
-      currentItem.mistake.meaningKo ||
-      "다음 한국어 상황에 맞는 자연스러운 영어 표현을 완성하세요"
+    ? meaningMap[currentItem.mistake.id || ""] || currentItem.mistake.meaningKo || ""
     : "";
 
   return (
@@ -378,7 +433,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                핵심 교정 포인트를 맞히면 바로 졸업합니다
+                맞히면 복습 간격이 늘고, 마지막 14일 단계를 통과하면 졸업합니다
               </p>
             </div>
           </div>
@@ -412,7 +467,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({
               <div>
                 <h2 className="text-xl font-black text-white">오늘 퀴즈 완료!</h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  총 {initialCount}개 대상 중 {graduatedIds.size}개 표현을 완벽하게 졸업시켰습니다.
+                  총 {initialCount}개 대상 중 {graduatedIds.size}개 표현을 졸업시켰습니다.
                 </p>
               </div>
 
@@ -464,15 +519,44 @@ export const QuizModal: React.FC<QuizModalProps> = ({
                       <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
                       <span>한국어 뜻 생성 중...</span>
                     </div>
-                  ) : (
+                  ) : currentMeaning ? (
                     currentMeaning
+                  ) : (
+                    /* No Korean meaning: fall back to the learner's own earlier sentence (QZ-10). */
+                    <div className="space-y-2" data-testid="quiz-meaning-fallback">
+                      <p className="text-sm font-semibold text-slate-300">
+                        예전에 이렇게 말했어요. 더 자연스러운 영어로 고쳐 말해 보세요.
+                      </p>
+                      <p className="font-mono text-base text-red-300">"{currentItem.mistake.myPhrase}"</p>
+                      <button
+                        type="button"
+                        onClick={handleRetryMeanings}
+                        data-testid="quiz-meaning-retry"
+                        className="text-[11px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>{meaningFailed ? "한국어 뜻 다시 불러오기" : "한국어 뜻 불러오기"}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
-                {/* Hint: Reason (한 줄 힌트) */}
-                <div className="pt-2 border-t border-slate-800/80 flex items-start gap-2 text-xs text-slate-400">
-                  <span className="text-amber-400/80 font-bold shrink-0">💡 힌트:</span>
-                  <span className="leading-relaxed">{currentItem.mistake.reason}</span>
+                {/* Hint: Reason (한 줄 힌트) - folded by default, answer words masked */}
+                <div className="pt-2 border-t border-slate-800/80 text-xs text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => setShowHint((v) => !v)}
+                    aria-expanded={showHint}
+                    data-testid="quiz-hint-toggle"
+                    className="text-amber-400/80 font-bold cursor-pointer hover:text-amber-300"
+                  >
+                    {showHint ? "💡 힌트 숨기기" : "💡 힌트 보기"}
+                  </button>
+                  {showHint && (
+                    <p className="leading-relaxed mt-1.5" data-testid="quiz-hint-text">
+                      {maskNaturalTokens(currentItem.mistake.reason, currentItem.mistake.naturalPhrase)}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -627,11 +711,25 @@ export const QuizModal: React.FC<QuizModalProps> = ({
                             gradeResult.passed ? "text-emerald-400" : "text-red-400"
                           }`}
                         >
-                          {gradeResult.passed ? "통과! 즉시 졸업 🎉" : "아쉬워요! 핵심 포인트를 다시 확인해 보세요"}
+                          {gradeResult.passed
+                            ? gradeResult.graduated
+                              ? "통과! 졸업했어요 🎉"
+                              : gradeResult.nextStage
+                                ? `통과! ${gradeResult.nextStage}일 뒤에 다시 복습해요`
+                                : "통과!"
+                            : "아쉬워요! 핵심 포인트를 다시 확인해 보세요"}
                         </h4>
-                        {gradeResult.passed && (
+                        {gradeResult.graduated && (
                           <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-black uppercase">
                             졸업
+                          </span>
+                        )}
+                        {!gradeResult.stateSaved && (
+                          <span
+                            data-testid="quiz-save-failed"
+                            className="px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/40 text-[10px] font-black"
+                          >
+                            저장 실패
                           </span>
                         )}
                       </div>

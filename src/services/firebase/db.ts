@@ -8,6 +8,7 @@ import {
   collection,
   getDocs,
   writeBatch,
+  runTransaction,
   arrayUnion,
   query,
   where,
@@ -16,10 +17,11 @@ import {
 } from "firebase/firestore";
 import { db, auth } from "./config";
 import { DEFAULT_VOICE, normalizeVoiceName } from "../../config/voices";
-import { sanitizePlanChangeAfter, isEmptyPlanChange, normalizeLessonsPerCall } from "../../data/planValidation";
+import { normalizeLessonsPerCall } from "../../data/planValidation";
+import { planApplyOutcome, planRevertOutcome, referencedGoalIds } from "../../data/planChangeApply";
 import { QA_PREVIEW_APPLY_REPLY } from "../../data/coachProposalGate";
 import type { CoachInfoCard } from "../../data/progressAdjust";
-import { lastLessonIndex, nextIndexAfterCompletedCall } from "../../data/lessonPace";
+import { firstLessonIndex, goalAdvanceAfterCompletedCall, lastLessonIndex } from "../../data/lessonPace";
 import type { ReviewTiming } from "../review/reviewTiming";
 import {
   DEFAULT_STALE_SESSION_MS,
@@ -27,6 +29,7 @@ import {
 } from "../session/interruptedSession";
 import { kstDateStr } from "../usage/learningLog";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
+import { applyMistakeOutcome, type MistakeEvent, type MistakeOutcome } from "../mistakes/mistakeTransition";
 
 export { isInterruptedSession };
 
@@ -154,6 +157,12 @@ export interface PlanChangeData {
   at: string;
   appliedAt?: string;
   qaPreview?: boolean;
+  /** "system": proposed by the app itself (not by the coach in a chat), so the 10-minute reply window does not apply. */
+  source?: "coach" | "system";
+  /** De-duplication key of a system proposal, e.g. "opic_mock:2026-12-13". */
+  systemKey?: string;
+  /** Last moment a system proposal can still be approved (the exam day, YYYY-MM-DD). */
+  expiresAt?: string;
 }
 
 export interface CoachMemoryData {
@@ -239,16 +248,45 @@ export async function saveUserGoal(userId: string, goal: GoalData): Promise<void
 export async function updateGoalProgress(
   userId: string,
   goalId: string,
-  nextLessonIndex: number
+  nextLessonIndex: number,
+  opts: { reactivate?: boolean } = {}
 ): Promise<void> {
   const goalRef = doc(db, "users", userId, "goals", goalId);
   try {
     await updateDoc(goalRef, {
       nextLessonIndex,
+      // A finished ("done") track whose lesson the learner picks again by hand is active again (PG-01).
+      ...(opts.reactivate ? { status: "active" } : {}),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals/${goalId}`);
+  }
+}
+
+/**
+ * Save the learner's chosen lessons for several goals in ONE batch, so either every goal is
+ * updated or none is (the settings 「진도 다시 설정」 used to write goal by goal and could stop
+ * half way). `reactivate` makes a finished goal active again. Errors are thrown to the caller.
+ */
+export async function saveGoalsProgress(
+  userId: string,
+  changes: ReadonlyArray<{ goalId: string; nextLessonIndex: number; reactivate?: boolean }>
+): Promise<void> {
+  if (changes.length === 0) return;
+  const batch = writeBatch(db);
+  const now = new Date().toISOString();
+  for (const c of changes) {
+    batch.update(doc(db, "users", userId, "goals", c.goalId), {
+      nextLessonIndex: c.nextLessonIndex,
+      ...(c.reactivate ? { status: "active" } : {}),
+      updatedAt: now,
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals`);
   }
 }
 
@@ -316,6 +354,8 @@ export interface ReviewMistakeItem {
   reason: string;
   sourceStt: string;
   hidden?: boolean;
+  /** true when primary review phrase could not be verified against the user transcript */
+  unverified?: boolean;
 }
 
 export interface SessionReviewData {
@@ -333,15 +373,21 @@ export interface SessionReviewData {
   }>;
   usedCorrectly: string[];
   repeatedMistakes: string[];
-  usedCorrectlyItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string }>;
+  usedCorrectlyItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string; evidence?: string }>;
   repeatedItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string }>;
   keepSyncText: string;
   generatedAt: string;
   lessonTitle?: string;
   /** false when saving this call's mistakes to the app's review list failed */
   mistakesSaved?: boolean;
+  /** false when saving the review to the session document failed */
+  reviewSaved?: boolean;
   /** false when nothing the learner said was recorded, so the lesson was not counted as done; QA는 기록하지 않음(undefined) */
   lessonAdvanced?: boolean;
+  /** true when this call finished the track's last lesson (the goal became "done") */
+  trackCompleted?: boolean;
+  /** "short_call": the call was too short to count as the lesson done, so the lesson stayed the same (PG-02) */
+  advanceSkippedReason?: "short_call";
   /** true when this review belongs to a QA test call (?qa=1) */
   qaCall?: boolean;
 }
@@ -352,6 +398,9 @@ export interface SessionData {
   lessonIndex: number;
   startedAt: string;
   endedAt?: string;
+  reviewedAt?: string;
+  b5AppliedAt?: string;
+  advancePending?: boolean;
   usageRecordedAt?: string;
   lastChunkAt?: string;
   lastTranscriptAt?: string;
@@ -390,6 +439,7 @@ export interface MistakeData {
   nextReviewAt?: string; // YYYY-MM-DD
   nextReviewDate?: string; // backwards compatibility
   reopenCount?: number;
+  lastFailedAt?: string; // YYYY-MM-DD (KST) of the last wrong quiz answer
   graduatedAt?: string;
   graduatedReason?: string;
   reopenedAt?: string;
@@ -657,6 +707,28 @@ export async function listRecentSessions(userId: string, limitCount = 30): Promi
 }
 
 /**
+ * Build the Firestore update payload for saveSessionReview without overwriting endedAt.
+ */
+export function buildSaveSessionReviewPayload(
+  review: SessionReviewData,
+  sttFinal?: SttFinalData,
+  now: string = new Date().toISOString()
+): Record<string, any> {
+  const cleanReview: SessionReviewData = { ...review };
+  delete cleanReview.reviewSaved;
+  const updatePayload: Record<string, any> = {
+    review: cleanReview,
+    status: "done",
+    reviewedAt: now,
+    updatedAt: now,
+  };
+  if (sttFinal) {
+    updatePayload.sttFinal = sttFinal;
+  }
+  return updatePayload;
+}
+
+/**
  * Save review result & final STT transcript into the session document and mark status done
  */
 export async function saveSessionReview(
@@ -668,16 +740,91 @@ export async function saveSessionReview(
   const sessionRef = doc(db, "users", userId, "sessions", sessionId);
   const now = new Date().toISOString();
   try {
-    const updatePayload: Record<string, any> = {
-      review,
-      status: "done",
-      endedAt: now,
-      updatedAt: now,
-    };
-    if (sttFinal) {
-      updatePayload.sttFinal = sttFinal;
-    }
+    const updatePayload = buildSaveSessionReviewPayload(review, sttFinal, now);
     await updateDoc(sessionRef, updatePayload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Save the finished final transcript on the session right after transcription, before the review
+ * is generated, so a failed review request can be redone without transcribing the audio again.
+ * Writes the same sttFinal field saveSessionReview later overwrites; status stays as it is.
+ */
+export async function saveSessionSttFinalDraft(
+  userId: string,
+  sessionId: string,
+  sttFinal: SttFinalData
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  try {
+    await updateDoc(sessionRef, { sttFinal, updatedAt: new Date().toISOString() });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Record when B-5 mistake outcomes (usedCorrectly/repeatedMistakes) were applied to this session
+ * so retrying a failed review save does not re-apply them.
+ */
+export async function markSessionB5Applied(
+  userId: string,
+  sessionId: string,
+  appliedAt: string = new Date().toISOString()
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  try {
+    await updateDoc(sessionRef, {
+      b5AppliedAt: appliedAt,
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Set or clear advancePending on a session when post-review lesson advance fails or recovers.
+ */
+export async function setSessionAdvancePending(
+  userId: string,
+  sessionId: string,
+  pending: boolean
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  try {
+    await updateDoc(sessionRef, {
+      advancePending: pending ? true : deleteField(),
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Update specific fields inside session.review without rewriting the full review or sttFinal.
+ */
+export async function updateSessionReviewFields(
+  userId: string,
+  sessionId: string,
+  fields: { lessonAdvanced?: boolean; trackCompleted?: boolean }
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  const payload: Record<string, any> = { updatedAt: now };
+  if (fields.lessonAdvanced !== undefined) {
+    payload["review.lessonAdvanced"] = fields.lessonAdvanced;
+  }
+  if (fields.trackCompleted !== undefined) {
+    payload["review.trackCompleted"] = fields.trackCompleted;
+  }
+  try {
+    await updateDoc(sessionRef, payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
   }
@@ -790,151 +937,92 @@ export async function getUserMistakes(userId: string): Promise<MistakeData[]> {
 }
 
 /**
- * B-5 Requirement 2: 아침 강의를 "들었다"는 신호로 단계 진행
- * reviewing이면 다음 stage로 올리고 nextReviewAt을 그에 맞게 갱신 (1→3→7→14일).
- * 14일에서 강의를 들었는데 퀴즈를 안 하면 status=deferred(보류).
+ * Read one mistake, run it through the single transition table (`applyMistakeOutcome`), and
+ * write the result. Quiz, lecture, and call review all use this so the rules live in one place.
+ * Throws when the document is missing or the write fails (callers decide how to surface that).
  */
-export async function advanceMistakeAfterLesson(
+export async function applyMistakeOutcomeToDoc(
   userId: string,
-  mistakeId: string
-): Promise<{ prevStage: number; nextStage: number; nextStatus: MistakeStatus; nextReviewAt: string }> {
+  mistakeId: string,
+  event: MistakeEvent
+): Promise<MistakeOutcome> {
   const mistakeRef = doc(db, "users", userId, "mistakes", mistakeId);
   const snap = await getDoc(mistakeRef);
   if (!snap.exists()) {
     throw new Error(`Mistake ${mistakeId} not found`);
   }
-  const data = snap.data() as MistakeData;
-  const currentStage = (data.stage || 1) as MistakeStage;
-  const currentStatus = data.status || "reviewing";
-
-  // If already graduated, leave as is
-  if (currentStatus === "graduated") {
-    return {
-      prevStage: currentStage,
-      nextStage: currentStage,
-      nextStatus: "graduated",
-      nextReviewAt: data.nextReviewAt || data.nextReviewDate || "",
-    };
+  const outcome = applyMistakeOutcome(snap.data() as MistakeData, event, getKSTToday());
+  if (outcome.changed) {
+    await updateDoc(mistakeRef, outcome.patch as Record<string, unknown>);
   }
+  return outcome;
+}
 
-  let nextStage: MistakeStage = currentStage;
-  let nextStatus: MistakeStatus = currentStatus;
-  let nextReviewAt: string;
-
-  if (currentStage === 1) {
-    nextStage = 3;
-    nextReviewAt = addKSTDays(3);
-    nextStatus = "reviewing";
-  } else if (currentStage === 3) {
-    nextStage = 7;
-    nextReviewAt = addKSTDays(7);
-    nextStatus = "reviewing";
-  } else if (currentStage === 7) {
-    nextStage = 14;
-    nextReviewAt = addKSTDays(14);
-    nextStatus = "reviewing";
-  } else {
-    // currentStage === 14: 14일에서 강의를 들었는데 퀴즈를 안 하면 status=deferred
-    nextStage = 14;
-    nextStatus = "deferred";
-    nextReviewAt = getKSTToday();
-  }
-
-  const now = new Date().toISOString();
-  await updateDoc(mistakeRef, {
-    stage: nextStage,
-    status: nextStatus,
-    nextReviewAt,
-    nextReviewDate: nextReviewAt,
-    lastLessonAdvanceAt: now,
-    updatedAt: now,
-  });
-
+/**
+ * B-5 Requirement 2: 아침 강의를 "들었다"는 신호로 단계 진행 (`lesson_complete`).
+ * reviewing이면 1→3→7→14일로 올리고, 14일에서는 status=deferred(보류).
+ */
+export async function advanceMistakeAfterLesson(
+  userId: string,
+  mistakeId: string
+): Promise<{ prevStage: number; nextStage: number; nextStatus: MistakeStatus; nextReviewAt: string }> {
+  const outcome = await applyMistakeOutcomeToDoc(userId, mistakeId, "lesson_complete");
   return {
-    prevStage: currentStage,
-    nextStage,
-    nextStatus,
-    nextReviewAt,
+    prevStage: outcome.prevStage,
+    nextStage: outcome.stage,
+    nextStatus: outcome.status,
+    nextReviewAt: outcome.nextReviewAt,
   };
 }
 
 /**
- * B-5 Requirement 4: 퀴즈 통과 훅 (B-6용)
- * 호출 시 status=graduated
+ * B-6 퀴즈 결과 반영: 통과는 한 단계 승급(14일 단계 통과 때만 졸업), 오답은 1일차·내일로 되돌림.
  */
-export async function graduateMistakeAfterQuiz(
+export async function recordQuizOutcome(
   userId: string,
-  mistakeId: string
-): Promise<void> {
-  const mistakeRef = doc(db, "users", userId, "mistakes", mistakeId);
-  const now = new Date().toISOString();
-  try {
-    await updateDoc(mistakeRef, {
-      status: "graduated",
-      graduatedAt: now,
-      graduatedReason: "quiz_passed",
-      updatedAt: now,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/mistakes/${mistakeId}`);
-  }
+  mistakeId: string,
+  passed: boolean
+): Promise<MistakeOutcome> {
+  return applyMistakeOutcomeToDoc(userId, mistakeId, passed ? "quiz_pass" : "quiz_fail");
 }
 
 /**
- * B-5 Requirement 3: 빠른 졸업 & 다시 복습 (복기 결과 반영)
- * - usedCorrectly[] 에 있는 id: status=graduated (퀴즈 없이 졸업)
- * - repeatedMistakes[] 에 있는 id: status=reviewing, stage=1일, nextReviewAt=내일 (다시 복습)
+ * B-5 Requirement 3: 복기 결과 반영
+ * - usedCorrectly[] (전사 근거가 확인된 id): `call_used_correctly`로 한 단계 승급, 14일 단계에서만 졸업
+ * - repeatedMistakes[] (또는 reviewing 풀과 중복 병합된 id): `call_repeated`로 1일차·내일부터 다시 복습
  */
 export async function applyCallMistakeUpdates(
   userId: string,
   usedCorrectlyIds: string[] = [],
   repeatedMistakesIds: string[] = []
-): Promise<{ graduatedCount: number; reopenedCount: number }> {
+): Promise<{ graduatedCount: number; reopenedCount: number; promotedCount: number }> {
   let graduatedCount = 0;
   let reopenedCount = 0;
-  const now = new Date().toISOString();
-  const tomorrow = getKSTTomorrow();
+  let promotedCount = 0;
 
-  // 1. usedCorrectly -> status=graduated
   for (const id of usedCorrectlyIds) {
     if (!id || typeof id !== "string") continue;
     try {
-      const mRef = doc(db, "users", userId, "mistakes", id);
-      await updateDoc(mRef, {
-        status: "graduated",
-        graduatedAt: now,
-        graduatedReason: "call_used_correctly",
-        updatedAt: now,
-      });
-      graduatedCount++;
+      const outcome = await applyMistakeOutcomeToDoc(userId, id, "call_used_correctly");
+      if (!outcome.changed) continue;
+      if (outcome.status === "graduated") graduatedCount++;
+      else promotedCount++;
     } catch (err) {
-      console.warn(`[db] Could not graduate mistake ${id}:`, err);
+      console.warn(`[db] Could not promote mistake ${id}:`, err);
     }
   }
 
-  // 2. repeatedMistakes -> status=reviewing, stage=1, nextReviewAt=내일
   for (const id of repeatedMistakesIds) {
     if (!id || typeof id !== "string") continue;
     try {
-      const mRef = doc(db, "users", userId, "mistakes", id);
-      const snap = await getDoc(mRef);
-      const prevReopen = snap.exists() ? ((snap.data().reopenCount as number) || 0) : 0;
-      await updateDoc(mRef, {
-        status: "reviewing",
-        stage: 1,
-        nextReviewAt: tomorrow,
-        nextReviewDate: tomorrow,
-        reopenCount: prevReopen + 1,
-        reopenedAt: now,
-        updatedAt: now,
-      });
-      reopenedCount++;
+      const outcome = await applyMistakeOutcomeToDoc(userId, id, "call_repeated");
+      if (outcome.changed) reopenedCount++;
     } catch (err) {
       console.warn(`[db] Could not reopen repeated mistake ${id}:`, err);
     }
   }
 
-  return { graduatedCount, reopenedCount };
+  return { graduatedCount, reopenedCount, promotedCount };
 }
 
 /**
@@ -1112,153 +1200,101 @@ export async function createPlanChange(
 }
 
 /**
- * Apply an approved plan change to user plan and/or goals
+ * Apply an approved plan change to user plan and/or goals.
+ *
+ * PG-12: one Firestore transaction reads the change, the plan and the goals it touches, checks
+ * that it is still "proposed", writes the goal / plan updates and marks it "approved". Two tabs
+ * approving at once: the second one sees "approved" (the transaction retries) and stops, so the
+ * change is applied once and "before" is never overwritten with already-applied values. A failed
+ * goal/plan write fails the whole approval; the error goes to the caller (no `.catch(() => {})`).
  */
 export async function applyPlanChange(userId: string, changeId: string): Promise<void> {
   const changeRef = doc(db, "users", userId, "planChanges", changeId);
-  const snap = await getDoc(changeRef);
-  if (!snap.exists()) throw new Error("계획 변경 요청을 찾을 수 없습니다.");
-
-  const data = snap.data() as PlanChangeData;
-  if (data.status !== "proposed") {
-    throw new Error(`이미 처리된 요청입니다. (현재 상태: ${data.status})`);
-  }
-  if (data.qaPreview) {
-    throw new Error(QA_PREVIEW_APPLY_REPLY);
-  }
-
-  // The coach (LLM) wrote this change: keep only values that fit the app's data
-  // (known goals and lessons, real dates, valid weekday lists).
-  const goalsNow = await getUserGoals(userId);
-  const after = sanitizePlanChangeAfter(data.after, goalsNow) as PlanChangeSnapshot;
-  if (isEmptyPlanChange(after)) {
-    throw new Error("이 제안에는 적용할 수 있는 변경 내용이 없어요. 코치에게 다시 요청해 주세요.");
-  }
-
-  // "before" is recorded now, from the live data, for exactly what this change touches. The
-  // snapshot taken when the coach proposed it can be stale and covers every goal, so reverting
-  // with it would also roll back progress made in between.
-  const before: PlanChangeSnapshot = {};
-
-  // 1. Apply plan changes if specified
-  if (after.plan) {
-    const currentPlan = (await getUserPlan(userId)) || {
-      weeklyPattern: { ...DEFAULT_WEEKLY_PATTERN },
-      minutesPerDay: 25,
-      updatedAt: new Date().toISOString(),
-    };
-    before.plan = { weeklyPattern: currentPlan.weeklyPattern, minutesPerDay: currentPlan.minutesPerDay };
-    const mergedPlan: UserPlanData = {
-      weeklyPattern: {
-        ...currentPlan.weeklyPattern,
-        ...(after.plan.weeklyPattern || {}),
-      },
-      minutesPerDay: after.plan.minutesPerDay || currentPlan.minutesPerDay,
-      updatedAt: new Date().toISOString(),
-    };
-    await saveUserPlan(userId, mergedPlan);
-  }
-
-  // 2. Apply goal patches if specified
-  if (after.goals) {
-    before.goals = {};
-    for (const [goalId, patch] of Object.entries(after.goals)) {
-      const gRef = doc(db, "users", userId, "goals", goalId);
-      const gSnap = await getDoc(gRef).catch(() => null);
-      if (gSnap?.exists()) {
-        const g = gSnap.data() as GoalData;
-        before.goals[goalId] = {
-          ...(typeof patch.nextLessonIndex === "number" ? { nextLessonIndex: g.nextLessonIndex } : {}),
-          ...(typeof patch.lessonsPerCall === "number"
-            ? { lessonsPerCall: normalizeLessonsPerCall(g.lessonsPerCall) }
-            : {}),
-          ...(patch.deadline !== undefined ? { deadline: g.deadline ?? "" } : {}),
-          ...(patch.status ? { status: g.status } : {}),
-        };
-      }
-      const updates: any = { updatedAt: new Date().toISOString() };
-      if (typeof patch.nextLessonIndex === "number") updates.nextLessonIndex = patch.nextLessonIndex;
-      if (typeof patch.lessonsPerCall === "number") updates.lessonsPerCall = patch.lessonsPerCall;
-      if (patch.deadline !== undefined) updates.deadline = patch.deadline;
-      if (patch.status) updates.status = patch.status;
-      await updateDoc(gRef, updates).catch(() => {});
+  const planRef = doc(db, "users", userId, "plan", "default");
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(changeRef);
+    if (!snap.exists()) throw new Error("계획 변경 요청을 찾을 수 없습니다.");
+    const data = snap.data() as PlanChangeData;
+    if (data.qaPreview) {
+      throw new Error(QA_PREVIEW_APPLY_REPLY);
     }
-  }
 
-  // 3. Update change status to approved
-  await updateDoc(changeRef, {
-    status: "approved",
-    appliedAt: new Date().toISOString(),
-    before,
-    after, // what was actually applied (revert restores exactly these fields)
+    // All reads come before any write (a Firestore transaction rule).
+    const goalIds = referencedGoalIds(data.after);
+    const goalSnaps = await Promise.all(goalIds.map((id) => tx.get(doc(db, "users", userId, "goals", id))));
+    const planSnap = await tx.get(planRef);
+    const goalsNow = goalSnaps
+      .filter((g) => g.exists())
+      .map((g) => ({ id: g.id, ...(g.data() as Omit<GoalData, "id">) }));
+    const currentPlan = planSnap.exists()
+      ? (planSnap.data() as UserPlanData)
+      : { weeklyPattern: { ...DEFAULT_WEEKLY_PATTERN }, minutesPerDay: 25, updatedAt: new Date().toISOString() };
+
+    const outcome = planApplyOutcome({
+      change: data,
+      goalsNow,
+      currentPlan,
+      qaPreviewMessage: QA_PREVIEW_APPLY_REPLY,
+    });
+
+    const nowIso = new Date().toISOString();
+    if (outcome.plan) {
+      tx.set(planRef, { ...outcome.plan, updatedAt: nowIso }, { merge: true });
+    }
+    for (const g of outcome.goals) {
+      tx.update(doc(db, "users", userId, "goals", g.goalId), { ...g.updates, updatedAt: nowIso });
+    }
+    tx.update(changeRef, {
+      status: "approved",
+      appliedAt: nowIso,
+      before: outcome.before, // recorded now, from live data, for exactly what this change touches
+      after: outcome.after, // what was actually applied (revert restores exactly these fields)
+    });
   });
 }
 
 /**
- * Revert an approved plan change back to its before state
+ * Revert an approved plan change back to its before state.
+ * PG-12: same transaction pattern as applyPlanChange: the "approved" check, the goal / plan
+ * restore and the "reverted" status are one atomic step, and errors reach the caller.
  */
 export async function revertPlanChange(userId: string, changeId: string): Promise<void> {
   const changeRef = doc(db, "users", userId, "planChanges", changeId);
-  const snap = await getDoc(changeRef);
-  if (!snap.exists()) throw new Error("계획 변경 요청을 찾을 수 없습니다.");
+  const planRef = doc(db, "users", userId, "plan", "default");
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(changeRef);
+    if (!snap.exists()) throw new Error("계획 변경 요청을 찾을 수 없습니다.");
+    const data = snap.data() as PlanChangeData;
 
-  const data = snap.data() as PlanChangeData;
-  if (data.status !== "approved") {
-    throw new Error("승인된(approved) 변경사항만 되돌릴 수 있습니다.");
-  }
+    const goalIds = Object.keys(data.after?.goals || {});
+    const goalSnaps = await Promise.all(goalIds.map((id) => tx.get(doc(db, "users", userId, "goals", id))));
+    const planSnap = await tx.get(planRef);
+    const currentPlan = planSnap.exists()
+      ? (planSnap.data() as UserPlanData)
+      : { weeklyPattern: { ...DEFAULT_WEEKLY_PATTERN }, minutesPerDay: 25, updatedAt: new Date().toISOString() };
 
-  // Only what this change touched (data.after) is restored; everything else, such as lessons
-  // completed on other tracks since the approval, stays as it is now.
+    const outcome = planRevertOutcome({
+      change: data,
+      currentPlan,
+      defaultPattern: DEFAULT_WEEKLY_PATTERN,
+      existingGoalIds: new Set(goalSnaps.filter((g) => g.exists()).map((g) => g.id)),
+    });
 
-  // 1. Restore the plan days / minutes this change set
-  const afterPlan = data.after?.plan;
-  if (afterPlan && data.before?.plan) {
-    const currentPlan = (await getUserPlan(userId)) || {
-      weeklyPattern: { ...DEFAULT_WEEKLY_PATTERN },
-      minutesPerDay: 25,
-      updatedAt: new Date().toISOString(),
-    };
-    const beforePattern: Partial<WeeklyPattern> = data.before.plan.weeklyPattern || {};
-    const restoredPattern: WeeklyPattern = { ...currentPlan.weeklyPattern };
-    for (const day of Object.keys(afterPlan.weeklyPattern || {}) as Array<keyof WeeklyPattern>) {
-      restoredPattern[day] = beforePattern[day] || DEFAULT_WEEKLY_PATTERN[day] || [];
+    const nowIso = new Date().toISOString();
+    if (outcome.plan) {
+      tx.set(planRef, { ...outcome.plan, updatedAt: nowIso }, { merge: true });
     }
-    const restoredPlan: UserPlanData = {
-      weeklyPattern: restoredPattern,
-      minutesPerDay:
-        afterPlan.minutesPerDay !== undefined && data.before.plan.minutesPerDay
-          ? data.before.plan.minutesPerDay
-          : currentPlan.minutesPerDay,
-      updatedAt: new Date().toISOString(),
-    };
-    await saveUserPlan(userId, restoredPlan);
-  }
-
-  // 2. Restore the goal fields this change set
-  if (data.after?.goals) {
-    for (const [goalId, afterPatch] of Object.entries(data.after.goals)) {
-      const beforePatch = data.before?.goals?.[goalId] || {};
-      const gRef = doc(db, "users", userId, "goals", goalId);
-      const updates: any = { updatedAt: new Date().toISOString() };
-      if (typeof afterPatch.nextLessonIndex === "number" && typeof beforePatch.nextLessonIndex === "number") {
-        updates.nextLessonIndex = beforePatch.nextLessonIndex;
-      }
-      if (typeof afterPatch.lessonsPerCall === "number" && typeof beforePatch.lessonsPerCall === "number") {
-        updates.lessonsPerCall = beforePatch.lessonsPerCall;
-      }
-      if (afterPatch.deadline !== undefined) {
-        // No deadline before → remove the one this change added
-        updates.deadline = beforePatch.deadline ? beforePatch.deadline : deleteField();
-      }
-      if (afterPatch.status && beforePatch.status) updates.status = beforePatch.status;
-      await updateDoc(gRef, updates).catch(() => {});
+    for (const g of outcome.goals) {
+      tx.update(doc(db, "users", userId, "goals", g.goalId), {
+        ...g.updates,
+        ...(g.deleteDeadline ? { deadline: deleteField() } : {}),
+        updatedAt: nowIso,
+      });
     }
-  }
-
-  // 3. Mark status as reverted
-  await updateDoc(changeRef, {
-    status: "reverted",
-    revertedAt: new Date().toISOString(),
+    tx.update(changeRef, {
+      status: "reverted",
+      revertedAt: nowIso,
+    });
   });
 }
 
@@ -1405,26 +1441,65 @@ export async function saveUserSettings(
 }
 
 /**
- * 완료한 날만 nextLessonIndex += lessonsPerCall (기본 1, 마지막 과는 건너뛰지 않음)
+ * 완료한 날만 nextLessonIndex += lessonsPerCall (기본 1, 마지막 과는 건너뛰지 않음).
+ * 마지막 과를 마치면 존재하지 않는 last+1 대신 status "done"으로 전이하고 "completed"를 돌려준다(PG-01).
  */
 export async function advanceGoalAfterCompletedCall(
   userId: string,
   goalId: string,
   completedLessonIndex: number
-): Promise<void> {
+): Promise<"advanced" | "completed" | "noop"> {
   // Never move backwards: reviewing an older unfinished call (e.g. lesson 3 after lesson 4 was
   // already done) must not reset progress.
   const snap = await getDoc(doc(db, "users", userId, "goals", goalId));
   const data = snap.exists() ? (snap.data() as GoalData) : undefined;
   const currentNext = data ? Number(data.nextLessonIndex) || 0 : 0;
-  const nextLessonIndex = nextIndexAfterCompletedCall({
+  const advance = goalAdvanceAfterCompletedCall({
     completedLessonIndex,
     currentNext,
     lessonsPerCall: data?.lessonsPerCall,
     lastLesson: lastLessonIndex(data?.lessons),
+    status: data?.status,
   });
-  if (nextLessonIndex === null) return;
-  await updateGoalProgress(userId, goalId, nextLessonIndex);
+  if (advance === null) return "noop";
+  if (!advance.completed) {
+    await updateGoalProgress(userId, goalId, advance.nextLessonIndex);
+    return "advanced";
+  }
+  try {
+    await updateDoc(doc(db, "users", userId, "goals", goalId), {
+      nextLessonIndex: advance.nextLessonIndex,
+      status: "done",
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals/${goalId}`);
+  }
+  return "completed";
+}
+
+/**
+ * 「1과부터 다시 시작」: a finished track goes back to its first lesson and becomes active again.
+ *
+ * This is the one deliberate exception to "progress never moves backwards" (lessonPace.ts): it
+ * runs only from the learner's explicit button press on the home 「트랙 완료」 card, never from a
+ * review, the coach or any automatic path.
+ */
+export async function restartGoalTrack(userId: string, goalId: string): Promise<number> {
+  const goalRef = doc(db, "users", userId, "goals", goalId);
+  const snap = await getDoc(goalRef);
+  if (!snap.exists()) throw new Error("트랙을 찾을 수 없어요.");
+  const first = firstLessonIndex((snap.data() as GoalData).lessons) ?? 1;
+  try {
+    await updateDoc(goalRef, {
+      nextLessonIndex: first,
+      status: "active",
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/goals/${goalId}`);
+  }
+  return first;
 }
 
 /**

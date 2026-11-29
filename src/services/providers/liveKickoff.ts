@@ -17,6 +17,14 @@ export interface KickoffState {
   attempts: number;
 }
 
+/**
+ * connect() 가 직전 통화 맥락(토큰 누적기·튜터 발화 여부·kickoff 횟수·교정 메모)을 이어 쓸지 판정한다.
+ * resumeToken 재개이거나 같은 통화 화면의 「다시 시도」(sameCall)이면 이어 쓰고, 그 외는 새 통화로 초기화한다.
+ */
+export function keepsCallState(o: { resumeToken?: string | null; sameCall?: boolean }): boolean {
+  return Boolean(o.resumeToken) || o.sameCall === true;
+}
+
 export function shouldSendKickoff(s: KickoffState): boolean {
   return s.startedFresh && !s.tutorSpoke && !s.sentOnThisSocket && s.attempts < MAX_KICKOFF_ATTEMPTS;
 }

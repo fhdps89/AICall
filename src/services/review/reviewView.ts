@@ -1,17 +1,26 @@
 import type { SessionReviewData } from "../firebase/db";
 import { hasLearnerSpeech } from "./speechCheck";
 
-/** Return true when no learner speech was captured or the lesson did not advance. */
+/** Return true when no learner speech was captured or an empty review did not advance. */
 export function isEmptyReview(
-  review: Pick<SessionReviewData, "lessonAdvanced"> | undefined | null,
+  review: Partial<Pick<SessionReviewData, "lessonAdvanced" | "estimatedLevel" | "mistakes">> | undefined | null,
   sttSource?: string,
   transcript?: string
 ): boolean {
-  if (sttSource === "none" || review?.lessonAdvanced === false) {
+  if (sttSource === "none") {
     return true;
   }
   if (transcript !== undefined && !hasLearnerSpeech(transcript)) {
     return true;
+  }
+  if (review?.lessonAdvanced === false) {
+    const trimmedLevel = review.estimatedLevel?.trim();
+    const hasRealLevel = Boolean(trimmedLevel && trimmedLevel !== "-");
+    const hasMistakes = Array.isArray(review.mistakes) && review.mistakes.length > 0;
+    const hasSpeech = transcript !== undefined && hasLearnerSpeech(transcript);
+    if (!hasRealLevel && !hasMistakes && !hasSpeech) {
+      return true;
+    }
   }
   return false;
 }
@@ -70,6 +79,19 @@ export function shouldShowLessonAdvanced(
   review: { lessonAdvanced?: boolean; qaCall?: boolean } | null | undefined
 ): boolean {
   return review?.lessonAdvanced === true && review?.qaCall !== true;
+}
+
+/** PG-02: shown on the review when a short call kept the same lesson. */
+export const SHORT_CALL_NOTICE = "짧은 통화라 같은 과를 유지했어요";
+
+/** Text for the 「같은 과 유지」 notice, or null (QA calls and calls that counted show nothing). */
+export function shortCallNotice(
+  review: { advanceSkippedReason?: string; lessonAdvanced?: boolean; qaCall?: boolean } | null | undefined
+): string | null {
+  if (!review || review.qaCall === true) return null;
+  return review.advanceSkippedReason === "short_call" && review.lessonAdvanced !== true
+    ? SHORT_CALL_NOTICE
+    : null;
 }
 
 export interface ReviewSaveNotice {

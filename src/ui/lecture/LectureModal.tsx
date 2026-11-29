@@ -97,8 +97,12 @@ export const LectureModal: React.FC<LectureModalProps> = ({ user, lecture, onClo
     if (audioRef.current) audioRef.current.playbackRate = rate;
   }, [rate, src]);
 
+  // A second tap while the first is still running must not start another completion (NEW-05).
+  const completingRef = useRef(false);
+
   const markComplete = async () => {
-    if (done) return;
+    if (done || completingRef.current) return;
+    completingRef.current = true;
     try {
       const n = await completeLecture(user.uid, lecture);
       setDone(true);
@@ -106,6 +110,8 @@ export const LectureModal: React.FC<LectureModalProps> = ({ user, lecture, onClo
       onCompleted?.();
     } catch (err: any) {
       setToast(`완료 처리 오류: ${friendlyError(err)}`);
+    } finally {
+      completingRef.current = false;
     }
   };
 

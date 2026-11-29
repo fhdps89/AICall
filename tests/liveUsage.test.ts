@@ -5,6 +5,8 @@ import {
   createLiveUsageAccumulator,
   formatLiveUsageLog,
 } from '../src/services/providers/liveUsage.ts';
+import { GeminiLiveProvider } from '../src/services/providers/geminiLiveProvider.ts';
+import { keepsCallState } from '../src/services/providers/liveKickoff.ts';
 import {
   sanitizeLiveUsageMetadata,
   tokensFromUsageMetadata,
@@ -352,4 +354,166 @@ test('formatLiveUsageLog carries peakPrompt/ctxTrigger/ctxTarget extras', () => 
   acc.observe({ promptTokenCount: 100, responseTokenCount: 10 });
   const line = formatLiveUsageLog(acc.finalize(), { peakPrompt: 100, ctxTrigger: 12000, ctxTarget: 6000 });
   assert.match(line, /peakPrompt=100 ctxTrigger=12000 ctxTarget=6000$/);
+});
+
+// ---- PR-07 (CL-02 / CL-09): same-call retry keeps the totals; a stale mic start is closed ----
+
+function makeProvider() {
+  const p: any = new GeminiLiveProvider();
+  // No network: connect() runs its reset logic, then ends quietly because nothing got established.
+  p.establishConnection = async () => false;
+  p.initAudioPlayback = async () => {};
+  const opts = {
+    sessionId: 's1',
+    systemPrompt: 'prompt',
+    skipMic: true,
+    onAudioData() {},
+    onTranscript() {},
+    onStatusChange() {},
+  };
+  return { p, opts };
+}
+
+function seedCall(p: any) {
+  p.liveUsage.observe({ promptTokenCount: 100, responseTokenCount: 50, totalTokenCount: 150 });
+  p.liveUsage.commitTurn();
+  p.tutorSpoke = true;
+  p.kickoffAttempts = 1;
+  p.correctionMemo = [{ myPhrase: 'I go school', naturalPhrase: 'I go to school' }];
+}
+
+test('keepsCallState: resumeToken or sameCall keeps the call state, nothing else does', () => {
+  assert.equal(keepsCallState({}), false);
+  assert.equal(keepsCallState({ sameCall: false }), false);
+  assert.equal(keepsCallState({ resumeToken: '' }), false);
+  assert.equal(keepsCallState({ sameCall: true }), true);
+  assert.equal(keepsCallState({ resumeToken: 'h' }), true);
+});
+
+test('connect({ sameCall: true }) keeps token totals, tutorSpoke, kickoff count and the correction memo', async () => {
+  const { p, opts } = makeProvider();
+  await p.connect(opts);
+  seedCall(p);
+  await p.connect({ ...opts, sameCall: true });
+  assert.equal(p.getLiveUsage().totalTokens, 150);
+  assert.equal(p.getLiveUsage().turns, 1);
+  assert.equal(p.tutorSpoke, true);
+  assert.equal(p.kickoffAttempts, 1);
+  assert.equal(p.correctionMemo.length, 1);
+});
+
+test('connect() without sameCall starts a new call: totals, tutorSpoke, kickoff count and memo are cleared', async () => {
+  const { p, opts } = makeProvider();
+  await p.connect(opts);
+  seedCall(p);
+  await p.connect(opts);
+  assert.equal(p.getLiveUsage().totalTokens, 0);
+  assert.equal(p.getLiveUsage().turns, 0);
+  assert.equal(p.tutorSpoke, false);
+  assert.equal(p.kickoffAttempts, 0);
+  assert.equal(p.correctionMemo.length, 0);
+});
+
+// Fake mic / audio context for initAudioCapture. Set once for this file (tests run in one process per file).
+type FakeTrack = { stopped: boolean; stop(): void };
+function fakeStream() {
+  const tracks: FakeTrack[] = [{ stopped: false, stop() { this.stopped = true; } }];
+  return { stream: { getTracks: () => tracks, getAudioTracks: () => tracks } as any, tracks };
+}
+const created: Array<{ closed: boolean; state: string; resume(): Promise<void>; close(): Promise<void> }> = [];
+let releaseResume: (() => void) | null = null;
+let holdResume = false;
+class FakeAudioContext {
+  closed = false;
+  state = 'suspended';
+  constructor() { created.push(this as any); }
+  resume() {
+    if (!holdResume) { this.state = 'running'; return Promise.resolve(); }
+    return new Promise<void>((r) => { releaseResume = () => { this.state = 'running'; r(); }; });
+  }
+  close() { this.closed = true; return Promise.resolve(); }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createMediaStreamDestination() { return { stream: {} }; }
+  createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+  get destination() { return {}; }
+}
+let pendingMic: ((s: any) => void) | null = null;
+(globalThis as any).window = { AudioContext: FakeAudioContext };
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    mediaDevices: {
+      getUserMedia: () => new Promise((r) => { pendingMic = r; }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  },
+});
+
+test('initAudioCapture: generation changes while the permission prompt is open -> tracks stopped, no mic kept (CL-09)', async () => {
+  const { p } = makeProvider();
+  p.options = { onMediaStreamReady: () => assert.fail('must not start recording'), onMicWarning() {} };
+  const gen = p.connectionGeneration;
+  const started = p.initAudioCapture(gen);
+  p.connectionGeneration++; // connect failed / hung up first
+  const { stream, tracks } = fakeStream();
+  pendingMic!(stream);
+  await started;
+  assert.equal(tracks.every((t) => t.stopped), true);
+  assert.equal(p.mediaStream, null);
+  assert.equal(p.inputAudioCtx, null);
+  assert.equal(p.micInitInFlight, false);
+});
+
+test('initAudioCapture: generation changes while the AudioContext resumes -> tracks stopped and the context closed (CL-09)', async () => {
+  const { p } = makeProvider();
+  let ready = 0;
+  p.options = { onMediaStreamReady: () => { ready++; }, onMicWarning() {} };
+  holdResume = true;
+  const before = created.length;
+  const gen = p.connectionGeneration;
+  const started = p.initAudioCapture(gen);
+  const { stream, tracks } = fakeStream();
+  pendingMic!(stream);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(created.length, before + 1);
+  p.connectionGeneration++;
+  releaseResume!();
+  holdResume = false;
+  await started;
+  assert.equal(tracks.every((t) => t.stopped), true);
+  assert.equal(created[before].closed, true);
+  assert.equal(p.mediaStream, null);
+  assert.equal(p.inputAudioCtx, null);
+  assert.equal(ready, 0, 'no recording may start for a stale mic');
+});
+
+test('initAudioCapture: same generation -> the mic stays open and the recorder gets its stream', async () => {
+  const { p } = makeProvider();
+  let ready = 0;
+  p.options = { onMediaStreamReady: () => { ready++; }, onMicWarning() {} };
+  const started = p.initAudioCapture(p.connectionGeneration);
+  const { stream, tracks } = fakeStream();
+  pendingMic!(stream);
+  await started;
+  assert.equal(tracks.some((t) => t.stopped), false);
+  assert.equal(p.mediaStream, stream);
+  assert.equal(ready, 1);
+});
+
+test('retryMic reopens only the mic: no new connection, the token totals and tutor state stay (CL-02)', async () => {
+  const { p } = makeProvider();
+  p.options = { onMediaStreamReady() {}, onMicWarning() {}, skipMic: false };
+  seedCall(p);
+  const genBefore = p.connectionGeneration;
+  const attempt = p.retryMic();
+  const second = await p.retryMic(); // a second click while the first is still pending
+  assert.equal(second, false);
+  const { stream } = fakeStream();
+  pendingMic!(stream);
+  assert.equal(await attempt, true);
+  assert.equal(p.connectionGeneration, genBefore);
+  assert.equal(p.getLiveUsage().totalTokens, 150);
+  assert.equal(p.tutorSpoke, true);
+  assert.equal(await p.retryMic(), false); // already open
 });

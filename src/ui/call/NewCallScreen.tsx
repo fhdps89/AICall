@@ -149,6 +149,9 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
   // resume handle), a new call gets a clean one.
   const providerRef = useRef<LiveProvider>(null as unknown as LiveProvider);
   if (!providerRef.current) providerRef.current = createLiveProvider();
+  // connect() runs on this provider more than once only for "다시 시도" in the same call; those
+  // later runs keep the token totals, tutor-spoke flag and correction memo (CL-02).
+  const connectCountRef = useRef(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const modelSpeakingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -233,10 +236,13 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
           .slice(0, 3)
           .map((m) => ({ id: m.id, myPhrase: m.myPhrase, naturalPhrase: m.naturalPhrase, reason: m.reason }));
         const systemPrompt = buildTodayLessonSystemPrompt(goal, lessonIndex, placeholders, reviewTargets);
+        const sameCall = connectCountRef.current > 0;
+        connectCountRef.current += 1;
         return provider.connect({
         sessionId: currentSessionId,
         systemPrompt,
         voiceName,
+        sameCall,
         skipMic: textOnly,
         onMediaStreamReady: (stream) => {
           if (isCancelled || !userId) return;
@@ -367,6 +373,22 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
     ensureSessionCreated();
     providerRef.current.appendUserText(formatted.displayText);
     setWrittenText("");
+  };
+
+  // Mic banner "다시 시도": reopen only the microphone. The Live session, its token totals and the
+  // tutor's lesson state stay as they are (CL-02). Engines without retryMic reconnect instead.
+  const handleRetryMic = () => {
+    const provider = providerRef.current;
+    if (!provider.retryMic) {
+      setAttempt((a) => a + 1);
+      return;
+    }
+    provider
+      .retryMic()
+      .then((ok) => {
+        if (ok) setMicWarning(null);
+      })
+      .catch(() => {});
   };
 
   const handleRetryConnect = () => {
@@ -562,7 +584,7 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
             <span>{micWarning} 튜터 목소리는 계속 들을 수 있어요.</span>
             <button
               type="button"
-              onClick={() => setAttempt((a) => a + 1)}
+              onClick={handleRetryMic}
               className="shrink-0 px-2 py-1 rounded-lg bg-rose-500/20 border border-rose-500/40 font-bold"
             >
               다시 시도
