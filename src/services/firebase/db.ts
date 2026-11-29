@@ -316,6 +316,8 @@ export interface ReviewMistakeItem {
   reason: string;
   sourceStt: string;
   hidden?: boolean;
+  /** true when primary review phrase could not be verified against the user transcript */
+  unverified?: boolean;
 }
 
 export interface SessionReviewData {
@@ -340,6 +342,8 @@ export interface SessionReviewData {
   lessonTitle?: string;
   /** false when saving this call's mistakes to the app's review list failed */
   mistakesSaved?: boolean;
+  /** false when saving the review to the session document failed */
+  reviewSaved?: boolean;
   /** false when nothing the learner said was recorded, so the lesson was not counted as done; QA는 기록하지 않음(undefined) */
   lessonAdvanced?: boolean;
   /** true when this review belongs to a QA test call (?qa=1) */
@@ -352,6 +356,9 @@ export interface SessionData {
   lessonIndex: number;
   startedAt: string;
   endedAt?: string;
+  reviewedAt?: string;
+  b5AppliedAt?: string;
+  advancePending?: boolean;
   usageRecordedAt?: string;
   lastChunkAt?: string;
   lastTranscriptAt?: string;
@@ -657,6 +664,28 @@ export async function listRecentSessions(userId: string, limitCount = 30): Promi
 }
 
 /**
+ * Build the Firestore update payload for saveSessionReview without overwriting endedAt.
+ */
+export function buildSaveSessionReviewPayload(
+  review: SessionReviewData,
+  sttFinal?: SttFinalData,
+  now: string = new Date().toISOString()
+): Record<string, any> {
+  const cleanReview: SessionReviewData = { ...review };
+  delete cleanReview.reviewSaved;
+  const updatePayload: Record<string, any> = {
+    review: cleanReview,
+    status: "done",
+    reviewedAt: now,
+    updatedAt: now,
+  };
+  if (sttFinal) {
+    updatePayload.sttFinal = sttFinal;
+  }
+  return updatePayload;
+}
+
+/**
  * Save review result & final STT transcript into the session document and mark status done
  */
 export async function saveSessionReview(
@@ -668,16 +697,70 @@ export async function saveSessionReview(
   const sessionRef = doc(db, "users", userId, "sessions", sessionId);
   const now = new Date().toISOString();
   try {
-    const updatePayload: Record<string, any> = {
-      review,
-      status: "done",
-      endedAt: now,
-      updatedAt: now,
-    };
-    if (sttFinal) {
-      updatePayload.sttFinal = sttFinal;
-    }
+    const updatePayload = buildSaveSessionReviewPayload(review, sttFinal, now);
     await updateDoc(sessionRef, updatePayload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Record when B-5 mistake outcomes (usedCorrectly/repeatedMistakes) were applied to this session
+ * so retrying a failed review save does not re-apply them.
+ */
+export async function markSessionB5Applied(
+  userId: string,
+  sessionId: string,
+  appliedAt: string = new Date().toISOString()
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  try {
+    await updateDoc(sessionRef, {
+      b5AppliedAt: appliedAt,
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Set or clear advancePending on a session when post-review lesson advance fails or recovers.
+ */
+export async function setSessionAdvancePending(
+  userId: string,
+  sessionId: string,
+  pending: boolean
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  try {
+    await updateDoc(sessionRef, {
+      advancePending: pending ? true : deleteField(),
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
+  }
+}
+
+/**
+ * Update specific fields inside session.review without rewriting the full review or sttFinal.
+ */
+export async function updateSessionReviewFields(
+  userId: string,
+  sessionId: string,
+  fields: { lessonAdvanced?: boolean }
+): Promise<void> {
+  const sessionRef = doc(db, "users", userId, "sessions", sessionId);
+  const now = new Date().toISOString();
+  const payload: Record<string, any> = { updatedAt: now };
+  if (fields.lessonAdvanced !== undefined) {
+    payload["review.lessonAdvanced"] = fields.lessonAdvanced;
+  }
+  try {
+    await updateDoc(sessionRef, payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/sessions/${sessionId}`);
   }
@@ -1411,7 +1494,7 @@ export async function advanceGoalAfterCompletedCall(
   userId: string,
   goalId: string,
   completedLessonIndex: number
-): Promise<void> {
+): Promise<"advanced" | "noop"> {
   // Never move backwards: reviewing an older unfinished call (e.g. lesson 3 after lesson 4 was
   // already done) must not reset progress.
   const snap = await getDoc(doc(db, "users", userId, "goals", goalId));
@@ -1423,8 +1506,9 @@ export async function advanceGoalAfterCompletedCall(
     lessonsPerCall: data?.lessonsPerCall,
     lastLesson: lastLessonIndex(data?.lessons),
   });
-  if (nextLessonIndex === null) return;
+  if (nextLessonIndex === null) return "noop";
   await updateGoalProgress(userId, goalId, nextLessonIndex);
+  return "advanced";
 }
 
 /**

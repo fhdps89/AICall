@@ -1,17 +1,26 @@
 import type { SessionReviewData } from "../firebase/db";
 import { hasLearnerSpeech } from "./speechCheck";
 
-/** Return true when no learner speech was captured or the lesson did not advance. */
+/** Return true when no learner speech was captured or an empty review did not advance. */
 export function isEmptyReview(
-  review: Pick<SessionReviewData, "lessonAdvanced"> | undefined | null,
+  review: Partial<Pick<SessionReviewData, "lessonAdvanced" | "estimatedLevel" | "mistakes">> | undefined | null,
   sttSource?: string,
   transcript?: string
 ): boolean {
-  if (sttSource === "none" || review?.lessonAdvanced === false) {
+  if (sttSource === "none") {
     return true;
   }
   if (transcript !== undefined && !hasLearnerSpeech(transcript)) {
     return true;
+  }
+  if (review?.lessonAdvanced === false) {
+    const trimmedLevel = review.estimatedLevel?.trim();
+    const hasRealLevel = Boolean(trimmedLevel && trimmedLevel !== "-");
+    const hasMistakes = Array.isArray(review.mistakes) && review.mistakes.length > 0;
+    const hasSpeech = transcript !== undefined && hasLearnerSpeech(transcript);
+    if (!hasRealLevel && !hasMistakes && !hasSpeech) {
+      return true;
+    }
   }
   return false;
 }

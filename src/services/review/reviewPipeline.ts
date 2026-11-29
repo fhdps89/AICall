@@ -39,12 +39,15 @@ import {
   GoalData,
   advanceGoalAfterCompletedCall,
   deleteCallMistakesForSession,
+  markSessionB5Applied,
+  setSessionAdvancePending,
+  updateSessionReviewFields,
 } from "../firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
 import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
 import { mergeChunksToWav, groupChunks } from "../recording/audioMerge";
 import { isQaCall, isQaMode } from "../../data/qaMode";
-import { mergeMinuteTranscripts, MinutePartial } from "./reviewRules";
+import { mergeMinuteTranscripts, MinutePartial, resolveSessionEndMs } from "./reviewRules";
 import { decideSttSource } from "./speechCheck";
 import { createStepTimer, ReviewTiming } from "./reviewTiming";
 import { persistReviewOutcome } from "./persistReview";
@@ -68,6 +71,7 @@ export interface RunReviewParams {
   sessionId: string;
   goal: GoalData;
   lessonIndex: number;
+  canAdvanceGoal?: boolean;
   placeholders: PromptPlaceholders;
   audioBlobs?: Blob[];
   localChunks?: Array<{ index: number; blob: Blob }>;
@@ -336,6 +340,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
       try {
         await saveSessionReview(userId, sessionId, emptyReview, emptyStt);
       } catch (saveErr) {
+        emptyReview.reviewSaved = false;
         console.error("[ReviewPipeline] Failed to save empty review:", saveErr);
       } finally {
         timer.end("save");
@@ -370,7 +375,7 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
     const sess = await getSessionById(userId, sessionId).catch(() => null);
     const qaNow = sess?.source === "qa" || isQaMode();
     const startMs = sess?.startedAt ? Date.parse(sess.startedAt) : Number.NaN;
-    const endMs = sess?.endedAt ? Date.parse(sess.endedAt) : Date.now();
+    const endMs = resolveSessionEndMs(sess);
     const callDurationSec =
       Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
         ? Math.round((endMs - startMs) / 1000)
@@ -450,6 +455,9 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           applyCallMistakeUpdates,
           saveSessionReview,
           advanceGoalAfterCompletedCall,
+          markSessionB5Applied,
+          setSessionAdvancePending,
+          updateSessionReviewFields,
         },
         {
           userId,
@@ -461,6 +469,8 @@ export async function runPostCallReview(params: RunReviewParams): Promise<Review
           sttFinal: sttFinalData,
           sourceStt,
           isQa,
+          canAdvanceGoal: params.canAdvanceGoal ?? true,
+          session: sess ? { b5AppliedAt: sess.b5AppliedAt, advancePending: sess.advancePending } : undefined,
           tomorrow,
           nowIso,
           reviewingMistakes,

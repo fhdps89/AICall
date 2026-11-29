@@ -325,3 +325,28 @@ test('today 9 lecture items: only the owner travel/1 item (#8) is kept; short QA
   assert.equal(got.newMistakes[0].myPhrase, 'On Friday, I will I will come to my country');
   assert.deepEqual(got.reviewMistakes, []);
 });
+
+test('PR-03: preserving endedAt keeps a 2-minute call excluded under SHORT_SESSION_SEC even when reviewed later', () => {
+  const sessions: Record<string, SessionTiming | null> = {
+    // 2-minute call (01:00:00Z -> 01:02:00Z) reviewed much later; endedAt is preserved
+    'short-2m': {
+      startedAt: '2026-11-22T01:00:00.000Z',
+      endedAt: '2026-11-22T01:02:00.000Z',
+    },
+  };
+  const all: LecturePickMistake[] = [
+    m({
+      id: 'm-short',
+      myPhrase: 'I go yesterday',
+      sessionId: 'short-2m',
+      createdAt: '2026-11-22T02:00:00.000Z',
+    }),
+  ];
+  const got = pickLectureCandidates(all, [], TODAY, {
+    previousLectureCreatedAt: PRIOR_LECTURE,
+    nowIso: NOW,
+    sessionsById: sessions,
+  });
+  assert.equal(got.newMistakes.length, 0);
+  assert.equal(got.reviewMistakes.length, 0);
+});

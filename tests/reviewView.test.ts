@@ -101,3 +101,22 @@ test('isEmptyReview does not treat a QA review as empty when transcript source i
   const qaReview: Partial<SessionReviewData> = { qaCall: true };
   assert.equal(isEmptyReview(qaReview, 'sttFinal'), false);
 });
+
+test('PR-03: isEmptyReview does not treat a non-empty review with lessonAdvanced=false as empty', () => {
+  assert.equal(
+    isEmptyReview(
+      { lessonAdvanced: false, estimatedLevel: 'IH', mistakes: [] },
+      'sttFinal',
+      'Yesterday I talked about my trip to Busan.'
+    ),
+    false
+  );
+  assert.equal(
+    isEmptyReview(
+      { lessonAdvanced: false, estimatedLevel: '-', mistakes: [] },
+      'none',
+      ''
+    ),
+    true
+  );
+});

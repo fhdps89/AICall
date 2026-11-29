@@ -18,7 +18,8 @@ import { mimeForAudioFile } from './server/lectureAudioEncode.ts';
 import { computeMistakeClusters, validateClusterRequestBody } from './server/mistakeClusters.ts';
 import { runLectureSupplement } from './server/lectureSupplement.ts';
 import { tokensFromUsageMetadata, sanitizeLiveUsageMetadata } from './server/usageMeta.ts';
-import { preferredUserTranscript, buildUserCorpus } from './src/services/lecture/lectureSource.ts';
+import { preferredUserTranscript, buildUserCorpus, markUnverifiedMistakes } from './src/services/lecture/lectureSource.ts';
+import { knownPhrasesForSupplement } from './src/services/review/reviewRules.ts';
 import { assemblyAvailable, transcribeGemini, transcribeAssembly, transcribeLive } from './server/sttBench.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
 import { LIVE_LANGUAGE_CODE, normalizeVoiceName } from './src/config/voices.ts';
@@ -803,12 +804,14 @@ STRICT ANALYSIS RULES (Part B-4):
       sttPartial: Array.isArray(sttPartial) ? sttPartial : [],
       liveTranscript: Array.isArray(liveTranscript) ? liveTranscript : [],
     });
+    const primaryCorpus = [validationCorpus, corpus].filter(Boolean).join('\n');
+    const verifiedMistakes = markUnverifiedMistakes(parsed.mistakes, primaryCorpus);
     const supp = skipSupplement
       ? { items: [], status: 'skipped' as const }
       : await runLectureSupplement(ai, {
           corpus,
           validationCorpus,
-          knownPhrases: Array.isArray(parsed.mistakes) ? parsed.mistakes : [],
+          knownPhrases: knownPhrasesForSupplement(verifiedMistakes),
           lessonTitle,
           durationSec: typeof callDurationSec === 'number' ? callDurationSec : undefined,
           qa: qa === true,
@@ -824,6 +827,7 @@ STRICT ANALYSIS RULES (Part B-4):
       ok: true,
       review: {
         ...parsed,
+        mistakes: verifiedMistakes,
         extraMistakes: supp.items,
         extraMistakesStatus: supp.status,
         ...(supp.error ? { extraMistakesError: supp.error } : {}),
