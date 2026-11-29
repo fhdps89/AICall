@@ -199,7 +199,7 @@ test('a failing chunk keeps the finished chunks in the segment cache ({index}.{n
   const coachNote = '잘 하셨어요. 꾸준히 연습해 보세요.';
   const plan = buildLectureSpeechPlan(title, items, coachNote, date);
   const bodyIdx = plan.findIndex((s) => s.kind === 'speech' && s.role === 'body');
-  let bodyCalls = 0;
+  const bodyTexts: string[] = [];
   startLectureJob(
     ai,
     uid,
@@ -209,7 +209,11 @@ test('a failing chunk keeps the finished chunks in the segment cache ({index}.{n
     {
       generateScriptFn: async () => ({ title, items, coachNote }),
       synthesizeFn: async (_ai, _engine, text, two): Promise<LecturePcm> => {
-        if (two && ++bodyCalls === 3) throw Object.assign(new Error('chunk 3 boom'), { name: 'TimeoutError' });
+        if (two) {
+          // the third body chunk never succeeds (also not in the in-job retry pass)
+          if (!bodyTexts.includes(text)) bodyTexts.push(text);
+          if (bodyTexts.indexOf(text) === 2) throw Object.assign(new Error('chunk 3 boom'), { name: 'TimeoutError' });
+        }
         return { data: Buffer.alloc(24000 * 2), rate: 24000 };
       },
       encodeFn: wavEncode,
@@ -240,7 +244,7 @@ test('a failing chunk keeps the finished chunks in the segment cache ({index}.{n
   }
 });
 
-test('when another worker fails the job, the remaining chunks of a split segment are not synthesized', async () => {
+test('when another worker fails the job with an error retrying cannot fix, the remaining chunks of a split segment are not synthesized', async () => {
   const uid = `test_ttssplit_abort_${process.pid}`;
   const date = '2026-11-29';
   const items = [longItem()];
@@ -262,7 +266,8 @@ test('when another worker fails the job, the remaining chunks of a split segment
       synthesizeFn: async (_ai, _engine, text, two): Promise<LecturePcm> => {
         if (text === opening.text) {
           openingFailed = true;
-          throw Object.assign(new Error('opening boom'), { name: 'TimeoutError' });
+          // quota: retrying cannot help, so the job stops and bills nothing more
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED per-minute quota'), { status: 429, name: 'ApiError' });
         }
         if (two) {
           bodyChunkCalls += 1;

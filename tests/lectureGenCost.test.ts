@@ -141,11 +141,14 @@ test('1) mid-segment failure followed by non-force retry delegates to rebuild an
   const secondTexts: string[] = [];
   let speechCallNum = 0;
   let failOnce = true;
+  let failText: string | null = null;
 
   const synthFn: LectureSynthesizeFn = async (_ai, _engine, text) => {
     if (failOnce) {
       speechCallNum += 1;
-      if (speechCallNum === 4) {
+      // 4번째 호출의 조각은 이 작업 안에서 계속 실패한다(재시도 패스도 실패 → 작업 실패).
+      if (speechCallNum === 4) failText = text;
+      if (text === failText) {
         throw Object.assign(new Error('UNAVAILABLE'), { status: 503 });
       }
       firstOkTexts.push(text);
@@ -493,6 +496,7 @@ test('3b) INTERRUPTED with local script delegates to rebuild with 0 generateScri
   try {
     let scriptCalls = 0;
     let firstSpeech = true;
+    let failText: string | null = null;
     const firstTexts: string[] = [];
 
     // 1st run writes script checkpoint then fails on 3rd speech segment
@@ -505,7 +509,8 @@ test('3b) INTERRUPTED with local script delegates to rebuild with 0 generateScri
       },
       synthesizeFn: async (_ai, _e, text) => {
         calls1 += 1;
-        if (firstSpeech && calls1 === 3) {
+        if (firstSpeech && calls1 === 3) failText = text;
+        if (firstSpeech && text === failText) {
           throw Object.assign(new Error('UNAVAILABLE'), { status: 503 });
         }
         firstTexts.push(text);
