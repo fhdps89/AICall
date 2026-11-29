@@ -7,8 +7,11 @@ import {
   saveUserProfile,
   getUserMistakes,
   getKSTToday,
+  getUserGoals,
+  getUserPlan,
   type MistakeData,
 } from "../firebase/db";
+import { pickNextLesson, type NextLesson } from "../../data/nextLesson";
 import { authJson } from "../api/authFetch";
 import { applyDeliveredLectures, pickLectureMistakes } from "../lecture/lectureService";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
@@ -51,6 +54,15 @@ export interface SyncFeedDeps {
   today: () => string;
   /** X-07: promote review items of lectures the server reports as delivered to Telegram. Optional (tests, older callers). */
   applyDelivered?: (uid: string, delivered: unknown) => Promise<unknown>;
+  /** X-12: the lesson the next morning lecture can preview (goalId, lessonIndex, title). Optional; a failure never fails the sync. */
+  getNextLesson?: (uid: string) => Promise<NextLesson | null>;
+}
+
+/** The next lesson for the feed sync, read from the learner's goals and weekly plan (KST days: the lecture is KST). */
+async function readNextLesson(uid: string): Promise<NextLesson | null> {
+  const [goals, plan] = await Promise.all([getUserGoals(uid), getUserPlan(uid)]);
+  const kstHour = new Date(Date.now() + 9 * 3600 * 1000).getUTCHours();
+  return pickNextLesson(goals, plan?.weeklyPattern, getKSTToday(), kstHour);
 }
 
 export async function syncFeedWith(
@@ -65,11 +77,13 @@ export async function syncFeedWith(
   const today = deps.today();
   const picked = await deps.pickLectureMistakes(uid, today, undefined, { all });
   const due = selectDueMistakes(all, today);
+  const nextLesson = deps.getNextLesson ? await deps.getNextLesson(uid).catch(() => null) : null;
   const res = (await deps.authJson("/api/feed/sync", {
     secret,
     previousSecret,
     quizCount: Math.min(due.length, 10),
     autoRegenerate: opts.autoRegenerate !== false,
+    ...(nextLesson ? { nextLesson } : {}),
     ...picked,
   })) as { deletedPrevious?: boolean; delivered?: unknown } | undefined;
   if (deps.applyDelivered && Array.isArray(res?.delivered) && res.delivered.length > 0) {
@@ -100,6 +114,7 @@ export async function syncFeed(
       authJson,
       today: getKSTToday,
       applyDelivered: applyDeliveredLectures,
+      getNextLesson: readNextLesson,
     },
     uid,
     secretOverride,

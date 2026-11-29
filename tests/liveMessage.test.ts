@@ -302,7 +302,7 @@ test('GeminiLiveProvider does not send kickoff when resumeToken is provided or d
         new Blob([JSON.stringify({ serverContent: { outputTranscription: { text: 'Hello!' } } })]),
       );
       sock1.emitMessage(new Blob([JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-next' } })]));
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
 
       // triggerReconnection waits 1000ms before calling establishConnection().
       await waitFor(() => reconnectStatuses.includes('reconnecting'));
@@ -348,7 +348,7 @@ test('GeminiLiveProvider resends kickoff after GoAway reconnection when tutor ha
       sock1.emitMessage(new Blob([JSON.stringify({ setupComplete: {} })]));
       await p;
 
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
       await waitFor(() => statuses.includes('reconnecting'));
       t.mock.timers.tick(1000);
       await waitFor(() => FakeWebSocket.instances.length === 2 && FakeWebSocket.instances[1].sent.length >= 1);
@@ -534,7 +534,7 @@ test('nothing but setup is sent before setupComplete during reconnection', async
       sock1.emitMessage(new Blob([JSON.stringify({ setupComplete: {} })]));
       await connectPromise;
 
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
       await waitFor(() => statuses.includes('reconnecting'));
       t.mock.timers.tick(1000);
       await waitFor(() => FakeWebSocket.instances.length === 2 && FakeWebSocket.instances[1].sent.length >= 1);
@@ -819,7 +819,7 @@ test('onaudioprocess drops mic frames before ready (connect and reconnect) and s
       assert.equal(JSON.parse(sock1.sent[sock1.sent.length - 1]).realtimeInput?.audio?.mimeType, 'audio/pcm;rate=16000');
 
       // 3) 재연결 중 (ready 전): 송신 0건
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
       await waitFor(() => statuses.includes('reconnecting'));
       capturedProcessor!.onaudioprocess!(fakeAudioEvent);
       t.mock.timers.tick(1000);
@@ -879,7 +879,7 @@ test('second connect() without resumeToken on the same provider resets tutorSpok
       await p1;
       assert.equal(countKickoffs(sock1), 1);
 
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
       await waitFor(() => statuses.includes('reconnecting'));
       t.mock.timers.tick(1000);
       await waitFor(() => FakeWebSocket.instances.length === 2 && FakeWebSocket.instances[1].sent.length >= 1);
@@ -993,7 +993,7 @@ test('GeminiLiveProvider tracks usageMetadata across direct turns, GoAway reconn
           }),
         ]),
       );
-      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '5s' } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLimit: '2s' } })]));
 
       await waitFor(() => statuses.includes('reconnecting'));
       t.mock.timers.tick(1000);
@@ -1178,6 +1178,75 @@ test('CL-01: proxy error, sessionClosed, and close(4001) trigger handleDisconnec
       t.mock.timers.tick(2000);
       await waitFor(() => FakeWebSocket.instances.length === 2);
       await p3.disconnect(false);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+});
+
+// PR-12 (CL-06): a GoAway with time left no longer cuts the socket at once. It reconnects at the tutor's next
+// turnComplete, or at timeLeft - 2 s, whichever comes first.
+test('GoAway with time left waits for the tutor turn to end (turnComplete) before reconnecting', async (t) => {
+  await withFakeBrowserEnv(async () => {
+    FakeWebSocket.instances = [];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const provider = new GeminiLiveProvider();
+      const statuses: string[] = [];
+      const p = provider.connect({
+        sessionId: 'sess-goaway-defer',
+        systemPrompt: 'System prompt',
+        onAudioData: () => {},
+        onTranscript: () => {},
+        onStatusChange: (status) => statuses.push(status),
+      });
+      await waitFor(() => FakeWebSocket.instances.length === 1 && FakeWebSocket.instances[0].sent.length >= 1);
+      const sock1 = FakeWebSocket.instances[0];
+      sock1.emitMessage(new Blob([JSON.stringify({ setupComplete: {} })]));
+      await p;
+
+      sock1.emitMessage(new Blob([JSON.stringify({ serverContent: { outputTranscription: { text: 'Hello there' } } })]));
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLeft: '20s' } })]));
+      for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(statuses.includes('reconnecting'), false, 'the tutor is mid-turn: no reconnect yet');
+      assert.equal(FakeWebSocket.instances.length, 1);
+
+      sock1.emitMessage(new Blob([JSON.stringify({ serverContent: { turnComplete: true } })]));
+      await waitFor(() => statuses.includes('reconnecting'));
+      await provider.disconnect(false);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+});
+
+test('GoAway with time left reconnects at timeLeft - 2 s when no turn ends before', async (t) => {
+  await withFakeBrowserEnv(async () => {
+    FakeWebSocket.instances = [];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const provider = new GeminiLiveProvider();
+      const statuses: string[] = [];
+      const p = provider.connect({
+        sessionId: 'sess-goaway-deadline',
+        systemPrompt: 'System prompt',
+        onAudioData: () => {},
+        onTranscript: () => {},
+        onStatusChange: (status) => statuses.push(status),
+      });
+      await waitFor(() => FakeWebSocket.instances.length === 1 && FakeWebSocket.instances[0].sent.length >= 1);
+      const sock1 = FakeWebSocket.instances[0];
+      sock1.emitMessage(new Blob([JSON.stringify({ setupComplete: {} })]));
+      await p;
+
+      sock1.emitMessage(new Blob([JSON.stringify({ goAway: { timeLeft: '20s' } })]));
+      for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(17000);
+      for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(statuses.includes('reconnecting'), false, 'still before the deadline (18 s)');
+      t.mock.timers.tick(1000);
+      await waitFor(() => statuses.includes('reconnecting'));
+      await provider.disconnect(false);
     } finally {
       t.mock.timers.reset();
     }

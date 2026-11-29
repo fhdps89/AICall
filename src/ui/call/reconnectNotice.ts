@@ -41,3 +41,39 @@ export function resolveReconnectUiState(a: {
   const displayStatus = a.status === "reconnecting" && !showReconnectNotice ? "connected" : a.status;
   return { showReconnectNotice, displayStatus };
 }
+
+export interface ReconnectCopy {
+  /** Banner under the header while reconnecting. */
+  banner: string;
+  /** Short line above the (hidden) command buttons. */
+  footerHint: string;
+  /** Offer 「끝내고 복기」: reconnecting has failed for a while, so the learner may prefer to stop here. */
+  offerEndAndReview: boolean;
+}
+
+/**
+ * CL-13: the banner used to say "대화는 그대로 이어져요" for the whole ~3 minutes a failing reconnect can take. The
+ * wording now follows how many reconnect rounds already failed, and after `endOfferRounds` the learner can end the
+ * call and go to the review (what was recorded so far is kept).
+ */
+export function reconnectCopy(failedRounds: number, endOfferRounds = 2): ReconnectCopy {
+  if (failedRounds >= endOfferRounds) {
+    return {
+      banner: "연결이 계속 안 돼요. 지금까지 한 대화는 저장돼 있어요. 조금 더 기다리거나, 여기서 끝내고 복기할 수 있어요.",
+      footerHint: "연결이 안 돼 버튼을 쓸 수 없어요. 기다리거나 끝내고 복기하세요.",
+      offerEndAndReview: true,
+    };
+  }
+  if (failedRounds >= 1) {
+    return {
+      banner: "다시 연결하는 데 시간이 걸리고 있어요. 잠시만 기다려 주세요.",
+      footerHint: "다시 연결되면 버튼을 쓸 수 있어요.",
+      offerEndAndReview: false,
+    };
+  }
+  return {
+    banner: "연결이 잠깐 끊겨 다시 잇는 중이에요. 대화는 그대로 이어져요.",
+    footerHint: "다시 연결되면 버튼을 쓸 수 있어요.",
+    offerEndAndReview: false,
+  };
+}

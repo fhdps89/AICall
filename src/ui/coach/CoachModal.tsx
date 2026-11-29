@@ -38,6 +38,7 @@ import {
   MistakeData,
   getUserMistakes,
   getDueMistakes,
+  getSessionsSince,
 } from "../../services/firebase/db";
 import { authFetch } from "../../services/api/authFetch";
 import { sanitizePlanChangeAfter, isEmptyPlanChange, normalizeLessonsPerCall } from "../../data/planValidation";
@@ -49,6 +50,8 @@ import {
   selectQuickReplyTarget,
 } from "../../data/coachProposalGate";
 import { loadDailyOverride } from "../home/dailyTrackOverride";
+import { COACH_RECENT_DAYS, summarizeRecentSessions } from "../../data/coachContext";
+import { normalizeTimeZone } from "../../data/timeZone";
 import {
   QA_PREVIEW_HINT,
   buildProgressCardView,
@@ -83,6 +86,8 @@ interface CoachModalProps {
   onClose: () => void;
   goals: GoalData[];
   onPlanUpdated: () => Promise<void>;
+  /** Profile time zone (IANA) for "today" in coach answers and progress cards; default Asia/Seoul (PG-10). */
+  timeZone?: string;
 }
 
 export const CoachModal: React.FC<CoachModalProps> = ({
@@ -91,6 +96,7 @@ export const CoachModal: React.FC<CoachModalProps> = ({
   onClose,
   goals,
   onPlanUpdated,
+  timeZone,
 }) => {
   const [activeTab, setActiveTab] = useState<"chat" | "history" | "memory">("chat");
   const [messages, setMessages] = useState<CoachMessageData[]>([]);
@@ -203,7 +209,7 @@ export const CoachModal: React.FC<CoachModalProps> = ({
     formatAppliedProgressReply(change, {
       goals,
       weeklyPattern: plan?.weeklyPattern,
-      todayKst: kstTodayStr(),
+      todayKst: kstTodayStr(Date.now(), timeZone),
     });
 
   const handleSendMessage = async (customPrompt?: string) => {
@@ -285,10 +291,13 @@ export const CoachModal: React.FC<CoachModalProps> = ({
       }
 
       // 2. Fetch stats for coach context
-      const [allM, dueM] = await Promise.all([
+      const nowMs = Date.now();
+      const [allM, dueM, recentRaw] = await Promise.all([
         getUserMistakes(userId).catch(() => [] as MistakeData[]),
         getDueMistakes(userId).catch(() => [] as MistakeData[]),
+        getSessionsSince(userId, new Date(nowMs - COACH_RECENT_DAYS * 24 * 3600 * 1000).toISOString()),
       ]);
+      const recentSessions = summarizeRecentSessions(recentRaw, nowMs, timeZone);
 
       const mistakeStats = {
         reviewing: allM.filter((m) => m.status === "reviewing").length,
@@ -304,7 +313,8 @@ export const CoachModal: React.FC<CoachModalProps> = ({
             window.localStorage,
             userId,
             Date.now(),
-            goals.map((g) => g.id)
+            goals.map((g) => g.id),
+            timeZone
           ) ?? undefined;
       } catch {
         todayGoalId = undefined;
@@ -317,6 +327,8 @@ export const CoachModal: React.FC<CoachModalProps> = ({
           plan,
           goals,
           mistakeStats,
+          recentSessions,
+          timeZone: normalizeTimeZone(timeZone),
           memory,
           history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
           todayGoalId,
@@ -717,7 +729,7 @@ export const CoachModal: React.FC<CoachModalProps> = ({
                         ? buildProgressCardView(linkedChange, {
                             goals,
                             weeklyPattern: plan?.weeklyPattern,
-                            todayKst: kstTodayStr(),
+                            todayKst: kstTodayStr(Date.now(), timeZone),
                           })
                         : null;
                       const previewOnly = Boolean(linkedChange.qaPreview);

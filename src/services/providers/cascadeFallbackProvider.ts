@@ -5,6 +5,7 @@
  */
 import type { LiveCommand, LiveProvider, LiveSessionOptions, LiveTranscriptItem } from "./types";
 import type { LiveUsageTotals } from "./liveUsage";
+import type { CallCorrection } from "../call/correctionMemo";
 import type { PocFirstTts, PocTextVariant, PocUsageTotals } from "../../config/cascadePoc";
 import { logPoc } from "../perf/pocQaLog";
 
@@ -133,6 +134,9 @@ export class PocFallbackProvider implements LiveProvider {
   }
   getCorrectionMemoStats(): { memoItems: number; memoInjects: number; memoChars: number } {
     return this.p?.getCorrectionMemoStats?.() ?? { memoItems: 0, memoInjects: 0, memoChars: 0 };
+  }
+  getCorrectionMemo(): CallCorrection[] {
+    return this.p?.getCorrectionMemo?.() ?? [];
   }
   disconnect(): Promise<void> {
     this.connectGen++;

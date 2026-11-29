@@ -86,6 +86,25 @@ export interface FeedSyncState {
   reviewMistakes: LectureMistakeInput[];
   syncedAt: string;
   autoRegenerate?: boolean;
+  /** X-12: the lesson the next morning lecture can preview, as the app last reported it. */
+  nextLesson?: NextLesson;
+}
+
+export interface NextLesson {
+  goalId: string;
+  lessonIndex: number;
+  title: string;
+}
+
+/** The app's `nextLesson` (untrusted input): a short track id, a small positive integer and a bounded title, or undefined. */
+export function sanitizeNextLesson(raw: unknown): NextLesson | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const goalId = typeof o.goalId === 'string' ? o.goalId.trim() : '';
+  const title = typeof o.title === 'string' ? o.title.replace(/\s+/g, ' ').trim() : '';
+  const idx = typeof o.lessonIndex === 'number' ? o.lessonIndex : Number.NaN;
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(goalId) || !title || !Number.isInteger(idx) || idx < 1 || idx > 200) return undefined;
+  return { goalId, lessonIndex: idx, title: title.slice(0, 120) };
 }
 
 export function isValidFeedSecret(secret: unknown): secret is string {

@@ -18,7 +18,8 @@ import {
   createPlanChange,
   DEFAULT_WEEKLY_PATTERN,
 } from "../../services/firebase/db";
-import { WEEKLY_ROUTINE, getTodayRoutine } from "../../data/defaultGoals";
+import { WEEKLY_ROUTINE, routineForDay } from "../../data/defaultGoals";
+import { zonedWeekdayIndex } from "../../data/timeZone";
 import { isTrackComplete } from "../../data/lessonPace";
 import {
   diffDaysKst,
@@ -115,6 +116,10 @@ interface HomeScreenProps {
   /** True when the server check for latest goals failed; shows a notice and a retry button. */
   goalsSyncFailed?: boolean;
   onRetryGoalsSync?: () => void;
+  /** Profile time zone (IANA) for the weekday routine and the "today's track" override; default Asia/Seoul (PG-10). */
+  timeZone?: string;
+  /** False until the profile (and so its timeZone) has been read; the day override is not pruned before that. */
+  timeZoneReady?: boolean;
 }
 
 const EMPTY_MISTAKES: MistakeData[] = [];
@@ -139,6 +144,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   goalsSyncing = false,
   goalsSyncFailed = false,
   onRetryGoalsSync,
+  timeZone,
+  timeZoneReady = true,
 }) => {
   const devMode = useDevMode();
   const [selectedPromptGoal, setSelectedPromptGoal] = useState<GoalData | null>(null);
@@ -333,23 +340,32 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   // B-9 Requirement 2: 홈 「오늘 수업」은 plan.weeklyPattern + goals.nextLessonIndex로 계산.
   // 하드코드 WEEKLY_ROUTINE만 보지 말고 plan이 있으면 plan 우선.
-  const todayRoutine = getTodayRoutine();
-  const kstDayIndex = new Date(Date.now() + 9 * 3600000).getUTCDay(); // 0 = sun, 1 = mon, ..., 6 = sat
+  // 요일·날짜 키는 모두 프로필 시간대 하나로 계산한다(PG-10). 시간대가 없으면 KST.
+  const todayRoutine = routineForDay(Date.now(), timeZone);
+  const kstDayIndex = zonedWeekdayIndex(Date.now(), timeZone); // 0 = sun, 1 = mon, ..., 6 = sat
   const DAY_KEYS: Array<keyof WeeklyPattern> = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
   const currentDayKey = DAY_KEYS[kstDayIndex];
 
   const [showMore, setShowMore] = useState<boolean>(false);
   const [overrideGoalId, setOverrideGoalId] = useState<string | null>(() => {
     try {
-      return loadDailyOverride(window.localStorage, user.uid, Date.now());
+      return loadDailyOverride(window.localStorage, user.uid, Date.now(), undefined, timeZone, !timeZoneReady);
     } catch {
       return null;
     }
   });
+  // PG-10: re-read the day's choice when the profile's zone arrives or changes (the screen is not remounted).
+  useEffect(() => {
+    try {
+      setOverrideGoalId(loadDailyOverride(window.localStorage, user.uid, Date.now(), undefined, timeZone, !timeZoneReady));
+    } catch {
+      // localStorage 접근 실패 시 그대로 둔다.
+    }
+  }, [user.uid, timeZone, timeZoneReady]);
   const chooseOverrideGoal = (goalId: string | null) => {
     setOverrideGoalId(goalId);
     try {
-      saveDailyOverride(window.localStorage, user.uid, Date.now(), goalId);
+      saveDailyOverride(window.localStorage, user.uid, Date.now(), goalId, timeZone);
     } catch {
       // localStorage 접근 실패 시 상태만 갱신한다.
     }
@@ -1351,6 +1367,7 @@ async function checkOpicDeadlineMockProposal(userId: string, currentGoals: GoalD
           isOpen={showCoachModal}
           onClose={() => setShowCoachModal(false)}
           goals={goals}
+          timeZone={timeZone}
           onPlanUpdated={async () => {
             await Promise.all([loadPlanAndSettings(), onGoalsChanged?.()]);
           }}

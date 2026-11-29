@@ -2,6 +2,7 @@
  * Small rules of the post-call review, kept free of browser / Firebase code so they can be
  * tested with `npm test`.
  */
+import type { CallCorrection } from "../call/correctionMemo";
 
 /** Keep only ids that were really in the list we sent to the model (it can invent or mix up ids). */
 export function keepKnownIds(ids: unknown, allowed: Iterable<string | undefined>): string[] {
@@ -200,4 +201,27 @@ export function reusableSttDraft(
   if (!sttFinal || sttFinal.sourceStt !== "sttFinal") return null;
   const text = typeof sttFinal.transcript === "string" ? sttFinal.transcript.trim() : "";
   return text ? text : null;
+}
+
+/**
+ * X-10: the call's own record for the review request. `inCallMemo` is the correction memo the tutor kept during the
+ * call, `injectedMistakeIds` the due mistakes that were put into its prompt (ids that are still known to the review
+ * are the ones it may grade). Both come from the session document; absent for calls made before this field.
+ */
+export function reviewCallContext(
+  sess: { inCallMemo?: CallCorrection[]; injectedMistakeIds?: string[] } | null | undefined
+): { inCallMemo?: CallCorrection[]; injectedMistakeIds?: string[] } {
+  const memo = Array.isArray(sess?.inCallMemo)
+    ? sess!.inCallMemo!
+        .filter((c) => c && typeof c.myPhrase === "string" && typeof c.naturalPhrase === "string")
+        .slice(0, 8)
+        .map((c) => ({ myPhrase: c.myPhrase, naturalPhrase: c.naturalPhrase, ...(c.rule ? { rule: c.rule } : {}) }))
+    : [];
+  const ids = Array.isArray(sess?.injectedMistakeIds)
+    ? Array.from(new Set(sess!.injectedMistakeIds!.filter((id) => typeof id === "string" && id))).slice(0, 3)
+    : [];
+  return {
+    ...(memo.length > 0 ? { inCallMemo: memo } : {}),
+    ...(ids.length > 0 ? { injectedMistakeIds: ids } : {}),
+  };
 }

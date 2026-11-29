@@ -9,6 +9,7 @@ import {
   type DayKey,
 } from "./planValidation.ts";
 import { paceTarget, lastLessonIndex } from "./lessonPace.ts";
+import { zonedDateKey } from "./timeZone.ts";
 
 export type ProgressIntent = "postpone" | "pull_forward" | "set_lesson" | "set_pace" | "undo";
 
@@ -150,8 +151,12 @@ function parseYmd(d: string): { year: number; month: number; day: number } | nul
   return { year, month, day };
 }
 
-export function kstTodayStr(nowMs: number = Date.now()): string {
-  return new Date(nowMs + 9 * 3600000).toISOString().slice(0, 10);
+/**
+ * Today's calendar day as `YYYY-MM-DD`. `timeZone` is the profile zone (PG-10); without it this is the KST day,
+ * as before. The weekday math below works on the date string, so it follows whichever zone made the string.
+ */
+export function kstTodayStr(nowMs: number = Date.now(), timeZone?: string | null): string {
+  return zonedDateKey(nowMs, timeZone);
 }
 
 export function kstWeekdayKey(d: string): DayKey {

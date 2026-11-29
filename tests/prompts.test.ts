@@ -31,7 +31,9 @@ test('lesson prompt wrapper is short English (re-billed every Live turn) for eve
     const wrapper = p.replace(hydrated, '');
     // Was ~1,550 chars with ~710 Hangul chars of fixed rules; now English only (goal/lesson titles excluded).
     const rules = wrapper.replace(g.title, '').replace(g.why, '');
-    assert.ok(wrapper.length <= 1800, `wrapper too long for ${g.id}: ${wrapper.length}`);
+    // PR-12 (PG-08): the Bluey lesson notes (episode theme, practice lines) and its accent rule are part of the wrapper.
+    const limit = g.id === 'bluey' ? 2400 : 1800;
+    assert.ok(wrapper.length <= limit, `wrapper too long for ${g.id}: ${wrapper.length}`);
     assert.doesNotMatch(rules.replace(/Lesson \d+: .*/g, ''), /[\uac00-\ud7a3]/, `Hangul left in fixed rules for ${g.id}`);
   }
 });

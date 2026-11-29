@@ -13,6 +13,7 @@ import {
   saveUserProfile,
   getUserGoals,
   batchInitGoals,
+  applyGoalSeedUpdates,
   updateGoalProgress,
   getUnfinishedSessions,
   getSessionById,
@@ -40,9 +41,12 @@ import { resolveReviewSessionGoal } from "./services/review/reviewRules";
 import { isEmptyReview } from "./services/review/reviewView";
 import type { ReviewTiming } from "./services/review/reviewTiming";
 import { DEFAULT_GOALS } from "./data/defaultGoals";
+import { normalizeTimeZone } from "./data/timeZone";
+import { manualWeakPointsToSave, type WeakPointField } from "./data/weakPoints";
 import {
   DEFAULT_PROMPT_PLACEHOLDERS,
   PromptPlaceholders,
+  placeholdersFromProfile,
 } from "./data/promptCustomizer";
 import { LoginScreen } from "./ui/auth/LoginScreen";
 import { HomeScreen } from "./ui/home/HomeScreen";
@@ -246,6 +250,7 @@ export const App: React.FC = () => {
             saveUserProfile,
             getUserGoals,
             batchInitGoals,
+            applyGoalSeedUpdates,
             defaultProfile: () => ({
               email: user.email || ALLOWED_USER_EMAIL,
               job: DEFAULT_PROMPT_PLACEHOLDERS.job,
@@ -266,15 +271,8 @@ export const App: React.FC = () => {
           profileAppliedAtRef.current = readStartedAt;
           setUserProfile(profile);
 
-          // Populate placeholders from profile
-          setPlaceholders({
-            job: profile.job || DEFAULT_PROMPT_PLACEHOLDERS.job,
-            surveyTopics: profile.surveyTopics || DEFAULT_PROMPT_PLACEHOLDERS.surveyTopics,
-            phillyRole: profile.phillyRole || DEFAULT_PROMPT_PLACEHOLDERS.phillyRole,
-            opicWeakPoints: profile.opicWeakPoints || DEFAULT_PROMPT_PLACEHOLDERS.opicWeakPoints,
-            phillyWeakPoints: profile.phillyWeakPoints || DEFAULT_PROMPT_PLACEHOLDERS.phillyWeakPoints,
-            travelWeakPoints: profile.travelWeakPoints || DEFAULT_PROMPT_PLACEHOLDERS.travelWeakPoints,
-          });
+          // Populate placeholders from profile (the learner's own weak points win over the ones written after reviews)
+          setPlaceholders(placeholdersFromProfile(profile));
 
           // 더 새로운 프로필이 이미 설정을 끝냈으면 일찍 연 창을 닫는다.
           // (A reset the learner opened from settings stays open.)
@@ -512,14 +510,37 @@ export const App: React.FC = () => {
   const handleSavePlaceholders = async (updated: PromptPlaceholders) => {
     setPlaceholders(updated);
     if (!user) return;
+    // The form shows the effective weak points; saving an untouched auto-written text must not make it a manual one (PG-09).
+    const auto = userProfile?.autoWeakPoints;
     await saveUserProfile(user.uid, {
       job: updated.job,
       surveyTopics: updated.surveyTopics,
       phillyRole: updated.phillyRole,
-      opicWeakPoints: updated.opicWeakPoints,
-      phillyWeakPoints: updated.phillyWeakPoints,
-      travelWeakPoints: updated.travelWeakPoints,
+      opicWeakPoints: manualWeakPointsToSave(updated.opicWeakPoints, userProfile?.opicWeakPoints, auto?.opic),
+      phillyWeakPoints: manualWeakPointsToSave(updated.phillyWeakPoints, userProfile?.phillyWeakPoints, auto?.philly),
+      travelWeakPoints: manualWeakPointsToSave(updated.travelWeakPoints, userProfile?.travelWeakPoints, auto?.travel),
     });
+    setUserProfile((p) =>
+      p
+        ? {
+            ...p,
+            job: updated.job,
+            surveyTopics: updated.surveyTopics,
+            phillyRole: updated.phillyRole,
+            opicWeakPoints: manualWeakPointsToSave(updated.opicWeakPoints, p.opicWeakPoints, p.autoWeakPoints?.opic),
+            phillyWeakPoints: manualWeakPointsToSave(updated.phillyWeakPoints, p.phillyWeakPoints, p.autoWeakPoints?.philly),
+            travelWeakPoints: manualWeakPointsToSave(updated.travelWeakPoints, p.travelWeakPoints, p.autoWeakPoints?.travel),
+          }
+        : p
+    );
+  };
+
+  // PG-10: the weekday routine and "today" follow this zone. Home is not remounted: it re-reads the day override when the timeZone prop changes.
+  const handleSaveTimeZone = async (timeZone: string) => {
+    if (!user) return;
+    const tz = normalizeTimeZone(timeZone);
+    await saveUserProfile(user.uid, { timeZone: tz });
+    setUserProfile((p) => (p ? { ...p, timeZone: tz } : p));
   };
 
   // Handle Logout
@@ -546,6 +567,14 @@ export const App: React.FC = () => {
     setActiveCallLesson(prepCall.lessonIndex);
     setActiveCallTextOnly(Boolean(opts?.micSkipped));
     setPrepCall(null);
+  };
+
+  // PG-09: the review wrote new weak-point lines to the profile; the next call's prompt should use them right away.
+  const applyWeakPointsUpdate = (update: { field: WeakPointField; text: string } | undefined) => {
+    if (!update || !userProfile) return;
+    const next = { ...userProfile, autoWeakPoints: { ...(userProfile.autoWeakPoints || {}), [update.field]: update.text } };
+    setUserProfile((p) => (p ? { ...p, autoWeakPoints: { ...(p.autoWeakPoints || {}), [update.field]: update.text } } : p));
+    setPlaceholders(placeholdersFromProfile(next));
   };
 
   const handleEndCall = async (
@@ -582,6 +611,7 @@ export const App: React.FC = () => {
         // Send tonight's new mistakes to the morning-lecture feed now. Before, this only
         // happened when the home screen was shown again, so closing the app on the review
         // screen left the 6:40 bot with yesterday's list.
+        applyWeakPointsUpdate(result.weakPointsUpdate);
         syncFeedNow(
           sessionUser.uid,
           isAfterFeedDeliveryCutoffKst() ? { autoRegenerate: false } : undefined
@@ -686,6 +716,7 @@ export const App: React.FC = () => {
           liveTranscript: session.liveTranscript,
           onProgress: (step) => setReviewProgressStep(step),
         });
+        applyWeakPointsUpdate(result.weakPointsUpdate);
         syncFeedNow(
           sessionUser.uid,
           isAfterFeedDeliveryCutoffKst() ? { autoRegenerate: false } : undefined
@@ -789,6 +820,8 @@ export const App: React.FC = () => {
         goalsSyncFailed={goalsSync === "failed"}
         onRetryGoalsSync={handleRetryGoalsSync}
         placeholders={placeholders}
+        timeZone={userProfile?.timeZone}
+        timeZoneReady={userProfile !== null}
         focus={pendingHomeFocus}
         onFocusHandled={() => setPendingHomeFocus(null)}
         onUpdateGoalProgress={handleUpdateGoalProgress}
@@ -902,6 +935,8 @@ export const App: React.FC = () => {
         onClose={() => setShowSettingsModal(false)}
         placeholders={placeholders}
         onSavePlaceholders={handleSavePlaceholders}
+        timeZone={userProfile?.timeZone}
+        onSaveTimeZone={handleSaveTimeZone}
         onResetProgressRequest={() => {
           setInitialProgressMode("reset");
           setShowInitialProgressModal(true);

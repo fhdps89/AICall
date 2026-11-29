@@ -32,6 +32,9 @@ import {
   shortCallNotice,
   shouldShowLessonAdvanced,
   sourceSttLabel,
+  hiddenExtraIndexes,
+  reportTarget,
+  visibleExtraMistakes,
 } from "../../services/review/reviewView";
 
 export interface ReviewModalProps {
@@ -70,6 +73,8 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   const [hiddenMistakes, setHiddenMistakes] = useState<Set<number>>(
     () => new Set<number>((review?.mistakes || []).flatMap((m: any, i: number) => (m?.hidden ? [i] : [])))
   );
+  // QZ-12: extras (「추가로 찾은 표현」) reported in this screen, by index in review.extraMistakes
+  const [hiddenExtras, setHiddenExtras] = useState<Set<number>>(() => hiddenExtraIndexes(review));
   const [reportedMessage, setReportedMessage] = useState<string | null>(null);
   const [showFullTranscript, setShowFullTranscript] = useState<boolean>(false);
   const [saveFailed, setSaveFailed] = useState<boolean>(review?.reviewSaved === false);
@@ -124,9 +129,10 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   };
 
   // B-4 Requirement 3: "이건 내가 한 말이 아니에요" button
-  const handleReportNotMyWord = async (idx: number, m: any) => {
+  const handleReportNotMyWord = async (idx: number, m: any, kind: "primary" | "extra" = "primary") => {
+    const setHidden = kind === "extra" ? setHiddenExtras : setHiddenMistakes;
     // 1. Hide from visible table
-    setHiddenMistakes((prev) => {
+    setHidden((prev) => {
       const next = new Set(prev);
       next.add(idx);
       return next;
@@ -148,7 +154,8 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
         console.warn("[ReviewModal] Failed to create qualityReport:", err);
       }
       try {
-        await hideReportedMistake(userId, sessionId, idx, m.myPhrase || "", m.id);
+        const target = reportTarget(kind, idx, m);
+        await hideReportedMistake(userId, sessionId, target.index, target.myPhrase, target.mistakeId);
       } catch (err) {
         removed = false;
         console.warn("[ReviewModal] Failed to remove reported mistake:", err);
@@ -157,7 +164,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
 
     if (!removed) {
       setReportedMessage(`"${m.myPhrase}" 항목을 복습 목록에서 빼지 못했어요. 잠시 뒤 다시 눌러 주세요.`);
-      setHiddenMistakes((prev) => {
+      setHidden((prev) => {
         const next = new Set(prev);
         next.delete(idx);
         return next;
@@ -500,6 +507,53 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* 추가로 찾은 표현 (QZ-12): found by the supplemental pass, also used in the quiz, so it can be reported too */}
+        {visibleExtraMistakes(review, hiddenExtras).length > 0 && (
+          <div className="space-y-3" data-testid="extra-mistakes">
+            <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+              <Sparkles size={16} className="text-amber-400" />
+              추가로 찾은 표현
+            </h3>
+            <p className="text-xs text-slate-400">
+              통화 전체를 한 번 더 살펴서 찾은 표현이에요. 퀴즈에도 나와요. 내가 말하지 않은 문장이면 빼 주세요.
+            </p>
+            <div className="space-y-3">
+              {visibleExtraMistakes(review, hiddenExtras).map(({ index, item }) => (
+                <div key={`extra-${index}`} className="bg-[#1C2433] border border-slate-800/80 rounded-2xl p-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                    <div className="p-3 rounded-xl bg-red-950/20 border border-red-900/30 flex flex-col justify-between">
+                      <div>
+                        <span className="text-xs font-semibold text-red-400 block mb-1.5">내가 한 말</span>
+                        <p className="text-red-200 font-mono text-xs md:text-sm leading-relaxed">"{item.myPhrase}"</p>
+                      </div>
+                      <div className="mt-3 pt-2 border-t border-red-900/20 flex justify-end">
+                        <button
+                          onClick={() => handleReportNotMyWord(index, item, "extra")}
+                          className="text-[11px] text-slate-400 hover:text-rose-300 flex items-center gap-1 px-2 py-1 rounded bg-slate-900/60 hover:bg-rose-950/40 border border-slate-800 hover:border-rose-900/50 transition cursor-pointer"
+                          title="내가 말하지 않은 문장이면 목록에서 숨기고, 품질 개선을 위해 기록해요"
+                        >
+                          <AlertTriangle size={12} className="text-amber-400" />
+                          <span>이건 내가 한 말이 아니에요</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-900/40">
+                      <span className="text-xs font-semibold text-emerald-400 block mb-1.5">원어민 자연스러운 표현</span>
+                      <p className="text-emerald-200 font-semibold text-xs md:text-sm leading-relaxed">"{item.naturalPhrase}"</p>
+                    </div>
+                  </div>
+                  {item.reason && (
+                    <div className="mt-3 pt-2.5 border-t border-slate-800/60 text-xs text-slate-300 leading-relaxed">
+                      <span className="font-bold text-amber-400 mr-1.5">[교정 이유]:</span>
+                      {item.reason}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Key Expressions (외울 표현 5개 - B-4 requirement 2, 3) */}
         {review?.keyExpressions && review.keyExpressions.length > 0 && (
