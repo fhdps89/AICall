@@ -4,7 +4,7 @@
 > **기준 기획**: [`docs/plan/implementation_plan_v4.md`](./docs/plan/implementation_plan_v4.md) Part B · 진행 가이드 [`docs/plan/ai-studio-build-guide.md`](./docs/plan/ai-studio-build-guide.md)
 > 아키텍처와 버전 기록: [`PROJECT_CONTEXT.md`](./PROJECT_CONTEXT.md) · 상세 변경 기록: [`docs/history/changelog.md`](./docs/history/changelog.md) · 최근 전체 코드 리뷰: [`docs/reviews/2026-11-full-code-review.md`](./docs/reviews/2026-11-full-code-review.md) · 안드로이드 실기기 QC 체크리스트: [`docs/qc/2026-11-android-qc-checklist.html`](./docs/qc/2026-11-android-qc-checklist.html)
 
-AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대로 기록**한 뒤, 아침 강의·퀴즈로 복습하고, 다음 통화에서 맞게 쓰면 졸업시키는 "실수 루프" 앱입니다. 지금은 1인 테스트판(웹)입니다.
+AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대로 기록**한 뒤, 아침 강의·퀴즈로 복습하고, 복습 단계를 올려 가며 졸업시키는 "실수 루프" 앱입니다. 지금은 1인 테스트판(웹)입니다.
 
 ## 지금 되는 것
 
@@ -17,7 +17,7 @@ AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대�
 | 1단계 | 10초 조각 녹음(IndexedDB 먼저 저장 → Storage 업로드, 통화 마지막 조각까지 포함), 1분 단위 임시 받아쓰기(기본 꺼짐, 설정에서 켜기), 끊긴 통화 복구 | `src/services/recording/` |
 | 1단계 | 통화 후 복기: 녹음을 1분 WAV로 합쳐 `gemini-3.5-transcribe` VERBATIM 받아쓰기 → `gemini-3.8-flash` 복기(`myPhrase`는 틀린 그대로). 받아쓰기에서 확인되지 않은 항목은 별도 표시만 하고 복습·퀴즈에 넣지 않으며, 복기 저장이 실패하면 상단 배너에서 다시 저장할 수 있음. "내가 한 말 아님" 신고 시 그 실수는 복습 목록에서 빠짐. 다시 복기해도 중복·진도 후퇴 없음. 복기 화면에서 이번 통화 성과(졸업·재복습·다음 수업 진행)도 함께 표시 | `src/services/review/reviewPipeline.ts`, `/api/review` |
 | 1단계 | Keep 실수 목록 붙여넣기 가져오기, 사용량·예상 비용(공식 단가 기준, Live는 실측 `usageMetadata` 토큰 우선·없으면 컨텍스트 재과금 추정, 받아쓰기는 실제 호출 분, 강의 TTS 오디오 토큰), 받아쓰기 품질 시험(개발자 메뉴) | `src/ui/keep/`, `src/ui/settings/UsagePanel.tsx`, `src/ui/sttBench/` |
-| 2단계 | 간격 반복(1→3→7→14일, 보류, 졸업)과 퀴즈(말하기/타이핑, `gemini-3.8-flash` 채점) | `src/services/firebase/db.ts`, `src/ui/quiz/` |
+| 2단계 | 간격 반복(1→3→7→14일, 보류, 졸업)과 퀴즈(말하기/타이핑, `gemini-3.8-flash` 채점). 퀴즈 통과·강의 청취·통화에서 맞게 쓰기는 한 단계씩 올리고 졸업은 14일 단계에서만, 퀴즈 오답은 1일차로 되돌림 | `src/services/firebase/db.ts`, `src/ui/quiz/` |
 | 2단계 | 아침 강의(대본 `gemini-3.8-flash`, 2인 음성 `gemini-3.8-flash-tts`, 답 전 3초 무음). 강의 음성은 조각의 첫 시도에만 Flex 등급(50% 단가)을 20초까지 시도하고, 실패하거나 느리면 30분 동안 일반 등급으로 돌린다(재시도·다시 만들기는 처음부터 일반 등급, `LECTURE_TTS_FLEX=off`로 끔). 한 조각이 600자를 넘으면 줄 경계에서 잘라 여러 번에 나눠 읽힌다(긴 본문 하나가 90초 제한을 넘겨 실패하던 문제). 조각 하나가 실패해도 끝난 조각은 버리지 않고(재시도 시간 90→150→210초, 작업 시간 안에서만) 실패한 조각만 다시 만들며, 끝난 조각은 암호화해 Firestore에도 저장해 서버가 재시작돼도 이어 만듭니다(`firestore.rules`의 `seg` 규칙을 Firebase 콘솔에서 게시해야 켜지며, 게시 전에는 로컬 캐시만 씁니다). 서버 재시작으로 멈추면 "다시 만들기" 안내. 아침 강의 대본은 하루 최대 2회(환경변수 `LECTURE_DAILY_GEN_CAP`)까지만 새로 만듭니다. 대본을 재사용하는 음성 다시 만들기는 이 횟수에 넣지 않고 하루 8회(`LECTURE_DAILY_REBUILD_CAP`)와 과금 호출 합계(상한×40회)로 따로 막으며, 시간 초과 같은 일시 실패는 30초 → 5분 → 30분 순서로 다시 시도합니다. 서버가 죽어 남은 잠금은 150초 안에 풀립니다. 그 뒤로는 백업 복원만 하며, 이유는 피드 `today/diag.json`의 `genSkipReason`에서 볼 수 있습니다. | `server/lecture.ts`, `server/lectureGenGuard.ts`, `src/ui/lecture/` |
 | 2단계 | 그록봇 피드: `/feed/{비밀키}/today` 주소로 오늘 강의 상태·음성 링크 제공 | `server/feed.ts`, `src/ui/settings/FeedSettingsPanel.tsx` |
 | 3단계 | 텍스트 코치: 일정·시험일 변경 제안 카드(승인 전에는 바뀌지 않음, 적용 전 형식 검사), 되돌리기(바꾼 항목만), 코치 메모 | `src/ui/coach/CoachModal.tsx`, `src/data/planValidation.ts`, `/api/coach/chat` |

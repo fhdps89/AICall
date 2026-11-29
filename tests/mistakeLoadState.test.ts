@@ -159,3 +159,40 @@ test("pickFeedSyncMode truth table keeps pending changed intent across mount loa
   assert.equal(pickFeedSyncMode("changed", false), "now");
   assert.equal(pickFeedSyncMode("changed", true), "now");
 });
+
+test("QZ-09: items failed today (lastFailedAt = today KST) go to the back, order otherwise unchanged", () => {
+  const today = "2026-11-29";
+  const all: MistakeData[] = [
+    makeMistake({ id: "def-failed", status: "deferred", stage: 14, lastFailedAt: today }),
+    makeMistake({ id: "def-ok", status: "deferred", stage: 14 }),
+    makeMistake({ id: "rev-failed", status: "reviewing", nextReviewAt: "2026-11-20", stage: 7, lastFailedAt: today }),
+    makeMistake({ id: "rev-old", status: "reviewing", nextReviewAt: "2026-11-21", stage: 1 }),
+    makeMistake({ id: "rev-yesterday-fail", status: "reviewing", nextReviewAt: "2026-11-22", stage: 1, lastFailedAt: "2026-11-28" }),
+  ];
+  assert.deepEqual(
+    selectDueMistakes(all, today).map((m) => m.id),
+    ["def-ok", "rev-old", "rev-yesterday-fail", "def-failed", "rev-failed"]
+  );
+  // Same list on another day: nothing counts as failed "today", the original order returns.
+  assert.deepEqual(
+    selectDueMistakes(all, "2026-11-30").map((m) => m.id),
+    ["def-failed", "def-ok", "rev-failed", "rev-old", "rev-yesterday-fail"]
+  );
+});
+
+test("QZ-09: failed-today items still count as due (only their position changes)", () => {
+  const today = "2026-11-29";
+  const view = reviewCardView(
+    {
+      status: "ready",
+      refreshing: false,
+      all: [makeMistake({ id: "a", nextReviewAt: "2026-11-28", lastFailedAt: today }), makeMistake({ id: "b", nextReviewAt: "2026-11-28" })],
+    },
+    today
+  );
+  assert.equal(view.kind, "counts");
+  if (view.kind === "counts") {
+    assert.equal(view.dueCount, 2);
+    assert.deepEqual(view.due.map((m) => m.id), ["b", "a"]);
+  }
+});

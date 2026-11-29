@@ -960,7 +960,7 @@ async function checkOpicDeadlineMockProposal(userId: string, currentGoals: GoalD
 
                             {isGraduated && m.graduatedReason && (
                               <span className="text-[10px] text-emerald-400 font-mono">
-                                ({m.graduatedReason === "call_used_correctly" ? "통화에서 맞게 발화하여 즉시 졸업" : "퀴즈 통과 졸업"})
+                                ({m.graduatedReason === "call_used_correctly" ? "통화에서 맞게 발화하여 졸업" : "퀴즈 통과 졸업"})
                               </span>
                             )}
                           </div>

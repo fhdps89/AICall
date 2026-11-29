@@ -24,6 +24,8 @@ export type ReviewCardView =
  * Select and sort today's due mistakes from the full list.
  * - `deferred` items come first (preserving order).
  * - `reviewing` items with targetDate <= today follow, sorted by date asc then stage desc.
+ * - Items the learner got wrong today (`lastFailedAt` is today, KST) go to the back, so the
+ *   same few failing items do not keep holding the first 10 quiz slots (QZ-09).
  */
 export function selectDueMistakes(all: MistakeData[], today: string): MistakeData[] {
   const deferredList: MistakeData[] = [];
@@ -47,7 +49,9 @@ export function selectDueMistakes(all: MistakeData[], today: string): MistakeDat
     return (b.stage || 1) - (a.stage || 1);
   });
 
-  return [...deferredList, ...reviewingDueList];
+  const ordered = [...deferredList, ...reviewingDueList];
+  const failedToday = (m: MistakeData) => m.lastFailedAt === today;
+  return [...ordered.filter((m) => !failedToday(m)), ...ordered.filter(failedToday)];
 }
 
 /** Derive the review card presentation state for the given KST date. */

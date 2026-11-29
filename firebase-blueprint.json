@@ -118,6 +118,7 @@
         "nextReviewDate": { "type": "string" },
         "status": { "type": "string", "enum": ["reviewing", "graduated", "deferred", "on_hold"] },
         "reopenCount": { "type": "number" },
+        "lastFailedAt": { "type": "string" },
         "graduatedAt": { "type": "string" },
         "graduatedReason": { "type": "string" }
       },

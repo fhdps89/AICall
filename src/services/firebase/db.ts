@@ -27,6 +27,7 @@ import {
 } from "../session/interruptedSession";
 import { kstDateStr } from "../usage/learningLog";
 import { selectDueMistakes } from "../mistakes/mistakeLoadState";
+import { applyMistakeOutcome, type MistakeEvent, type MistakeOutcome } from "../mistakes/mistakeTransition";
 
 export { isInterruptedSession };
 
@@ -335,7 +336,7 @@ export interface SessionReviewData {
   }>;
   usedCorrectly: string[];
   repeatedMistakes: string[];
-  usedCorrectlyItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string }>;
+  usedCorrectlyItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string; evidence?: string }>;
   repeatedItems?: Array<{ id: string; myPhrase: string; naturalPhrase: string }>;
   keepSyncText: string;
   generatedAt: string;
@@ -397,6 +398,7 @@ export interface MistakeData {
   nextReviewAt?: string; // YYYY-MM-DD
   nextReviewDate?: string; // backwards compatibility
   reopenCount?: number;
+  lastFailedAt?: string; // YYYY-MM-DD (KST) of the last wrong quiz answer
   graduatedAt?: string;
   graduatedReason?: string;
   reopenedAt?: string;
@@ -873,151 +875,92 @@ export async function getUserMistakes(userId: string): Promise<MistakeData[]> {
 }
 
 /**
- * B-5 Requirement 2: 아침 강의를 "들었다"는 신호로 단계 진행
- * reviewing이면 다음 stage로 올리고 nextReviewAt을 그에 맞게 갱신 (1→3→7→14일).
- * 14일에서 강의를 들었는데 퀴즈를 안 하면 status=deferred(보류).
+ * Read one mistake, run it through the single transition table (`applyMistakeOutcome`), and
+ * write the result. Quiz, lecture, and call review all use this so the rules live in one place.
+ * Throws when the document is missing or the write fails (callers decide how to surface that).
  */
-export async function advanceMistakeAfterLesson(
+export async function applyMistakeOutcomeToDoc(
   userId: string,
-  mistakeId: string
-): Promise<{ prevStage: number; nextStage: number; nextStatus: MistakeStatus; nextReviewAt: string }> {
+  mistakeId: string,
+  event: MistakeEvent
+): Promise<MistakeOutcome> {
   const mistakeRef = doc(db, "users", userId, "mistakes", mistakeId);
   const snap = await getDoc(mistakeRef);
   if (!snap.exists()) {
     throw new Error(`Mistake ${mistakeId} not found`);
   }
-  const data = snap.data() as MistakeData;
-  const currentStage = (data.stage || 1) as MistakeStage;
-  const currentStatus = data.status || "reviewing";
-
-  // If already graduated, leave as is
-  if (currentStatus === "graduated") {
-    return {
-      prevStage: currentStage,
-      nextStage: currentStage,
-      nextStatus: "graduated",
-      nextReviewAt: data.nextReviewAt || data.nextReviewDate || "",
-    };
+  const outcome = applyMistakeOutcome(snap.data() as MistakeData, event, getKSTToday());
+  if (outcome.changed) {
+    await updateDoc(mistakeRef, outcome.patch as Record<string, unknown>);
   }
+  return outcome;
+}
 
-  let nextStage: MistakeStage = currentStage;
-  let nextStatus: MistakeStatus = currentStatus;
-  let nextReviewAt: string;
-
-  if (currentStage === 1) {
-    nextStage = 3;
-    nextReviewAt = addKSTDays(3);
-    nextStatus = "reviewing";
-  } else if (currentStage === 3) {
-    nextStage = 7;
-    nextReviewAt = addKSTDays(7);
-    nextStatus = "reviewing";
-  } else if (currentStage === 7) {
-    nextStage = 14;
-    nextReviewAt = addKSTDays(14);
-    nextStatus = "reviewing";
-  } else {
-    // currentStage === 14: 14일에서 강의를 들었는데 퀴즈를 안 하면 status=deferred
-    nextStage = 14;
-    nextStatus = "deferred";
-    nextReviewAt = getKSTToday();
-  }
-
-  const now = new Date().toISOString();
-  await updateDoc(mistakeRef, {
-    stage: nextStage,
-    status: nextStatus,
-    nextReviewAt,
-    nextReviewDate: nextReviewAt,
-    lastLessonAdvanceAt: now,
-    updatedAt: now,
-  });
-
+/**
+ * B-5 Requirement 2: 아침 강의를 "들었다"는 신호로 단계 진행 (`lesson_complete`).
+ * reviewing이면 1→3→7→14일로 올리고, 14일에서는 status=deferred(보류).
+ */
+export async function advanceMistakeAfterLesson(
+  userId: string,
+  mistakeId: string
+): Promise<{ prevStage: number; nextStage: number; nextStatus: MistakeStatus; nextReviewAt: string }> {
+  const outcome = await applyMistakeOutcomeToDoc(userId, mistakeId, "lesson_complete");
   return {
-    prevStage: currentStage,
-    nextStage,
-    nextStatus,
-    nextReviewAt,
+    prevStage: outcome.prevStage,
+    nextStage: outcome.stage,
+    nextStatus: outcome.status,
+    nextReviewAt: outcome.nextReviewAt,
   };
 }
 
 /**
- * B-5 Requirement 4: 퀴즈 통과 훅 (B-6용)
- * 호출 시 status=graduated
+ * B-6 퀴즈 결과 반영: 통과는 한 단계 승급(14일 단계 통과 때만 졸업), 오답은 1일차·내일로 되돌림.
  */
-export async function graduateMistakeAfterQuiz(
+export async function recordQuizOutcome(
   userId: string,
-  mistakeId: string
-): Promise<void> {
-  const mistakeRef = doc(db, "users", userId, "mistakes", mistakeId);
-  const now = new Date().toISOString();
-  try {
-    await updateDoc(mistakeRef, {
-      status: "graduated",
-      graduatedAt: now,
-      graduatedReason: "quiz_passed",
-      updatedAt: now,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/mistakes/${mistakeId}`);
-  }
+  mistakeId: string,
+  passed: boolean
+): Promise<MistakeOutcome> {
+  return applyMistakeOutcomeToDoc(userId, mistakeId, passed ? "quiz_pass" : "quiz_fail");
 }
 
 /**
- * B-5 Requirement 3: 빠른 졸업 & 다시 복습 (복기 결과 반영)
- * - usedCorrectly[] 에 있는 id: status=graduated (퀴즈 없이 졸업)
- * - repeatedMistakes[] 에 있는 id: status=reviewing, stage=1일, nextReviewAt=내일 (다시 복습)
+ * B-5 Requirement 3: 복기 결과 반영
+ * - usedCorrectly[] (전사 근거가 확인된 id): `call_used_correctly`로 한 단계 승급, 14일 단계에서만 졸업
+ * - repeatedMistakes[] (또는 reviewing 풀과 중복 병합된 id): `call_repeated`로 1일차·내일부터 다시 복습
  */
 export async function applyCallMistakeUpdates(
   userId: string,
   usedCorrectlyIds: string[] = [],
   repeatedMistakesIds: string[] = []
-): Promise<{ graduatedCount: number; reopenedCount: number }> {
+): Promise<{ graduatedCount: number; reopenedCount: number; promotedCount: number }> {
   let graduatedCount = 0;
   let reopenedCount = 0;
-  const now = new Date().toISOString();
-  const tomorrow = getKSTTomorrow();
+  let promotedCount = 0;
 
-  // 1. usedCorrectly -> status=graduated
   for (const id of usedCorrectlyIds) {
     if (!id || typeof id !== "string") continue;
     try {
-      const mRef = doc(db, "users", userId, "mistakes", id);
-      await updateDoc(mRef, {
-        status: "graduated",
-        graduatedAt: now,
-        graduatedReason: "call_used_correctly",
-        updatedAt: now,
-      });
-      graduatedCount++;
+      const outcome = await applyMistakeOutcomeToDoc(userId, id, "call_used_correctly");
+      if (!outcome.changed) continue;
+      if (outcome.status === "graduated") graduatedCount++;
+      else promotedCount++;
     } catch (err) {
-      console.warn(`[db] Could not graduate mistake ${id}:`, err);
+      console.warn(`[db] Could not promote mistake ${id}:`, err);
     }
   }
 
-  // 2. repeatedMistakes -> status=reviewing, stage=1, nextReviewAt=내일
   for (const id of repeatedMistakesIds) {
     if (!id || typeof id !== "string") continue;
     try {
-      const mRef = doc(db, "users", userId, "mistakes", id);
-      const snap = await getDoc(mRef);
-      const prevReopen = snap.exists() ? ((snap.data().reopenCount as number) || 0) : 0;
-      await updateDoc(mRef, {
-        status: "reviewing",
-        stage: 1,
-        nextReviewAt: tomorrow,
-        nextReviewDate: tomorrow,
-        reopenCount: prevReopen + 1,
-        reopenedAt: now,
-        updatedAt: now,
-      });
-      reopenedCount++;
+      const outcome = await applyMistakeOutcomeToDoc(userId, id, "call_repeated");
+      if (outcome.changed) reopenedCount++;
     } catch (err) {
       console.warn(`[db] Could not reopen repeated mistake ${id}:`, err);
     }
   }
 
-  return { graduatedCount, reopenedCount };
+  return { graduatedCount, reopenedCount, promotedCount };
 }
 
 /**
