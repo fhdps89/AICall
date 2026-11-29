@@ -293,6 +293,78 @@ export function trimItemsToBudget(
   return kept;
 }
 
+/**
+ * Longest text sent to Gemini TTS in one call. One 1,395-char two-speaker body segment (about 140 s of audio)
+ * hit the 90-second step timeout three times on 2026-11-29, so longer segments are split before synthesis.
+ */
+export const TTS_SEGMENT_MAX_CHARS = 600;
+
+function splitLongLine(prefix: string, body: string, maxBody: number): string[] {
+  // Every character lands in exactly one match (sentence + its end marks + closing quotes, or a trailing remainder).
+  const sentences = body.match(/[^.!?。！？…]*[.!?。！？…]+["'”’)\]]*\s*|[^.!?。！？…]+/g) || [body];
+  const pieces: string[] = [];
+  let cur = '';
+  const push = () => {
+    const t = cur.trim();
+    if (t) pieces.push(prefix + t);
+    cur = '';
+  };
+  for (const raw of sentences) {
+    let sentence = raw.replace(/\s+/g, ' ');
+    while (sentence.trim().length > maxBody) {
+      let cut = sentence.lastIndexOf(' ', maxBody);
+      if (cut < maxBody / 2) cut = maxBody;
+      if (cur.trim()) push();
+      cur = sentence.slice(0, cut);
+      push();
+      sentence = sentence.slice(cut).trimStart();
+    }
+    if ((cur + sentence).trim().length > maxBody) push();
+    cur += sentence;
+  }
+  push();
+  return pieces;
+}
+
+/**
+ * Split a speech segment into chunks of at most `maxChars` for separate TTS calls.
+ * Cuts only at line boundaries (every line keeps its Coach:/Partner: prefix); a single over-long line is cut at
+ * sentence ends, then at spaces. Text within the limit is returned unchanged as one chunk.
+ */
+export function splitSpeechText(text: string, maxChars = TTS_SEGMENT_MAX_CHARS): string[] {
+  // Room for a speaker prefix ("Partner: ") plus some text; a smaller limit could not be honoured.
+  maxChars = Math.max(maxChars, 40);
+  if (text.length <= maxChars) return [text];
+  const lines: string[] = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.length <= maxChars) {
+      lines.push(line);
+      continue;
+    }
+    const m = /^((?:Coach|Partner)\s*:\s*)([\s\S]*)$/.exec(line);
+    const prefix = m ? m[1] : '';
+    const body = m ? m[2] : line;
+    lines.push(...splitLongLine(prefix, body, Math.max(1, maxChars - prefix.length)));
+  }
+  const chunks: string[] = [];
+  let cur: string[] = [];
+  let curLen = 0;
+  for (const line of lines) {
+    const add = line.length + (cur.length ? 1 : 0);
+    if (cur.length && curLen + add > maxChars) {
+      chunks.push(cur.join('\n'));
+      cur = [];
+      curLen = 0;
+    }
+    curLen += line.length + (cur.length ? 1 : 0);
+    cur.push(line);
+  }
+  if (cur.length) chunks.push(cur.join('\n'));
+  return chunks.length ? chunks : [text];
+}
+
 export function buildLectureSpeechPlan(
   title: string,
   items: LectureScriptItem[],
