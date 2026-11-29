@@ -59,6 +59,9 @@ import {
   acquireGenSlotSync,
   peekGenGate,
   readGenDiag,
+  genFailStreak,
+  GEN_LEASE_BEAT_MS,
+  GEN_LEASE_SKIP_RECHECK_MS,
   type GenDiag,
   type GenRemote,
   type GenSkip,
@@ -118,6 +121,19 @@ function userDirNoMkdir(uid: string): string {
   return path.join(LECTURE_DIR, safe);
 }
 
+/**
+ * When the feed may try again after the gate said no. A foreign lease is re-checked soon (its holder may
+ * finish or die long before the lease TTL); daily caps and cooldowns wait for their real end.
+ */
+function skipRetryAfter(skip: GenSkip, nowMs: number): string | undefined {
+  if (skip.reason === 'lease') {
+    const recheck = nowMs + GEN_LEASE_SKIP_RECHECK_MS;
+    const until = skip.until ? Date.parse(skip.until) : NaN;
+    return new Date(Number.isFinite(until) ? Math.min(until, recheck) : recheck).toISOString();
+  }
+  return skip.until ?? undefined;
+}
+
 export function lectureGenDiag(uid: string, date: string, now = Date.now()): GenDiag {
   safeDate(date);
   return readGenDiag(userDirNoMkdir(uid), date, now);
@@ -127,7 +143,7 @@ export function peekLectureGenGate(
   uid: string,
   date: string,
   now = Date.now(),
-  opts: { ignoreCooldown?: boolean } = {}
+  opts: { ignoreCooldown?: boolean; kind?: 'job' | 'rebuild' } = {}
 ): GenSkip | null {
   safeDate(date);
   return peekGenGate(userDirNoMkdir(uid), date, now, opts);
@@ -587,6 +603,8 @@ export interface StartLectureAudioRebuildOpts {
   ignoreCooldown?: boolean;
   clearAudioBackupPointers?: boolean;
   genRemote?: GenRemote | null;
+  /** Lease heartbeat interval (tests). Default GEN_LEASE_BEAT_MS. */
+  leaseBeatMs?: number;
   segStore?: LectureSegStore | null;
   /** Test hook: shorten the audio rebuild cap. */
   rebuildTimeoutMs?: number;
@@ -787,14 +805,17 @@ export function startLectureAudioRebuild(
   }
 
   const dir = userDirNoMkdir(uid);
-  const blocked = peekGenGate(dir, date, nowMs, { ignoreCooldown: Boolean(opts.ignoreCooldown) });
+  const blocked = peekGenGate(dir, date, nowMs, {
+    ignoreCooldown: Boolean(opts.ignoreCooldown),
+    kind: 'rebuild',
+  });
   if (blocked) {
     return existing
       ? {
           ...existing,
           audioStatus: 'missing',
           error: LECTURE_GEN_SKIPPED,
-          audioRetryAfter: blocked.until ?? existing.audioRetryAfter,
+          audioRetryAfter: skipRetryAfter(blocked, nowMs) ?? existing.audioRetryAfter,
         }
       : {
           uid,
@@ -806,7 +827,7 @@ export function startLectureAudioRebuild(
           audioStatus: 'missing',
           error: LECTURE_GEN_SKIPPED,
           audioRetryAfter:
-            blocked.until ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString(),
+            skipRetryAfter(blocked, nowMs) ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString(),
           createdAt: new Date(nowMs).toISOString(),
           updatedAt: new Date(nowMs).toISOString(),
         };
@@ -951,6 +972,13 @@ export function startLectureAudioRebuild(
   ctx.useFlex = false;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
+  const stopBeat = startLeaseHeartbeat(
+    () => slot,
+    () => {
+      if (isCurrentJob(key, epoch)) abortCurrentJob(key);
+    },
+    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS
+  );
   const work = !opts.genRemote
     ? (() => {
         const r = acquireGenSlotSync(dir, date, {
@@ -1019,7 +1047,7 @@ export function startLectureAudioRebuild(
           state.audioStatus = 'missing';
           state.error = LECTURE_GEN_SKIPPED;
           state.audioRetryAfter =
-            err.skip.until ?? new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
+            skipRetryAfter(err.skip, Date.now()) ?? new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
           delete state.audioRebuildStartedAt;
           delete state.audioProgress;
           ctx.write(state);
@@ -1034,12 +1062,16 @@ export function startLectureAudioRebuild(
           origin: 'local',
         });
         console.error('[Lecture] audio rebuild failed:', formatAudioFailureLog(classified, err));
+        const cooldownMs = cooldownMsFor(classified.code, {
+          failStreak: genFailStreak(dir, date) + 1,
+          retryDelaySec: classified.retryDelaySec,
+        });
         try { ac.abort(); } catch { /* ignore */ }
         state.audioStatus = 'missing';
         state.error = timedOut ? LECTURE_AUDIO_REBUILD_TIMED_OUT : 'GENERATION_FAILED';
         state.audioRebuildFailedAt = failedAtIso;
         state.audioError = classified;
-        state.audioRetryAfter = new Date(failedNowMs + cooldownMsFor(classified.code)).toISOString();
+        state.audioRetryAfter = new Date(failedNowMs + cooldownMs).toISOString();
         ctx.write(state);
         if (isCurrentJob(key, epoch)) {
           running.delete(key);
@@ -1058,14 +1090,15 @@ export function startLectureAudioRebuild(
             onFailPromise = Promise.resolve();
           }
           void onFailPromise.finally(() =>
-            slot?.release({ success: false, code: classified.code, now: failedNowMs })
+            slot?.release({ success: false, code: classified.code, now: failedNowMs, cooldownMs })
           );
         } else {
-          await slot?.release({ success: false, code: classified.code, now: failedNowMs });
+          await slot?.release({ success: false, code: classified.code, now: failedNowMs, cooldownMs });
         }
       }
     )
     .finally(async () => {
+      stopBeat();
       if (isCurrentJob(key, epoch)) {
         running.delete(key);
         rebuildDone.delete(key);
@@ -1102,6 +1135,34 @@ function bumpJobEpoch(key: string): number {
   const n = (jobEpoch.get(key) || 0) + 1;
   jobEpoch.set(key, n);
   return n;
+}
+
+/**
+ * Renews the generation lease while a job runs so other servers can tell a live holder from a dead
+ * one. If another holder took the lease over, `onLost` fences this job (it stops and writes nothing).
+ */
+function startLeaseHeartbeat(
+  getSlot: () => GenSlot | undefined,
+  onLost: () => void,
+  intervalMs: number
+): () => void {
+  let busy = false;
+  const timer = setInterval(() => {
+    const sl = getSlot();
+    if (!sl || busy) return;
+    busy = true;
+    void sl
+      .renew()
+      .then((ok) => {
+        if (!ok) onLost();
+      })
+      .catch(() => {})
+      .finally(() => {
+        busy = false;
+      });
+  }, Math.max(10, intervalMs));
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 function abortCurrentJob(key: string): void {
@@ -1164,6 +1225,8 @@ export interface StartLectureJobOpts {
   force?: boolean;
   ignoreCooldown?: boolean;
   genRemote?: GenRemote | null;
+  /** Lease heartbeat interval (tests). Default GEN_LEASE_BEAT_MS. */
+  leaseBeatMs?: number;
   segStore?: LectureSegStore | null;
   now?: number;
   /** Test hook: shorten the whole-job cap. */
@@ -1260,12 +1323,24 @@ export function startLectureJob(
   }
 
   const dir = userDirNoMkdir(uid);
-  const blocked = peekGenGate(dir, date, nowMs, { ignoreCooldown: Boolean(opts.ignoreCooldown) });
+  // A failed lecture whose saved script still covers the inputs is retried as an audio rebuild
+  // (no new script, so it must be gated as a rebuild, not as a new generation).
+  const delegatesToRebuild =
+    !opts.force &&
+    !opts.runJobFn &&
+    existing?.status === 'failed' &&
+    Array.isArray(existing.script) &&
+    existing.script.length > 0 &&
+    scriptCoversInputs(existing, newList);
+  const blocked = peekGenGate(dir, date, nowMs, {
+    ignoreCooldown: Boolean(opts.ignoreCooldown),
+    kind: delegatesToRebuild ? 'rebuild' : 'job',
+  });
   if (blocked) {
     const engine = process.env.LECTURE_TTS_ENGINE === 'elevenlabs' ? 'elevenlabs' : 'gemini';
     const nowIso = new Date(nowMs).toISOString();
     const retryAfter =
-      blocked.until ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
+      skipRetryAfter(blocked, nowMs) ?? new Date(nowMs + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
     if (existing) {
       return {
         ...existing,
@@ -1293,20 +1368,14 @@ export function startLectureJob(
     abortCurrentJob(key);
   }
 
-  if (
-    !opts.force &&
-    !opts.runJobFn &&
-    existing?.status === 'failed' &&
-    Array.isArray(existing.script) &&
-    existing.script.length > 0 &&
-    scriptCoversInputs(existing, newList)
-  ) {
+  if (delegatesToRebuild) {
     return startLectureAudioRebuild(ai, uid, date, undefined, {
       synthesizeFn: opts.synthesizeFn,
       encodeFn: opts.encodeFn,
       onReady: opts.onReady,
       onFailed: opts.onFailed,
       genRemote: opts.genRemote,
+      leaseBeatMs: opts.leaseBeatMs,
       segStore: opts.segStore,
       ignoreCooldown: opts.ignoreCooldown,
       now: opts.now,
@@ -1351,6 +1420,13 @@ export function startLectureJob(
   ctx.useFlex = true;
   let slot: GenSlot | undefined;
   let releaseScheduled = false;
+  const stopBeat = startLeaseHeartbeat(
+    () => slot,
+    () => {
+      if (isCurrentJob(key, epoch)) abortCurrentJob(key);
+    },
+    opts.leaseBeatMs ?? GEN_LEASE_BEAT_MS
+  );
   const work = !opts.genRemote
     ? (() => {
         const r = acquireGenSlotSync(dir, date, {
@@ -1418,7 +1494,7 @@ export function startLectureJob(
             ctx.write(snapshot);
           } else {
             const skipUntil =
-              err.skip.until ??
+              skipRetryAfter(err.skip, Date.now()) ??
               new Date(Date.now() + LECTURE_AUDIO_RETRY_COOLDOWN_MS).toISOString();
             ctx.write({
               ...(snapshot ?? state),
@@ -1439,6 +1515,10 @@ export function startLectureJob(
           origin: 'local',
         });
         console.error('[Lecture] job failed:', formatAudioFailureLog(classified, err));
+        const cooldownMs = cooldownMsFor(classified.code, {
+          failStreak: genFailStreak(dir, date) + 1,
+          retryDelaySec: classified.retryDelaySec,
+        });
         running.delete(key);
         try { ac.abort(); } catch { /* ignore */ }
         if (jobAbort.get(key) === ac) jobAbort.delete(key);
@@ -1446,7 +1526,7 @@ export function startLectureJob(
         // Shown in the app and on the public feed page: a code only, details stay in the log.
         state.error = timedOut ? 'TIMED_OUT' : 'GENERATION_FAILED';
         state.audioError = classified;
-        state.audioRetryAfter = new Date(failedNowMs + cooldownMsFor(classified.code)).toISOString();
+        state.audioRetryAfter = new Date(failedNowMs + cooldownMs).toISOString();
         writeLectureState(state);
         releaseScheduled = true;
         if (opts.onFailed) {
@@ -1460,10 +1540,10 @@ export function startLectureJob(
             onFailPromise = Promise.resolve();
           }
           void onFailPromise.finally(() =>
-            slot?.release({ success: false, code: classified.code, now: failedNowMs })
+            slot?.release({ success: false, code: classified.code, now: failedNowMs, cooldownMs })
           );
         } else {
-          await slot?.release({ success: false, code: classified.code, now: failedNowMs });
+          await slot?.release({ success: false, code: classified.code, now: failedNowMs, cooldownMs });
         }
         if (timedOut && currentFn()) {
           abortCurrentJob(key);
@@ -1471,6 +1551,7 @@ export function startLectureJob(
       }
     )
     .finally(async () => {
+      stopBeat();
       if (isCurrentJob(key, epoch)) {
         running.delete(key);
         if (jobAbort.get(key) === ac) jobAbort.delete(key);

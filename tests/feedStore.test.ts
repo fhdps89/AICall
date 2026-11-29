@@ -20,6 +20,7 @@ import {
   decryptLectureBackup,
   acquireLectureGenLease,
   releaseLectureGenLease,
+  renewLectureGenLease,
   createFeedGenRemote,
 } from '../server/feedStore.ts';
 import type { LectureState } from '../server/lecture.ts';
@@ -477,7 +478,52 @@ test('gen lease: concurrent acquire of two owners lets one succeed and preserves
     const dec = decryptLectureBackup(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue) as any;
     assert.equal(dec.title, '기존 준비된 강의');
     assert.equal(dec.script.length, 1);
-    assert.equal(dec.genControl.genCount, 1);
+    // A rebuild reuses the saved script: it takes the lease and counts as a rebuild, not a new generation.
+    assert.equal(dec.genControl.genCount ?? 0, 0);
+    assert.equal(dec.genControl.rebuildCount, 1);
+  } finally {
+    (globalThis as any).fetch = realFetch;
+  }
+});
+
+test('gen lease renew: refreshes beatAt on our lease, reports lost for another token, never re-creates a missing lease', async () => {
+  const realFetch = globalThis.fetch;
+  const { docs, fetchFn } = fakeCasFirestore();
+  (globalThis as any).fetch = fetchFn;
+  try {
+    const secret = 'r'.repeat(48);
+    const date = '2026-11-25';
+    const t0 = Date.parse('2026-11-25T01:00:00.000Z');
+    const readGc = () => {
+      const doc = Object.values(docs)[0];
+      return (decryptLectureBackup(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue) as any).genControl;
+    };
+    const rq = (token: string, now: number) => ({ owner: 'owner-1', token, kind: 'job' as const, until: new Date(t0 + 60_000).toISOString(), now });
+
+    // no doc yet: nothing to renew, nothing written
+    assert.equal(await renewLectureGenLease(secret, date, rq('tok-1', t0)), 'ok');
+    assert.equal(Object.keys(docs).length, 0);
+
+    await acquireLectureGenLease(secret, date, {
+      owner: 'owner-1', token: 'tok-1', kind: 'job', ttlMs: 60_000, cap: 2, now: t0, ignoreCooldown: false,
+    });
+    assert.equal(readGc().lease.beatAt, new Date(t0).toISOString());
+    assert.equal(await renewLectureGenLease(secret, date, rq('tok-1', t0 + 30_000)), 'ok');
+    assert.equal(readGc().lease.beatAt, new Date(t0 + 30_000).toISOString());
+    assert.equal(readGc().lease.until, new Date(t0 + 60_000).toISOString(), 'TTL is not extended');
+
+    // another token holds the lease: fenced
+    assert.equal(await renewLectureGenLease(secret, date, rq('tok-other', t0 + 40_000)), 'lost');
+    assert.equal(readGc().lease.token, 'tok-1');
+
+    // released lease is not brought back by a late heartbeat
+    await releaseLectureGenLease(secret, date, { token: 'tok-1', refund: false, success: true });
+    assert.equal(readGc().lease, undefined);
+    assert.equal(await renewLectureGenLease(secret, date, rq('tok-1', t0 + 50_000)), 'ok');
+    assert.equal(readGc().lease, undefined);
+    // …but a slot that holds the remote lease learns the day was finished by someone else
+    assert.equal(await renewLectureGenLease(secret, date, { ...rq('tok-1', t0 + 60_000), expectLease: true }), 'lost');
+    assert.equal(readGc().lease, undefined);
   } finally {
     (globalThis as any).fetch = realFetch;
   }
@@ -537,7 +583,8 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
       ignoreCooldown: false,
     });
 
-    // Release with wrong token -> lease remains, refund and cooldown apply
+    // Release with wrong token (fenced) -> lease remains and the refund applies, but the stale
+    // holder's cooldown must not poison the live holder's state
     const cdIso = new Date(t0 + 1800_000).toISOString();
     await releaseLectureGenLease(secret, date, {
       token: 'tok-wrong',
@@ -550,7 +597,7 @@ test('gen lease release keeps lease on token mismatch, takes over expired foreig
     const dec = decryptLectureBackup(secret, doc.fields.iv.stringValue, doc.fields.data.stringValue) as any;
     assert.equal(dec.genControl.genCount, 0);
     assert.equal(dec.genControl.lease.token, 'tok-1');
-    assert.equal(dec.genControl.cooldownUntil, cdIso);
+    assert.equal(dec.genControl.cooldownUntil, undefined);
 
     // Expired foreign lease (now = t0 + 120s > t0 + 60s) can be taken over (with ignoreCooldown)
     const takeover = await acquireLectureGenLease(secret, date, {

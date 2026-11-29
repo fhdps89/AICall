@@ -1,8 +1,13 @@
 /**
  * Single gate for morning lecture generation cost controls:
- * - Per-date lease lock (in-process + remote Firestore CAS)
- * - Daily generation cap (default 2, refund when billable Gemini calls === 0)
- * - Immediate cooldown on non-retryable errors (429/AUTH/etc.)
+ * - Per-date lease lock (in-process + remote Firestore CAS) with a heartbeat: a lease whose holder
+ *   stopped renewing (dead/redeployed server) is taken over after GEN_LEASE_STALE_MS instead of
+ *   blocking the day for the whole TTL (2026-11-27 incident).
+ * - Daily cap on SCRIPT generations (kind 'job', default 2, refund when billable Gemini calls === 0).
+ *   Audio rebuilds (kind 'rebuild') reuse the saved script and are bounded separately
+ *   (LECTURE_DAILY_REBUILD_CAP_DEFAULT) so a transient TTS timeout cannot consume the day (2026-11-26).
+ * - Daily billable-call budget (callCount) as the cost backstop across both kinds.
+ * - Cooldown on non-retryable errors (AUTH/QUOTA_DAILY/etc.; per-minute 429 is short).
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -16,6 +21,15 @@ import {
 
 export const LECTURE_DAILY_GEN_CAP_DEFAULT = 2;
 export const GEN_LEASE_MARGIN_MS = 60_000;
+/** Audio rebuilds per day (they reuse the saved script; bounded so a crash loop cannot run forever). */
+export const LECTURE_DAILY_REBUILD_CAP_DEFAULT = 8;
+/** Billable Gemini calls allowed per day = cap × this (a normal 6-minute lecture is ≈14–30 calls). */
+export const LECTURE_DAILY_CALLS_PER_GEN = 40;
+/** The holder renews `beatAt` every GEN_LEASE_BEAT_MS; a lease unrenewed for GEN_LEASE_STALE_MS is dead. */
+export const GEN_LEASE_BEAT_MS = 60_000;
+export const GEN_LEASE_STALE_MS = 150_000;
+/** A remembered "foreign lease" skip is re-checked against the real lease after this long. */
+export const GEN_LEASE_SKIP_RECHECK_MS = 30_000;
 export const LECTURE_GEN_INSTANCE_ID = crypto.randomUUID();
 
 export type GenKind = 'job' | 'rebuild';
@@ -26,10 +40,19 @@ export interface GenLease {
   token: string;
   kind: GenKind;
   until: string;
+  /** Last heartbeat (ISO). Absent on leases written by older servers: only `until` applies then. */
+  beatAt?: string;
 }
 
 export interface GenControl {
+  /** Script generations today (kind 'job'). */
   genCount: number;
+  /** Audio rebuilds started today. */
+  rebuildCount?: number;
+  /** Billable Gemini calls recorded at release today. */
+  callCount?: number;
+  /** Consecutive failed attempts since the last success (drives the retry ladder). */
+  failStreak?: number;
   lease?: GenLease;
   cooldownUntil?: string;
   cooldownCode?: AudioErrorCode;
@@ -49,10 +72,32 @@ export interface GenAcquireReq {
   cap: number;
   now: number;
   ignoreCooldown: boolean;
+  rebuildCap?: number;
+  callBudget?: number;
+}
+
+export interface GenRenewReq {
+  owner: string;
+  token: string;
+  kind: GenKind;
+  until: string;
+  now: number;
+  /** The slot holds a remote lease it acquired: its absence means someone else finished the day (lost). */
+  expectLease?: boolean;
 }
 
 export interface GenReleaseReq {
   token: string;
+  /** Kind of the slot being released (default 'job'): decides which counter a refund returns to. */
+  kind?: GenKind;
+  /** Billable Gemini calls made by the slot, added to callCount. */
+  calls?: number;
+  /** A classified failure: counts toward failStreak. */
+  failed?: boolean;
+  /** The slot learned (via heartbeat) that another holder took over: only refund/calls apply. */
+  fenced?: boolean;
+  /** The slot holds a remote lease it acquired: that lease being gone means another holder finished the day. */
+  expectLease?: boolean;
   refund: boolean;
   cooldownUntil?: string;
   cooldownCode?: AudioErrorCode;
@@ -69,17 +114,29 @@ export interface GenRemote {
     | { ok: 'unavailable' }
   >;
   release(date: string, rel: GenReleaseReq): Promise<void>;
+  /** Heartbeat. 'lost' = another live holder owns the lease now (fence this job). Optional for old fakes. */
+  renew?(date: string, req: GenRenewReq): Promise<'ok' | 'lost' | 'unavailable'>;
 }
 
 export interface GenSlot {
   token: string;
   billable: { calls: number };
-  release(o: { success: boolean; code?: AudioErrorCode; now?: number }): Promise<void>;
+  /** Heartbeat; false when another holder took the lease over (the job must stop). */
+  renew(now?: number): Promise<boolean>;
+  release(o: {
+    success: boolean;
+    code?: AudioErrorCode;
+    now?: number;
+    /** Overrides the default cooldown for a non-retryable code (e.g. short per-minute 429). */
+    cooldownMs?: number;
+  }): Promise<void>;
 }
 
 export interface GenDiag {
   dailyGenCount: number;
   dailyGenCap: number;
+  dailyRebuildCount?: number;
+  dailyCallCount?: number;
   genSkipReason: GenSkipReason | null;
   genSkipAt: string | null;
   genBlockedUntil: string | null;
@@ -101,6 +158,10 @@ function validIso(v: unknown): string | undefined {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
+function boundedCount(v: unknown, max: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(max, Math.trunc(v))) : 0;
+}
+
 function nextMidnightKstIso(now: number): string {
   const kstMs = now + 9 * 3_600_000;
   const nextKstMidnightMs = (Math.floor(kstMs / 86_400_000) + 1) * 86_400_000;
@@ -116,6 +177,24 @@ export function lectureDailyGenCap(env: NodeJS.ProcessEnv = process.env): number
   return Number.isInteger(n) && n >= 1 && n <= 10 ? n : LECTURE_DAILY_GEN_CAP_DEFAULT;
 }
 
+export function lectureDailyRebuildCap(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env?.LECTURE_DAILY_REBUILD_CAP;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return LECTURE_DAILY_REBUILD_CAP_DEFAULT;
+  const n = Number(raw.trim());
+  return n >= 1 && n <= 50 ? n : LECTURE_DAILY_REBUILD_CAP_DEFAULT;
+}
+
+/** A lease blocks others only while it is unexpired AND its holder is still heartbeating. */
+export function isGenLeaseLive(lease: GenLease, now: number): boolean {
+  const untilMs = Date.parse(lease.until);
+  if (!Number.isFinite(untilMs) || untilMs <= now) return false;
+  if (lease.beatAt) {
+    const beatMs = Date.parse(lease.beatAt);
+    if (Number.isFinite(beatMs) && now - beatMs > GEN_LEASE_STALE_MS) return false;
+  }
+  return true;
+}
+
 export function sanitizeGenControl(raw: unknown): GenControl {
   if (!raw || typeof raw !== 'object') return { genCount: 0 };
   const r = raw as Record<string, unknown>;
@@ -123,6 +202,9 @@ export function sanitizeGenControl(raw: unknown): GenControl {
     typeof r.genCount === 'number' && Number.isFinite(r.genCount)
       ? Math.max(0, Math.min(100, Math.trunc(r.genCount)))
       : 0;
+  const rebuildCount = boundedCount(r.rebuildCount, 100);
+  const callCount = boundedCount(r.callCount, 100_000);
+  const failStreak = boundedCount(r.failStreak, 50);
 
   let lease: GenLease | undefined;
   if (r.lease && typeof r.lease === 'object') {
@@ -131,8 +213,9 @@ export function sanitizeGenControl(raw: unknown): GenControl {
     const token = typeof l.token === 'string' && SAFE_ID_RE.test(l.token) ? l.token : undefined;
     const kind: GenKind | undefined = l.kind === 'job' || l.kind === 'rebuild' ? l.kind : undefined;
     const until = validIso(l.until);
+    const beatAt = validIso(l.beatAt);
     if (owner && token && kind && until) {
-      lease = { owner, token, kind, until };
+      lease = { owner, token, kind, until, ...(beatAt ? { beatAt } : {}) };
     }
   }
 
@@ -144,6 +227,9 @@ export function sanitizeGenControl(raw: unknown): GenControl {
 
   return {
     genCount,
+    ...(rebuildCount ? { rebuildCount } : {}),
+    ...(callCount ? { callCount } : {}),
+    ...(failStreak ? { failStreak } : {}),
     ...(lease ? { lease } : {}),
     ...(cooldownUntil ? { cooldownUntil } : {}),
     ...(cooldownUntil && cooldownCode ? { cooldownCode } : {}),
@@ -156,18 +242,15 @@ export function decideGenAcquire(
 ): { ok: true; next: GenControl } | { ok: false; skip: GenSkip } {
   const at = new Date(req.now).toISOString();
 
-  if (gc.lease && gc.lease.owner !== req.owner) {
-    const leaseUntilMs = Date.parse(gc.lease.until);
-    if (Number.isFinite(leaseUntilMs) && leaseUntilMs > req.now) {
-      return {
-        ok: false,
-        skip: {
-          reason: 'lease',
-          at,
-          until: new Date(leaseUntilMs).toISOString(),
-        },
-      };
-    }
+  if (gc.lease && gc.lease.owner !== req.owner && isGenLeaseLive(gc.lease, req.now)) {
+    return {
+      ok: false,
+      skip: {
+        reason: 'lease',
+        at,
+        until: new Date(Date.parse(gc.lease.until)).toISOString(),
+      },
+    };
   }
 
   if (!req.ignoreCooldown && gc.cooldownUntil) {
@@ -184,47 +267,99 @@ export function decideGenAcquire(
     }
   }
 
-  if (gc.genCount >= req.cap) {
-    return {
-      ok: false,
-      skip: {
-        reason: 'daily_cap',
-        at,
-        until: nextMidnightKstIso(req.now),
-      },
-    };
+  const capSkip: GenSkip = {
+    reason: 'daily_cap',
+    at,
+    until: nextMidnightKstIso(req.now),
+  };
+  const callBudget = req.callBudget ?? req.cap * LECTURE_DAILY_CALLS_PER_GEN;
+  if ((gc.callCount ?? 0) >= callBudget) return { ok: false, skip: capSkip };
+  if (req.kind === 'rebuild') {
+    if ((gc.rebuildCount ?? 0) >= (req.rebuildCap ?? LECTURE_DAILY_REBUILD_CAP_DEFAULT)) {
+      return { ok: false, skip: capSkip };
+    }
+  } else if (gc.genCount >= req.cap) {
+    return { ok: false, skip: capSkip };
   }
 
   const next: GenControl = {
     ...gc,
-    genCount: gc.genCount + 1,
+    ...(req.kind === 'rebuild'
+      ? { rebuildCount: (gc.rebuildCount ?? 0) + 1 }
+      : { genCount: gc.genCount + 1 }),
     lease: {
       owner: req.owner,
       token: req.token,
       kind: req.kind,
       until: new Date(req.now + req.ttlMs).toISOString(),
+      beatAt: at,
     },
   };
   return { ok: true, next };
 }
 
+/**
+ * Heartbeat: refresh our own lease's `beatAt`. Another token on the lease means someone took it over
+ * (fenced → `ok: false`). No lease at all (released already, or never written because the store was
+ * unreachable at acquire) is never re-created: that would resurrect a released lease as a zombie.
+ */
+export function applyGenRenew(
+  gc: GenControl,
+  req: GenRenewReq
+): { ok: true; next: GenControl; write: boolean } | { ok: false } {
+  if (!gc.lease) return req.expectLease ? { ok: false } : { ok: true, next: gc, write: false };
+  if (gc.lease.token !== req.token) return { ok: false };
+  return {
+    ok: true,
+    write: true,
+    next: { ...gc, lease: { ...gc.lease, beatAt: new Date(req.now).toISOString() } },
+  };
+}
+
 export function applyGenRelease(gc: GenControl, rel: GenReleaseReq): GenControl {
   const next: GenControl = { ...gc };
+  const calls = Math.max(0, Math.trunc(rel.calls ?? 0));
+  if (calls > 0) next.callCount = Math.min(100_000, (next.callCount ?? 0) + calls);
   if (rel.refund) {
-    next.genCount = Math.max(0, next.genCount - 1);
+    if (rel.kind === 'rebuild') {
+      const rc = Math.max(0, (next.rebuildCount ?? 0) - 1);
+      if (rc) next.rebuildCount = rc;
+      else delete next.rebuildCount;
+    } else {
+      next.genCount = Math.max(0, next.genCount - 1);
+    }
   }
+  // Fenced: another holder owns the lease now. The refund (our own unused acquisition) and the
+  // billed calls above are ours, but our outcome (cooldown, streak, lease) must not overwrite the
+  // live holder's state.
+  if (rel.fenced || (rel.expectLease && !next.lease) || (next.lease && next.lease.token !== rel.token)) return next;
   if (rel.success) {
     delete next.cooldownUntil;
     delete next.cooldownCode;
-  } else if (rel.cooldownUntil) {
-    next.cooldownUntil = rel.cooldownUntil;
-    if (rel.cooldownCode) next.cooldownCode = rel.cooldownCode;
-    else delete next.cooldownCode;
+    delete next.failStreak;
+  } else {
+    if (rel.failed) next.failStreak = Math.min(50, (next.failStreak ?? 0) + 1);
+    if (rel.cooldownUntil) {
+      next.cooldownUntil = rel.cooldownUntil;
+      if (rel.cooldownCode) next.cooldownCode = rel.cooldownCode;
+      else delete next.cooldownCode;
+    }
   }
   if (next.lease?.token === rel.token) {
     delete next.lease;
   }
   return next;
+}
+
+/** Counters only grow within a day, so the larger of local and remote is the truth. */
+function mergeCounters(a: GenControl, b: GenControl): Pick<GenControl, 'genCount' | 'rebuildCount' | 'callCount'> {
+  const rebuildCount = Math.max(a.rebuildCount ?? 0, b.rebuildCount ?? 0);
+  const callCount = Math.max(a.callCount ?? 0, b.callCount ?? 0);
+  return {
+    genCount: Math.max(a.genCount, b.genCount),
+    ...(rebuildCount ? { rebuildCount } : {}),
+    ...(callCount ? { callCount } : {}),
+  };
 }
 
 function genFilePath(dir: string, date: string): string {
@@ -286,21 +421,25 @@ export function peekGenGate(
   dir: string,
   date: string,
   now = Date.now(),
-  opts: { ignoreCooldown?: boolean } = {}
+  opts: { ignoreCooldown?: boolean; kind?: GenKind } = {}
 ): GenSkip | null {
   const local = dropDeadLocalLease(readLocalGenFile(dir, date));
   if (local.lastSkip?.reason === 'lease' && local.lastSkip.until) {
     const untilMs = Date.parse(local.lastSkip.until);
-    if (Number.isFinite(untilMs) && untilMs > now) {
+    const atMs = Date.parse(local.lastSkip.at);
+    // Re-check the real lease soon: the holder may have finished or died since we last looked.
+    const recheckMs = Number.isFinite(atMs) ? atMs + GEN_LEASE_SKIP_RECHECK_MS : untilMs;
+    if (Number.isFinite(untilMs) && Math.min(untilMs, recheckMs) > now) {
       return local.lastSkip;
     }
   }
   const d = decideGenAcquire(sanitizeGenControl(local), {
     owner: LECTURE_GEN_INSTANCE_ID,
     token: 'peek',
-    kind: 'job',
+    kind: opts.kind ?? 'job',
     ttlMs: 0,
     cap: lectureDailyGenCap(),
+    rebuildCap: lectureDailyRebuildCap(),
     now,
     ignoreCooldown: Boolean(opts.ignoreCooldown),
   });
@@ -310,27 +449,65 @@ export function peekGenGate(
 function makeSlot(
   dir: string,
   date: string,
-  token: string,
-  remote?: GenRemote | null
+  req: GenAcquireReq,
+  remote?: GenRemote | null,
+  remoteAcquired = false
 ): GenSlot {
+  const token = req.token;
   const billable = { calls: 0 };
   let released = false;
+  let fenced = false;
+  const until = new Date(req.now + req.ttlMs).toISOString();
   const slot: GenSlot = {
     token,
     billable,
-    release: async (o: { success: boolean; code?: AudioErrorCode; now?: number }) => {
+    renew: async (nowOverride?: number) => {
+      if (released) return !fenced;
+      if (fenced) return false;
+      const now = nowOverride ?? Date.now();
+      const rr: GenRenewReq = { owner: req.owner, token, kind: req.kind, until, now, ...(remoteAcquired ? { expectLease: true } : {}) };
+      const cur = readLocalGenFile(dir, date);
+      const localRes = applyGenRenew(sanitizeGenControl(cur), { ...rr, expectLease: false });
+      if (localRes.ok && localRes.write) {
+        writeLocalGenFile(dir, date, {
+          ...localRes.next,
+          ...(cur.leaseMode ? { leaseMode: cur.leaseMode } : {}),
+          ...(cur.lastSkip ? { lastSkip: cur.lastSkip } : {}),
+        });
+      }
+      let remoteLost = false;
+      if (remote?.renew) {
+        try {
+          remoteLost = (await remote.renew(date, rr)) === 'lost';
+        } catch (err: any) {
+          console.warn('[lecture] remote gen renew failed:', err?.name || 'error');
+        }
+      }
+      // Local file is only authoritative without a remote lease (it may hold a stale copy otherwise).
+      if (remoteLost || (!remote?.renew && !localRes.ok)) {
+        fenced = true;
+        return false;
+      }
+      return true;
+    },
+    release: async (o) => {
       if (released) return;
       released = true;
       const relNow = o.now ?? Date.now();
-      const refund = slot.billable.calls === 0;
+      const calls = slot.billable.calls;
+      const refund = calls === 0;
       const cooldownUntil =
         !o.success && o.code && !retryableFor(o.code)
-          ? new Date(relNow + cooldownMsFor(o.code)).toISOString()
+          ? new Date(relNow + (o.cooldownMs ?? cooldownMsFor(o.code))).toISOString()
           : undefined;
       const rel: GenReleaseReq = {
         token,
+        kind: req.kind,
+        calls,
         refund,
         success: o.success,
+        ...(!o.success && o.code ? { failed: true } : {}),
+        ...(fenced ? { fenced: true } : {}),
         ...(cooldownUntil ? { cooldownUntil, cooldownCode: o.code } : {}),
       };
 
@@ -344,7 +521,7 @@ function makeSlot(
 
       if (remote) {
         try {
-          await remote.release(date, rel);
+          await remote.release(date, remoteAcquired ? { ...rel, expectLease: true } : rel);
         } catch (err: any) {
           console.warn('[lecture] remote gen release failed:', err?.name || 'error');
         }
@@ -352,6 +529,11 @@ function makeSlot(
     },
   };
   return slot;
+}
+
+/** Consecutive failed attempts today (0 after a success). Drives the retry cooldown ladder. */
+export function genFailStreak(dir: string, date: string): number {
+  return readLocalGenFile(dir, date).failStreak ?? 0;
 }
 
 export function acquireGenSlotSync(
@@ -373,6 +555,7 @@ export function acquireGenSlotSync(
     kind: opts.kind,
     ttlMs: opts.ttlMs,
     cap,
+    rebuildCap: lectureDailyRebuildCap(),
     now,
     ignoreCooldown: Boolean(opts.ignoreCooldown),
   };
@@ -393,7 +576,7 @@ export function acquireGenSlotSync(
     ...d.next,
     leaseMode: 'local',
   });
-  return { ok: true, slot: makeSlot(dir, date, token) };
+  return { ok: true, slot: makeSlot(dir, date, req) };
 }
 
 export async function acquireGenSlot(
@@ -416,6 +599,7 @@ export async function acquireGenSlot(
     kind: opts.kind,
     ttlMs: opts.ttlMs,
     cap,
+    rebuildCap: lectureDailyRebuildCap(),
     now,
     ignoreCooldown: Boolean(opts.ignoreCooldown),
   };
@@ -447,7 +631,7 @@ export async function acquireGenSlot(
       const mergedCooldownCode = r.gc.cooldownUntil ? r.gc.cooldownCode : localGc.cooldownCode;
       writeLocalGenFile(dir, date, {
         ...localGc,
-        genCount: Math.max(localGc.genCount, r.gc.genCount),
+        ...mergeCounters(localGc, r.gc),
         ...(mergedCooldownUntil ? { cooldownUntil: mergedCooldownUntil } : {}),
         ...(mergedCooldownUntil && mergedCooldownCode ? { cooldownCode: mergedCooldownCode } : {}),
         leaseMode: 'firestore',
@@ -472,7 +656,7 @@ export async function acquireGenSlot(
     });
     if (remoteGc && opts.remote) {
       try {
-        await opts.remote.release(date, { token, refund: true, success: false });
+        await opts.remote.release(date, { token, kind: opts.kind, refund: true, success: false });
       } catch (err: any) {
         console.warn('[lecture] remote gen release failed:', err?.name || 'error');
       }
@@ -482,18 +666,22 @@ export async function acquireGenSlot(
 
   const nextState: LocalGenFile = {
     ...d2.next,
-    genCount: Math.max(d2.next.genCount, remoteGc?.genCount ?? 0),
+    ...(remoteGc ? mergeCounters(d2.next, remoteGc) : {}),
+    // The remote doc is the shared truth for the retry ladder (a restarted server starts with no local file).
+    ...(remoteGc ? (remoteGc.failStreak ? { failStreak: remoteGc.failStreak } : { failStreak: undefined }) : {}),
     leaseMode,
   };
   writeLocalGenFile(dir, date, nextState);
 
-  return { ok: true, slot: makeSlot(dir, date, token, opts.remote) };
+  return { ok: true, slot: makeSlot(dir, date, req, opts.remote, leaseMode === 'firestore') };
 }
 
 export function readGenDiag(dir: string, date: string, now = Date.now()): GenDiag {
   const local = readLocalGenFile(dir, date);
   const dailyGenCap = lectureDailyGenCap();
-  const activeSkip = peekGenGate(dir, date, now, { ignoreCooldown: false });
+  const activeSkip =
+    peekGenGate(dir, date, now, { ignoreCooldown: false }) ??
+    peekGenGate(dir, date, now, { ignoreCooldown: false, kind: 'rebuild' });
 
   let genSkipReason: GenSkipReason | null = null;
   let genSkipAt: string | null = null;
@@ -511,6 +699,8 @@ export function readGenDiag(dir: string, date: string, now = Date.now()): GenDia
   return {
     dailyGenCount: local.genCount,
     dailyGenCap,
+    ...(local.rebuildCount ? { dailyRebuildCount: local.rebuildCount } : {}),
+    ...(local.callCount ? { dailyCallCount: local.callCount } : {}),
     genSkipReason,
     genSkipAt,
     genBlockedUntil,

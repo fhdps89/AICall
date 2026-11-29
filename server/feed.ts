@@ -202,6 +202,8 @@ export interface FeedDiag {
   audioBackup: AudioBackupResult | null;
   dailyGenCount: number;
   dailyGenCap: number;
+  dailyRebuildCount?: number;
+  dailyCallCount?: number;
   genSkipReason: GenSkipReason | null;
   genSkipAt: string | null;
   genBlockedUntil: string | null;
@@ -439,7 +441,8 @@ async function ensureTodayLectureOnce(
     return;
   }
 
-  if (peekLectureGenGate(st.uid, date, now, { ignoreCooldown: false })) {
+  // Restoring a ready lecture's audio reuses the saved script: it is an audio rebuild, not a new generation.
+  if (peekLectureGenGate(st.uid, date, now, { ignoreCooldown: false, kind: 'rebuild' })) {
     installWithoutAudio(cand);
     return;
   }
@@ -677,6 +680,8 @@ export function buildFeedDiag(
     audioBackup,
     dailyGenCount: gen.dailyGenCount,
     dailyGenCap: gen.dailyGenCap,
+    ...(gen.dailyRebuildCount ? { dailyRebuildCount: gen.dailyRebuildCount } : {}),
+    ...(gen.dailyCallCount ? { dailyCallCount: gen.dailyCallCount } : {}),
     genSkipReason: gen.genSkipReason,
     genSkipAt: gen.genSkipAt,
     genBlockedUntil: gen.genBlockedUntil,
