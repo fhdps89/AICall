@@ -96,6 +96,8 @@ export interface GenReleaseReq {
   failed?: boolean;
   /** The slot learned (via heartbeat) that another holder took over: only refund/calls apply. */
   fenced?: boolean;
+  /** The slot holds a remote lease it acquired: that lease being gone means another holder finished the day. */
+  expectLease?: boolean;
   refund: boolean;
   cooldownUntil?: string;
   cooldownCode?: AudioErrorCode;
@@ -330,7 +332,7 @@ export function applyGenRelease(gc: GenControl, rel: GenReleaseReq): GenControl 
   // Fenced: another holder owns the lease now. The refund (our own unused acquisition) and the
   // billed calls above are ours, but our outcome (cooldown, streak, lease) must not overwrite the
   // live holder's state.
-  if (rel.fenced || (next.lease && next.lease.token !== rel.token)) return next;
+  if (rel.fenced || (rel.expectLease && !next.lease) || (next.lease && next.lease.token !== rel.token)) return next;
   if (rel.success) {
     delete next.cooldownUntil;
     delete next.cooldownCode;
@@ -519,7 +521,7 @@ function makeSlot(
 
       if (remote) {
         try {
-          await remote.release(date, rel);
+          await remote.release(date, remoteAcquired ? { ...rel, expectLease: true } : rel);
         } catch (err: any) {
           console.warn('[lecture] remote gen release failed:', err?.name || 'error');
         }
@@ -677,7 +679,9 @@ export async function acquireGenSlot(
 export function readGenDiag(dir: string, date: string, now = Date.now()): GenDiag {
   const local = readLocalGenFile(dir, date);
   const dailyGenCap = lectureDailyGenCap();
-  const activeSkip = peekGenGate(dir, date, now, { ignoreCooldown: false });
+  const activeSkip =
+    peekGenGate(dir, date, now, { ignoreCooldown: false }) ??
+    peekGenGate(dir, date, now, { ignoreCooldown: false, kind: 'rebuild' });
 
   let genSkipReason: GenSkipReason | null = null;
   let genSkipAt: string | null = null;

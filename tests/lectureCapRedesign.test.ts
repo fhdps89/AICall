@@ -554,3 +554,38 @@ test('11/27 feed path: a foreign-lease skip asks the feed to come back in ~30 s,
     cleanup(uid);
   }
 });
+
+test('release by a slot whose remote lease is gone (another holder finished the day) only refunds/adds calls', () => {
+  const finished = { genCount: 1, rebuildCount: 1, callCount: 20 };
+  const next = applyGenRelease(finished, {
+    token: 'old', kind: 'rebuild', calls: 3, refund: false, success: false, failed: true,
+    cooldownUntil: new Date(T0 + 1_800_000).toISOString(), cooldownCode: 'STEP_TIMEOUT', expectLease: true,
+  });
+  assert.equal(next.callCount, 23);
+  assert.equal(next.failStreak, undefined);
+  assert.equal(next.cooldownUntil, undefined);
+});
+
+test('a TTS failure with 3 timed-out attempts adds 3 to the day\'s billable calls, NO_AUDIO adds its attempts too', async () => {
+  for (const [name, mk] of [
+    ['timeout3', () => Object.assign(new Error('lecture TTS timed out'), { name: 'TimeoutError', attempts: 3 })],
+    ['noaudio2', () => Object.assign(new Error('TTS 음성 데이터 없음'), { attempts: 2 })],
+  ] as const) {
+    const uid = uidFor(`attempts_${name}`);
+    try {
+      startLectureJob(ai, uid, DATE, inputs(), [], {
+        generateScriptFn: async () => ({ title: 'x', items: items(), coachNote: '첫 문장. 둘째 문장.' }),
+        synthesizeFn: async () => {
+          throw mk();
+        },
+        encodeFn: wavEncode,
+      });
+      await waitFor(() => readLectureState(uid, DATE)?.status === 'failed');
+      await waitFor(() => (readGenFile(uid).callCount ?? 0) > 0);
+      const calls = readGenFile(uid).callCount ?? 0;
+      assert.ok(calls >= (name === 'timeout3' ? 3 : 2), `${name}: callCount=${calls}`);
+    } finally {
+      cleanup(uid);
+    }
+  }
+});
