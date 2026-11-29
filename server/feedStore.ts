@@ -355,6 +355,9 @@ export async function persistLectureBackups(
         signal: AbortSignal.timeout(AUDIO_BACKUP_COMMIT_TIMEOUT_MS),
       });
       if (res.ok) {
+        // The days doc now holds this lecture with its audio pointers: an older retry still waiting (a failed
+        // script backup or a pointer-less fallback) must not run later and write the pointers away.
+        clearLectureBackupRetry(secret, workState.date);
         return isCurrent() ? okResult : { ...okResult, result: 'not_current', httpStatus: null };
       }
       console.warn('[lecture] audio backup commit failed', res.status);
@@ -449,6 +452,16 @@ export function pendingLectureBackupRetries(): number {
   return backupRetries.size;
 }
 
+/** Drops a waiting retry for this day (a newer write already landed). */
+export function clearLectureBackupRetry(secret: string, date: string): void {
+  const key = gcCacheKey(secret, date);
+  const prev = backupRetries.get(key);
+  if (prev) {
+    clearTimeout(prev.timer);
+    backupRetries.delete(key);
+  }
+}
+
 function scheduleLectureBackupRetry(secret: string, clean: LectureState, attempt = 0): void {
   const key = gcCacheKey(secret, clean.date);
   const prev = backupRetries.get(key);
@@ -498,6 +511,22 @@ async function writeLectureBackupCas(
       if (Number.isFinite(existingMs) && Number.isFinite(ourMs) && existingMs > ourMs) {
         return { write: false, result: false };
       }
+      // Same lecture, but the doc already carries audio pointers (an audio backup landed after this retry was
+      // queued) or a later update: a late retry must not replace it with an older, pointer-less copy.
+      if (Number.isFinite(existingMs) && Number.isFinite(ourMs) && existingMs === ourMs) {
+        const existingHasPointers =
+          (typeof raw.audioBackupId === 'string' && raw.audioBackupId !== '') ||
+          (typeof raw.audioChunks === 'number' && raw.audioChunks > 0);
+        const oursHasPointers = Boolean(clean.audioBackupId) || (typeof clean.audioChunks === 'number' && clean.audioChunks > 0);
+        const existingUpd = Date.parse(typeof raw.updatedAt === 'string' ? raw.updatedAt : '');
+        const ourUpd = Date.parse(clean.updatedAt || '');
+        if (
+          (existingHasPointers && !oursHasPointers) ||
+          (Number.isFinite(existingUpd) && Number.isFinite(ourUpd) && existingUpd > ourUpd)
+        ) {
+          return { write: false, result: false };
+        }
+      }
     }
     return { write: true, next: gc, raw: clean as unknown as Record<string, unknown>, result: true };
   });
@@ -519,12 +548,7 @@ export async function saveLectureBackup(secret: string, state: LectureState): Pr
   if (!firestoreDocUrl(`feeds/${feedDocId(secret)}/days/${clean.date}`)) return;
   const outcome = await writeLectureBackupCas(secret, clean);
   if (outcome === 'ok') {
-    const key = gcCacheKey(secret, clean.date);
-    const prev = backupRetries.get(key);
-    if (prev) {
-      clearTimeout(prev.timer);
-      backupRetries.delete(key);
-    }
+    clearLectureBackupRetry(secret, clean.date);
     return;
   }
   scheduleLectureBackupRetry(secret, clean);

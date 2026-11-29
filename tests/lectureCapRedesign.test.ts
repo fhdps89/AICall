@@ -999,3 +999,58 @@ test('LG-07: the audio commit is conditioned on the days doc too: genControl is 
     cleanup(uid);
   }
 });
+
+test('LG-07 (gate r1): a late pointer-less retry never writes away audio pointers that landed after it was queued', async () => {
+  const fake = casFirestore();
+  const delays = [...LECTURE_BACKUP_RETRY_DELAYS_MS];
+  LECTURE_BACKUP_RETRY_DELAYS_MS.splice(0, LECTURE_BACKUP_RETRY_DELAYS_MS.length, 20, 20, 20);
+  try {
+    await withFakeFirestore(fake, async () => {
+      fake.writeAsOtherInstance(DATE, (raw) => ({ ...raw, genControl: { genCount: 1, callCount: 3 } }));
+      fake.ctl.down = true;
+      // a pointer-less copy of the lecture fails and is queued for a retry
+      await assert.rejects(saveLectureBackup(BK_SECRET, backupState('u_lg07r', '포인터 없음')), /unavailable/);
+      assert.equal(pendingLectureBackupRetries(), 1);
+      // the same lecture (same createdAt) is then backed up with its audio pointers by another path
+      fake.writeAsOtherInstance(DATE, (raw) => ({
+        ...raw,
+        ...backupState('u_lg07r', '포인터 있음'),
+        audioBackupId: 'bak-late',
+        audioChunks: 2,
+      }));
+      fake.ctl.down = false;
+      await waitFor(() => pendingLectureBackupRetries() === 0);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(fake.read(DATE).audioBackupId, 'bak-late', 'the late retry did not drop the pointers');
+      assert.equal(fake.read(DATE).audioChunks, 2);
+      assert.equal(fake.read(DATE).title, '포인터 있음');
+    });
+  } finally {
+    LECTURE_BACKUP_RETRY_DELAYS_MS.splice(0, LECTURE_BACKUP_RETRY_DELAYS_MS.length, ...delays);
+  }
+});
+
+test('LG-07 (gate r1): a successful audio commit cancels a queued older retry for that day', async () => {
+  const uid = uidFor('lg07_cancel');
+  const fake = casFirestore();
+  const dir = userDir(uid);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${DATE}.m4a`), crypto.randomBytes(2_000));
+    const st = { ...backupState(uid, '커밋 백업'), audioFile: `${DATE}.m4a`, audioBackupId: 'bak-cancel' };
+    fs.writeFileSync(path.join(dir, `${DATE}.json`), JSON.stringify(st));
+    await withFakeFirestore(fake, async () => {
+      await acquireLectureGenLease(BK_SECRET, DATE, req({ owner: 'us', token: 'tok-us' }));
+      fake.ctl.down = true;
+      await assert.rejects(saveLectureBackup(BK_SECRET, backupState(uid, '먼저 실패')), /unavailable/);
+      assert.equal(pendingLectureBackupRetries(), 1);
+      fake.ctl.down = false;
+      const ok = await persistLectureBackups(BK_SECRET, st);
+      assert.equal(ok.result, 'ok');
+      assert.equal(pendingLectureBackupRetries(), 0, 'the older retry was cancelled');
+      assert.equal(fake.read(DATE).audioBackupId, 'bak-cancel');
+    });
+  } finally {
+    cleanup(uid);
+  }
+});

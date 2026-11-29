@@ -19,6 +19,7 @@
 - **고친 기존 테스트**: `tests/lectureSyncPolicy.test.ts`(「does not overwrite…」: 서버가 더 최신이면 덮지 않던 기대를 정본 정책에 맞춰 서버가 더 오래된 경우로 뒤집음; 서버 최신 케이스는 새 테스트가 검증), `tests/feedStore.test.ts`·`tests/lecturePersist.test.ts`(Firestore 대역이 `days` 문서를 URL 전체로 키 잡았는데 PATCH에 `?currentDocument.*` 전제조건이 붙어 키에서 쿼리를 제거), `tests/lectureAudioChunks.test.ts`(4번: commit 403 뒤 `fetch` 호출 수 3 → 4, 대체 쓰기가 CAS가 되어 읽기가 하나 늘었기 때문).
 - **배포 순서**: 서버 먼저 배포 → 클라이언트 배포. 서버만 먼저 나가도 앱은 그대로 동작한다(상태 응답의 `regenerating`은 추가 필드이고, 재생성 중 앱은 예전처럼 `generating`을 본다). 클라이언트(`X-15`)는 서버가 pending 슬롯으로 `ready`를 늦게 바꾸는 방식에 맞춰 최신 `createdAt`을 따라간다. 박스 스크립트(`oncall_feed_wake_run.py` 등, 저장소 밖이라 이번에 확인하지 못함)는 추가 필드 `regenerating`을 무시할 것으로 본다(발송 연동은 PR-10).
 - **선행 PR**: PR-01(피드 계약·타임아웃·원자 파일 쓰기), PR-02(전날 입력 제외·발송 마감 차단) 위에 쌓았다. PR-01 → PR-02 → PR-08 순서로 먼저 머지한다.
+- **1차 심사 반영**: 오디오 백업 커밋이 성공하면 그날 대기 중인 옛 백업 재시도를 취소하고, 재시도는 같은 `createdAt`이라도 이미 오디오 포인터(`audioBackupId`/`audioChunks`)가 있거나 `updatedAt`이 더 최신인 문서를 덮지 않는다(늦은 포인터 없는 재시도가 오디오 백업 포인터를 지우던 경쟁 상태, `tests/lectureCapRedesign.test.ts` 2개 추가).
 - **운영 주의**: 원격 리스가 설정된 환경(피드 백업 Firestore 주소 있음)에서 Firestore 읽기·쓰기가 계속 실패하면 강의 생성이 30초 간격으로 계속 건너뛰어진다(fail-closed, 의도). 비상시 `LECTURE_GEN_LEASE=off`로 원격 리스를 끈다.
 - **사용 모델**: 구현 Claude CLI claude-sonnet-5-5 high, 1차 검증 agy gemini-4-neon-medium, 2차 Grok Bot.
 
