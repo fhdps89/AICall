@@ -1,11 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { SessionReviewData } from '../src/services/firebase/db.ts';
 import {
   isEmptyReview,
   levelBadge,
   outcomeItems,
   reviewSaveNotice,
+  shortCallNotice,
+  SHORT_CALL_NOTICE,
   shouldShowLessonAdvanced,
   sourceSttLabel,
 } from '../src/services/review/reviewView.ts';
@@ -119,4 +123,19 @@ test('PR-03: isEmptyReview does not treat a non-empty review with lessonAdvanced
     ),
     true
   );
+});
+
+test('PR-06: shortCallNotice shows 「짧은 통화라 같은 과를 유지했어요」 only for a short, non-QA, not-advanced review', () => {
+  assert.equal(SHORT_CALL_NOTICE, '짧은 통화라 같은 과를 유지했어요');
+  assert.equal(shortCallNotice({ advanceSkippedReason: 'short_call', lessonAdvanced: false }), SHORT_CALL_NOTICE);
+  assert.equal(shortCallNotice({ advanceSkippedReason: 'short_call', lessonAdvanced: false, qaCall: true }), null);
+  assert.equal(shortCallNotice({ advanceSkippedReason: 'short_call', lessonAdvanced: true }), null);
+  assert.equal(shortCallNotice({ lessonAdvanced: false }), null);
+  assert.equal(shortCallNotice(undefined), null);
+});
+
+test('PR-06: ReviewModal renders the short-call notice and the track-complete line', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'src/ui/review/ReviewModal.tsx'), 'utf8');
+  assert.match(src, /shortCallNotice\(review\)/);
+  assert.match(src, /이 트랙을 모두 마쳤어요/);
 });

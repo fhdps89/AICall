@@ -608,3 +608,58 @@ test('PR-05: a duplicate of a QA-sourced document is not merged into it', async 
   );
   assert.equal(saved, 1);
 });
+
+// PR-06 (PG-02 / PG-01)
+
+test('PR-06: a short call (advanceEligible=false) saves the review and mistakes but does not advance, and says so', async () => {
+  const calls: string[] = [];
+  const res = await persistReviewOutcome(makeFakeDeps(calls), makeBaseInput({ advanceEligible: false }));
+  assert.ok(!calls.includes('advanceGoalAfterCompletedCall'));
+  assert.ok(calls.includes('saveSessionReview'));
+  assert.ok(calls.includes('saveCallMistakes'));
+  assert.equal(res.review.lessonAdvanced, false);
+  assert.equal(res.review.advanceSkippedReason, 'short_call');
+  assert.equal(res.advancePending, undefined);
+});
+
+test('PR-06: an eligible call advances and carries no short-call marker; default is eligible', async () => {
+  const calls: string[] = [];
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls),
+    makeBaseInput({ review: makeReview({ advanceSkippedReason: 'short_call' }) })
+  );
+  assert.ok(calls.includes('advanceGoalAfterCompletedCall'));
+  assert.equal(res.review.lessonAdvanced, true);
+  assert.equal(res.review.advanceSkippedReason, undefined);
+});
+
+test('PR-06: a QA call never gets the short-call marker (QA block unchanged)', async () => {
+  const calls: string[] = [];
+  const res = await persistReviewOutcome(makeFakeDeps(calls), makeBaseInput({ isQa: true, advanceEligible: false }));
+  assert.deepEqual(calls, ['saveSessionReview']);
+  assert.equal(res.review.advanceSkippedReason, undefined);
+  assert.equal(res.review.lessonAdvanced, undefined);
+});
+
+test('PR-06: finishing the last lesson ("completed") marks lessonAdvanced and trackCompleted and saves both', async () => {
+  const calls: string[] = [];
+  const fields: Array<{ lessonAdvanced?: boolean; trackCompleted?: boolean }> = [];
+  const res = await persistReviewOutcome(
+    makeFakeDeps(calls, {
+      advanceGoalAfterCompletedCall: async () => 'completed',
+      updateSessionReviewFields: async (_u, _s, f) => {
+        fields.push(f);
+      },
+    }),
+    makeBaseInput()
+  );
+  assert.equal(res.review.lessonAdvanced, true);
+  assert.equal(res.review.trackCompleted, true);
+  assert.deepEqual(fields, [{ lessonAdvanced: true, trackCompleted: true }]);
+});
+
+test('PR-06: a normal advance does not set trackCompleted', async () => {
+  const res = await persistReviewOutcome(makeFakeDeps([]), makeBaseInput());
+  assert.equal(res.review.lessonAdvanced, true);
+  assert.equal(res.review.trackCompleted, undefined);
+});

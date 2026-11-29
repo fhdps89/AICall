@@ -11,6 +11,10 @@ export interface GateChange {
   status: string;
   at?: string;
   qaPreview?: boolean;
+  /** "system": made by the app itself (e.g. OPIc mock-exam proposal), not by the coach in a chat. */
+  source?: string;
+  /** For system proposals: the last moment the proposal is still valid (a YYYY-MM-DD day or an ISO time). */
+  expiresAt?: string;
 }
 
 export const QA_PREVIEW_APPLY_REPLY = "QA 미리보기 제안은 실제 진도에 반영하지 않아요.";
@@ -18,6 +22,25 @@ export const QA_PREVIEW_APPROVE_REPLY = "QA 모드라 실제 진도에는 반영
 export const QA_PREVIEW_REJECT_REPLY = "미리보기를 닫았어요. 실제 진도는 그대로예요.";
 
 const EXPIRED_REPLY = "이 제안은 10분이 지나 만료됐어요. 코치에게 다시 요청해 주세요.";
+const SYSTEM_EXPIRED_REPLY = "이 제안은 기한이 지나 만료됐어요.";
+
+/** True for a proposal the app made on its own (not one the coach wrote in a chat). */
+export function isSystemProposal(change: { source?: string } | null | undefined): boolean {
+  return change?.source === "system";
+}
+
+/**
+ * When a system proposal stops being valid, in ms. A plain YYYY-MM-DD means the end of that day
+ * in KST (the exam day itself is still valid); any other value must be a parseable ISO time.
+ * Returns null when `expiresAt` is missing or unusable.
+ */
+export function systemProposalExpiryMs(expiresAt: unknown): number | null {
+  if (typeof expiresAt !== "string" || !expiresAt) return null;
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(expiresAt)
+    ? Date.parse(`${expiresAt}T23:59:59.999+09:00`)
+    : Date.parse(expiresAt);
+  return Number.isFinite(ms) ? ms : null;
+}
 
 /**
  * Checks whether a proposal card can be applied right now.
@@ -47,6 +70,21 @@ export function canApplyPendingProposal(
     };
   }
   const parsedAt = typeof change.at === "string" ? Date.parse(change.at) : Number.NaN;
+  // PG-04: a proposal the app made itself is not a chat reply, so the 10-minute window does not
+  // apply; it stays valid until `expiresAt` (the exam day). Without a usable `expiresAt` it falls
+  // back to the normal 10-minute rule below.
+  if (isSystemProposal(change)) {
+    const expiryMs = systemProposalExpiryMs(change.expiresAt);
+    if (expiryMs !== null) {
+      if (o.nowMs > expiryMs) {
+        return { ok: false, reason: "expired", reply: SYSTEM_EXPIRED_REPLY };
+      }
+      if (Number.isFinite(parsedAt) && parsedAt > o.nowMs + FUTURE_SKEW_MS) {
+        return { ok: false, reason: "expired", reply: SYSTEM_EXPIRED_REPLY };
+      }
+      return { ok: true };
+    }
+  }
   if (!Number.isFinite(parsedAt)) {
     return { ok: false, reason: "expired", reply: EXPIRED_REPLY };
   }

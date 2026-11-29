@@ -23,13 +23,13 @@ export interface PersistReviewDeps {
     userId: string,
     goalId: string,
     lessonIndex: number
-  ): Promise<"advanced" | "noop">;
+  ): Promise<"advanced" | "completed" | "noop">;
   markSessionB5Applied?: (userId: string, sessionId: string, appliedAt: string) => Promise<void>;
   setSessionAdvancePending?: (userId: string, sessionId: string, pending: boolean) => Promise<void>;
   updateSessionReviewFields?: (
     userId: string,
     sessionId: string,
-    fields: { lessonAdvanced?: boolean }
+    fields: { lessonAdvanced?: boolean; trackCompleted?: boolean }
   ) => Promise<void>;
 }
 
@@ -50,6 +50,11 @@ export interface PersistReviewInput {
   validationCorpus?: string;
   isQa: boolean;
   canAdvanceGoal?: boolean;
+  /**
+   * PG-02: false when the call was too short to count as the lesson done (see
+   * `shouldAdvanceLesson`). The lesson then stays the same and the review says so. Defaults to true.
+   */
+  advanceEligible?: boolean;
   session?: { b5AppliedAt?: string; advancePending?: boolean };
   tomorrow: string;
   nowIso: string;
@@ -242,12 +247,21 @@ export async function persistReviewOutcome(
   }
 
   const canAdvanceGoal = input.canAdvanceGoal ?? true;
-  const shouldAdvance = effects.advanceLesson && canAdvanceGoal;
+  const advanceEligible = input.advanceEligible ?? true;
+  const shouldAdvance = effects.advanceLesson && canAdvanceGoal && advanceEligible;
   if (effects.advanceLesson) {
     review.lessonAdvanced = false;
   } else {
     delete review.lessonAdvanced;
   }
+  // The marker is saved with the review so reopening it / retrying the save never advances a
+  // short call later (App.tsx's retry paths check it).
+  if (effects.advanceLesson && !advanceEligible && sourceStt !== "none") {
+    review.advanceSkippedReason = "short_call";
+  } else {
+    delete review.advanceSkippedReason;
+  }
+  delete review.trackCompleted;
 
   if (isQa) {
     review.qaCall = true;
@@ -263,11 +277,18 @@ export async function persistReviewOutcome(
     if (shouldAdvance) {
       try {
         const advResult = await deps.advanceGoalAfterCompletedCall(userId, goalId, lessonIndex);
-        if (advResult === "advanced") {
+        if (advResult === "advanced" || advResult === "completed") {
           review.lessonAdvanced = true;
-          await deps.updateSessionReviewFields?.(userId, sessionId, { lessonAdvanced: true }).catch((err) => {
-            console.warn("[ReviewPipeline] updateSessionReviewFields error:", err);
-          });
+          // PG-01: the last lesson was finished; the review says the track is complete.
+          if (advResult === "completed") review.trackCompleted = true;
+          await deps
+            .updateSessionReviewFields?.(userId, sessionId, {
+              lessonAdvanced: true,
+              ...(advResult === "completed" ? { trackCompleted: true } : {}),
+            })
+            .catch((err) => {
+              console.warn("[ReviewPipeline] updateSessionReviewFields error:", err);
+            });
         } else {
           review.lessonAdvanced = false;
         }

@@ -44,6 +44,7 @@ import { sanitizePlanChangeAfter, isEmptyPlanChange, normalizeLessonsPerCall } f
 import { isQaMode } from "../../data/qaMode";
 import {
   canApplyPendingProposal,
+  isSystemProposal,
   resolveQaProgressQuickReply,
   selectQuickReplyTarget,
 } from "../../data/coachProposalGate";
@@ -433,7 +434,10 @@ export const CoachModal: React.FC<CoachModalProps> = ({
 
     setActionLoadingId(changeId);
     try {
-      if (targetChange && isProgressChange(targetChange.after)) {
+      // A system proposal (OPIc mock exam) stays open for days, so progress has usually moved
+      // since it was made. Its `before` is not a guard: applyPlanChange records the real
+      // "before" from live data when it applies, so reverting still restores the right values.
+      if (targetChange && isProgressChange(targetChange.after) && !isSystemProposal(targetChange)) {
         const liveGoals = await getUserGoals(userId);
         if (isStaleProgressChange(targetChange, liveGoals)) {
           const changedGoalId = Object.entries(targetChange.after?.goals || {}).find(
@@ -1063,19 +1067,32 @@ export const CoachModal: React.FC<CoachModalProps> = ({
                               viaQuickReply: false,
                             });
                             const histExpired = !histGate.ok && histGate.reason === "expired";
-                            return histExpired ? (
-                              <span className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-400 font-semibold text-xs border border-slate-700">
-                                만료
-                              </span>
-                            ) : (
-                              <button
-                                onClick={() => handleApplyChange(change.id, { viaQuickReply: false })}
-                                disabled={actionLoadingId === change.id}
-                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1 transition cursor-pointer"
-                              >
-                                <CheckCircle2 size={12} />
-                                <span>승인</span>
-                              </button>
+                            // PG-04: every waiting proposal can be rejected here (expired ones too),
+                            // so it does not stay in 「승인 대기」 forever.
+                            return (
+                              <>
+                                {histExpired ? (
+                                  <span className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-400 font-semibold text-xs border border-slate-700">
+                                    만료
+                                  </span>
+                                ) : (
+                                  <button
+                                    onClick={() => handleApplyChange(change.id, { viaQuickReply: false })}
+                                    disabled={actionLoadingId === change.id}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1 transition cursor-pointer"
+                                  >
+                                    <CheckCircle2 size={12} />
+                                    <span>승인</span>
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => handleRejectChange(change.id)}
+                                  disabled={actionLoadingId === change.id}
+                                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 font-medium text-xs transition cursor-pointer border border-slate-700"
+                                >
+                                  <span>거절</span>
+                                </button>
+                              </>
                             );
                           })()}
 

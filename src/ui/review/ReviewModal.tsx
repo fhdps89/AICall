@@ -20,6 +20,7 @@ import {
   ChevronUp,
   ShieldCheck,
   CheckCircle,
+  Clock,
 } from "lucide-react";
 import { authFetch } from "../../services/api/authFetch";
 import { useDevMode } from "../../data/devMode";
@@ -28,6 +29,7 @@ import {
   isEmptyReview,
   levelBadge,
   reviewSaveNotice,
+  shortCallNotice,
   shouldShowLessonAdvanced,
   sourceSttLabel,
 } from "../../services/review/reviewView";
@@ -327,6 +329,16 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           </div>
         </div>
 
+        {shortCallNotice(review) && (
+          <div
+            data-testid="short-call-notice"
+            className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 text-slate-200 text-xs flex items-center gap-2"
+          >
+            <Clock size={14} className="text-amber-400 shrink-0" />
+            <span>{shortCallNotice(review)}</span>
+          </div>
+        )}
+
         {/* This-call outcomes (graduated, repeated, lesson advanced) */}
         {hasOutcomes && (
           <div className="bg-[#1C2433] border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
@@ -338,7 +350,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             {shouldShowLessonAdvanced(review) && (
               <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
                 <CheckCircle size={14} className="shrink-0" />
-                <span>다음 수업으로 넘어갔어요</span>
+                <span>{review?.trackCompleted ? "이 트랙을 모두 마쳤어요" : "다음 수업으로 넘어갔어요"}</span>
               </div>
             )}
 
