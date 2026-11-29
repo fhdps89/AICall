@@ -345,7 +345,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             {usedCorrectlyItems.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-xs font-semibold text-emerald-400">
-                  통화에서 맞게 써서 졸업
+                  통화에서 맞게 써서 복습 단계가 올라갔어요(14일 단계면 졸업)
                 </div>
                 <ul className="space-y-1.5">
                   {usedCorrectlyItems.map((item, idx) => (

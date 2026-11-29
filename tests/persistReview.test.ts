@@ -539,12 +539,15 @@ test('PR-05: a merged duplicate is not also promoted as usedCorrectly, and a rer
     });
   const calls: string[] = [];
   const captured = { used: ['x'], repeated: [] as string[] };
-  await persistReviewOutcome(
+  const first = await persistReviewOutcome(
     makeFakeDeps(calls, captureApply(calls, captured)),
     makeBaseInput({ reviewingMistakes: [pool], graduatedMistakes: [], review: review() })
   );
   assert.deepEqual(captured.used, []);
   assert.deepEqual(captured.repeated, ['rev-1']);
+  // the saved summary agrees with the DB update: not shown as "used correctly"
+  assert.deepEqual(first.review.usedCorrectly, []);
+  assert.deepEqual(first.review.usedCorrectlyItems, []);
 
   const rerunCalls: string[] = [];
   const rerunCaptured = { used: [] as string[], repeated: [] as string[] };
