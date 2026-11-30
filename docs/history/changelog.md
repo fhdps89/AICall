@@ -4,6 +4,20 @@
 
 ---
 
+### [2026-11-30 KST] 통화 영어 고정·과 고정 (11/30 21:00 통화 후속)
+- **배경**: 11/30 21:00 KST 일반 모드 통화에서 ① 여행 2과 「USA: renting a car and a problem with the booking」인데 튜터가 "What is today's topic?"이라고 물었고 ② "Okay, here we go" 뒤 스페인어로 말했으며 ③ 한국어 「아니야… 스톱」 뒤 한국어로 답했다. 원인: PR-11의 통화용 프롬프트 축소(`slimTutorPromptForCall`)가 `----` 위 원문을 그대로 남겨 여행·필리 프롬프트의 `SCENES (I name one, or say "Surprise me")`·`Ask: "Replay, or new scene?"`(학습자가 장면을 고른다)가 통화에 들어갔고, 킥오프(`CALL_KICKOFF_PROMPT`)는 과 제목을 말하지 않았다. 영어 규칙은 앱 규칙 끝의 한 줄("Speak English; use Korean only briefly for a word meaning when asked.")뿐이라 한국어 답을 허용했고, `gemini-3.8-live`(네이티브 오디오)는 언어를 스스로 고른다.
+- **수정**:
+  1. `src/data/lessonPromptBuilder.ts`: 통화 프롬프트 맨 앞에 `[Language: English only - overrides everything below]` 블록 4줄(모든 답 영어만, 한국어·스페인어 등 전환 금지, 학습자가 한국어나 다른 언어처럼 들리는 말을 하면 이해하되 쉬운 영어로 바꿔 말하고 진행, "Okay, here we go" 같은 짧은 말은 영어로 처리, 뜻 설명도 영어). `DEFAULT_VOICE_RULE`·`ACCENT_VOICE_RULE`의 "use Korean only briefly …"를 "Speak English only; explain word meanings (and sounds) in simple English."로 교체.
+  2. 같은 파일 `stripTopicChoiceForCall`: 통화 프롬프트에서만 `SCENES (… "Surprise me"):` 줄과 그 아래 장면 목록, `Ask: "Replay…, or new scene?"` 줄, Bluey `(I'll type the episode title …)` 괄호를 빼고 "meaning in Korean"을 "meaning in simple English"로 바꾼다. 정해진 문구에만 걸리고 매칭이 없으면 원문 그대로. `defaultGoals.ts` 원문 상수·`GOAL_SEED_VERSION`은 바꾸지 않았다(홈 「프롬프트 보기」는 원문 그대로).
+  3. 앱 규칙 마지막 줄을 "Today's lesson is fixed: Lesson N: title. Greet briefly, naming it, then start its scene or first question right away. Never ask the learner what topic or scene to do."로 교체.
+  4. `buildCallKickoffPrompt` 추가, `LiveSessionOptions.kickoffPrompt`(선택)로 `NewCallScreen.tsx`가 저장된 영어 과 제목을 넣어 넘기고 `geminiLiveProvider.ts`·`cascadePocProvider.ts`가 첫 턴에 보낸다(없으면 `CALL_KICKOFF_PROMPT`, 영어·주제 묻지 않기 지시 추가).
+  5. 언어 코드: 공식 문서(ai.google.dev Live API capabilities, 2026-11-30 확인) "Native audio output models automatically choose the appropriate language and don't support explicitly setting the language code" / "You can also restrict the languages it speaks in by specifying it in the system instructions"에 따라 `LIVE_LANGUAGE_CODE=null`을 유지하고 직접·중계 경로 설정은 바꾸지 않았다. 입력 전사 `languageCodes` 힌트는 API 참조에 필드는 있으나 이 모델 지원이 문서로 확인되지 않아 넣지 않았다.
+- **영향**: 통화 프롬프트가 OPIc·Bluey 약 650~700자, 여행 약 290자 늘었다(필리는 장면 목록이 빠져 비슷). 필리·여행에서 Pause 뒤 「Replay / new scene」 질문이 빠진다. 복기 입력(`reviewPipeline.ts`)에도 같은 지시서가 문자열로 들어간다.
+- **테스트**: `tests/callLanguageTopicLock.test.ts` 신규 9건(여행 2과 장면 고르기 문구 없음·과 제목 포함, 필리 전 과, 네 트랙 영어 블록이 `[Today's lesson]` 앞·한국어 허용 없음·주제 묻기 없음, Bluey, 억양 과, 킥오프 문구, 원문 상수 불변, SCENES 없는 프롬프트·빈 프롬프트, provider가 `kickoffPrompt`를 첫 턴으로 보냄). `tests/prompts.test.ts` 길이 상한 조정, `tests/liveMessage.test.ts` 소스 검사 1줄 갱신. `npm test` 1181/1181, `tsc`(앱·서버)·`vite build` 통과. Gemini API 호출 0회.
+- **모델**: 구현 Claude CLI `claude-opus-5-5` high, 1차 검증 agy `gemini-4-neon-medium`, 문서·PR Engineering Lead(Grok Bot).
+
+---
+
 ### [2026-11-30 KST] 통화 없는 날 아침 강의 생성 차단 (11/30 사고 후속)
 - **배경**: 11/29에 원콜 통화가 없었는데 11/30 05:23 KST 박스 wake의 첫 `GET /feed/:secret/today.json`(콜드 스타트, 4.2초)이 강의 생성을 시작했고, 06:06 ready(`itemCount=1`, 11/28·11/29와 같은 "with" 실수)가 07:16 텔레그램으로 나갔다. 찬식님 판단: 통화를 안 했으면 다음 날 아침 강의가 안 오는 게 맞다. 원인: `buildFeedToday` 시작 분기가 앱이 마지막으로 보낸 sync(`newMistakes`/`reviewMistakes`, 며칠 전 것일 수 있음)를 그대로 재료로 썼다. PR-02의 `filterFreshNewMistakes`는 로컬 디스크 `.data/lectures`만 보는데 재시작·재배포마다 디스크가 비워져 콜드 스타트에서는 아무것도 거르지 못했고, `reviewMistakes`는 전혀 거르지 않아 복습만으로도 강의가 시작됐다. main(a0b0295) 코드로 오프라인 재현: 콜드 스타트 + 11/27 sync + 11/30 05:23 KST → 새 1개·복습 0개, 또는 새 0·복습 1개 둘 다 `startJob` 호출.
 - **수정**:

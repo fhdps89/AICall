@@ -83,7 +83,7 @@ test('geminiLiveProvider.ts source uses liveWire/liveKickoff without raw JSON.pa
   assert.equal(/type:\s*["']text_prompt["']/.test(src), false);
   assert.match(src, /export\s+const\s+CALL_KICKOFF_PROMPT\s*=/);
   assert.match(src, /shouldSendKickoff\s*\(/);
-  assert.match(src, /sendTextPrompt\s*\(\s*CALL_KICKOFF_PROMPT\s*\)/);
+  assert.match(src, /sendTextPrompt\s*\(\s*this\.options\?\.kickoffPrompt\s*\|\|\s*CALL_KICKOFF_PROMPT\s*\)/);
 });
 
 // Slow Blob mock to verify serial queue ordering across setupComplete -> wireWebSocketEvents transition.

@@ -34,6 +34,7 @@ import {
 import { decideGoAwayReconnect, isSetupRejection, parseGoAwayTimeLeftMs } from "./liveReconnect";
 import { MAX_KICKOFF_ATTEMPTS, keepsCallState, shouldSendKickoff, isTutorOutput } from "./liveKickoff";
 import { isCorrectionMemoEnabled } from "../settings/correctionMemoSetting";
+import { DEFAULT_CALL_KICKOFF_PROMPT } from "../../data/lessonPromptBuilder";
 import {
   appendMemoToSystemPrompt,
   detectCompression,
@@ -60,9 +61,9 @@ import {
 /**
  * 새 통화 연결 직후 튜터가 사용자 발화를 기다리지 않고 먼저 인사하도록 유도하는 초기 신호.
  * transcriptItems / Firestore liveTranscript 에는 기록하지 않는다.
+ * 통화 화면은 과 제목이 들어간 options.kickoffPrompt 를 넘기고, 없을 때만 이 기본 문구를 보낸다.
  */
-export const CALL_KICKOFF_PROMPT =
-  "(The call has just connected. Greet me now and start today's lesson exactly as your instructions say. Do not wait for me to speak first.)";
+export const CALL_KICKOFF_PROMPT = DEFAULT_CALL_KICKOFF_PROMPT;
 
 const CONNECT_CANCELLED_CODE = "LIVE_CONNECT_CANCELLED";
 
@@ -812,7 +813,7 @@ export class GeminiLiveProvider implements LiveProvider {
       return;
     }
     console.log(`[Live] stage=kickoff_greeting trigger=${trigger} wire=${c.wire}`);
-    const sent = this.sendTextPrompt(CALL_KICKOFF_PROMPT);
+    const sent = this.sendTextPrompt(this.options?.kickoffPrompt || CALL_KICKOFF_PROMPT);
     c.kickoffSent = sent;
     if (sent) {
       this.kickoffAttempts++;

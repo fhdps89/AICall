@@ -32,7 +32,8 @@ test('lesson prompt wrapper is short English (re-billed every Live turn) for eve
     // Was ~1,550 chars with ~710 Hangul chars of fixed rules; now English only (goal/lesson titles excluded).
     const rules = wrapper.replace(g.title, '').replace(g.why, '');
     // PR-12 (PG-08): the Bluey lesson notes (episode theme, practice lines) and its accent rule are part of the wrapper.
-    const limit = g.id === 'bluey' ? 2400 : 1800;
+    // 11/30 topic/language lock: + the English-only block on top (~630 chars) and the fixed-lesson rule.
+    const limit = g.id === 'bluey' ? 3100 : 2500;
     assert.ok(wrapper.length <= limit, `wrapper too long for ${g.id}: ${wrapper.length}`);
     assert.doesNotMatch(rules.replace(/Lesson \d+: .*/g, ''), /[\uac00-\ud7a3]/, `Hangul left in fixed rules for ${g.id}`);
   }
