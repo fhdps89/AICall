@@ -72,7 +72,8 @@ export function mapMicErrorReason(err: unknown): MicFailReason {
 }
 
 export const WRITTEN_ANSWER_MAX_LENGTH = 500;
-export const WRITTEN_ANSWER_PREFIX = "The learner answers in writing: ";
+/** The reminder rides on every written turn: a Korean answer would otherwise pull the tutor's reply into Korean. */
+export const WRITTEN_ANSWER_PREFIX = "The learner answers in writing (reply in English only): ";
 
 export interface FormattedWrittenAnswer {
   displayText: string;

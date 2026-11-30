@@ -22,7 +22,7 @@ import type { GoalData } from '../src/services/firebase/db.ts';
 // 11/30 call: travel lesson 2 tutor asked "What is today's topic?", then answered in Spanish and Korean.
 const ph = DEFAULT_PROMPT_PLACEHOLDERS;
 const goal = (id: string) => DEFAULT_GOALS.find((g) => g.id === id)!;
-const ENGLISH_HEADER = /^\[Language: English only\b/;
+const ENGLISH_HEADER = /^RESPOND IN ENGLISH\. YOU MUST RESPOND UNMISTAKABLY IN ENGLISH\.\n/;
 
 test('travel lesson 2 call prompt: no scene picking, today lesson named', () => {
   const p = buildTodayLessonSystemPrompt(goal('travel'), 2, ph, []);
@@ -57,7 +57,7 @@ test('every track: English-only block comes first, before [Today\'s lesson]; no 
     for (const idx of [1, 2, g.lessons.length]) {
       const p = buildTodayLessonSystemPrompt(g, idx, ph, []);
       assert.match(p, ENGLISH_HEADER, `${g.id} ${idx}: first line`);
-      const langAt = p.indexOf('[Language: English only');
+      const langAt = p.indexOf('RESPOND IN ENGLISH.');
       const lessonAt = p.indexOf("[Today's lesson]");
       assert.ok(langAt === 0 && lessonAt > langAt, `${g.id} ${idx}`);
       const block = p.slice(0, lessonAt);

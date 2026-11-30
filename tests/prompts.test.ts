@@ -64,7 +64,8 @@ test('lesson prompt keeps spoken/friendly style and formats review mistakes in E
   ]);
   assert.match(p, /spoken, concise, friendly/);
   assert.match(p, /Review mistakes \(wrong -> correct\)\. Naturally create chances/);
-  assert.match(p, /1\. "I go yesterday" -> "I went yesterday" \(past tense\)/);
+  assert.match(p, /1\. "I go yesterday" -> "I went yesterday"$/m);
+  assert.doesNotMatch(p, /past tense/, 'the review reason is not sent to the call');
   const empty = buildTodayLessonSystemPrompt(goal('opic'), 1, ph, []);
   assert.match(empty, /Review mistakes: none yet\. Focus on the new lesson\./);
 });

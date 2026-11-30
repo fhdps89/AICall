@@ -233,9 +233,9 @@ test("GeminiLiveProvider skipMic skips getUserMedia and sendTextPrompt returns s
       .filter((m) => m.type === "text_prompt");
     // connect() now also sends the tutor kickoff as text_prompt; assert the written answer is present.
     const textPromptMsg = textPrompts.find((m) =>
-      String(m.text).startsWith("The learner answers in writing:")
+      String(m.text).startsWith(WRITTEN_ANSWER_PREFIX)
     );
-    assert.equal(textPromptMsg?.text, "The learner answers in writing: I work at a shipyard.");
+    assert.equal(textPromptMsg?.text, `${WRITTEN_ANSWER_PREFIX}I work at a shipyard.`);
 
     // Closed socket: sendTextPrompt must return false and send nothing.
     lastSocket.readyState = 3;

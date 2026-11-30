@@ -4,6 +4,19 @@
 
 ---
 
+### [2026-11-30 KST] 통화 영어 답 강화 (PR #89 배포 뒤 QA 후속)
+- **배경**: PR #89 배포(main 3f7d881) 뒤 11/30 21:41 KST QA 통화(기본 엔진 direct, ctx=on, 글 입력, OPIc(AL) 8과)에서 학습자가 글로 「아니야, 스톱」을 보내자 튜터가 「알겠습니다, 중단할게요. 다음으로 어떤 내용을 이어서 진행할까요?」로 한국어로만 답했고(같은 입력에 PoC 엔진은 영어), 첫 인사에 아랍어 단어(كيف)가 섞였다.
+- **원인 확인**: (1) 영어 블록은 직접 경로 `systemInstruction`에 잘림 없이 들어간다(`buildDirectSetup`이 `options.systemPrompt` 그대로, `systemPromptForSetup`도 자르지 않음; peakPrompt 970 토큰이 프롬프트+킥오프 추정치와 맞음). (2) 시스템 지시에 앱이 만든 한국어 문장이 섞였다: `lessonPromptBuilder.ts` `Goal: ${goal.title} (${goal.why})`(why는 네 트랙 모두 한국어, 제목도 필리·여행·Bluey는 한국어), 복습 실수 `(${m.reason})`(복기가 한국어로 만든 이유). (3) 글 답변은 `micCheck.ts` `The learner answers in writing: ` + 원문으로 `realtimeInput.text`에 들어가 마지막 사용자 턴이 한국어이고 언어 단서가 없다. (4) 영어 규칙이 공식 권장 문구가 아니다. 공식 문서(ai.google.dev Live API best practices, Language guidelines, 2026-11-30 확인): "If you want the model to respond in a specific language, include the following instruction in your system instructions: RESPOND IN {OUTPUT_LANGUAGE}. YOU MUST RESPOND UNMISTAKABLY IN {OUTPUT_LANGUAGE}." 네이티브 오디오는 언어 코드 지정 미지원(capabilities)이라 `LIVE_LANGUAGE_CODE=null` 유지. (5) 재연결 요약(`buildConversationSummaryPrompt`) 지시문이 한국어였다(이번 통화와 무관한 같은 종류 원인).
+- **수정**:
+  1. `src/data/lessonPromptBuilder.ts`: 영어 블록 첫 줄을 `RESPOND IN ENGLISH. YOU MUST RESPOND UNMISTAKABLY IN ENGLISH.`로, 나머지는 뜻을 유지해 줄이고 「Korean in these instructions (learner notes, topics, weak points) is reference only; say it in English.」 추가(628→607자). Goal 줄은 `callGoalName`(opic·philly·travel·bluey 영어 이름, 모르는 트랙은 한글 없는 제목 또는 "English practice"). 복습 실수 줄에서 reason 제외.
+  2. `src/ui/call/micCheck.ts`: `WRITTEN_ANSWER_PREFIX`를 `The learner answers in writing (reply in English only): `로(직접·중계 둘 다 같은 함수). 화면 표시 텍스트는 그대로.
+  3. `src/services/providers/geminiLiveProvider.ts`: 재연결 요약 지시문을 `[Context restored after a reconnect: continue naturally from the recent turns below. Reply in English only.]`로.
+- **영향**: OPIc 8과(복습 실수 2개) 통화 프롬프트 4304→4220자, 네 트랙 모두 줄어듦. 글 답변 턴마다 24자 늘어남. `defaultGoals.ts` 원문·저장 데이터·홈 「프롬프트 보기」는 그대로. 학습자 데이터(서베이 토픽 기본값, 자동 약점의 한국어 이유, 코치 메모)의 한국어는 남고 블록의 「참고용」 줄로만 막는다.
+- **테스트**: `tests/callEnglishReplyGuard.test.ts` 신규 8건(네 트랙 첫 줄 권장 문구, 블록 길이 ≤ PR #89, OPIc 8과 한국어 reason 넣어도 서베이 토픽 줄 밖 한글 0, main 프롬프트 재구성 대비 길이 감소, 트랙 영어 이름·폴백, 원문 상수 불변, 글 답변 리마인더·표시 텍스트, 재연결 요약 영어·10턴). `callLanguageTopicLock`·`prompts`·`micCheck` 테스트 소폭 갱신. `npm test` 1189/1189, `tsc`(앱·서버)·`vite build` 통과. Gemini API 호출 0회.
+- **사용 모델**: 구현 Claude CLI `claude-opus-5-5` high, 1차 검증 agy `gemini-4-neon-medium`(10/10), 문서·PR Engineering Lead(Grok Bot).
+
+---
+
 ### [2026-11-30 KST] 통화 영어 고정·과 고정 (11/30 21:00 통화 후속)
 - **배경**: 11/30 21:00 KST 일반 모드 통화에서 ① 여행 2과 「USA: renting a car and a problem with the booking」인데 튜터가 "What is today's topic?"이라고 물었고 ② "Okay, here we go" 뒤 스페인어로 말했으며 ③ 한국어 「아니야… 스톱」 뒤 한국어로 답했다. 원인: PR-11의 통화용 프롬프트 축소(`slimTutorPromptForCall`)가 `----` 위 원문을 그대로 남겨 여행·필리 프롬프트의 `SCENES (I name one, or say "Surprise me")`·`Ask: "Replay, or new scene?"`(학습자가 장면을 고른다)가 통화에 들어갔고, 킥오프(`CALL_KICKOFF_PROMPT`)는 과 제목을 말하지 않았다. 영어 규칙은 앱 규칙 끝의 한 줄("Speak English; use Korean only briefly for a word meaning when asked.")뿐이라 한국어 답을 허용했고, `gemini-3.8-live`(네이티브 오디오)는 언어를 스스로 고른다.
 - **수정**:
