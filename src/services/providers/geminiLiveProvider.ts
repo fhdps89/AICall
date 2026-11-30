@@ -1127,7 +1127,7 @@ export class GeminiLiveProvider implements LiveProvider {
       .map((item) => `${item.role === "user" ? "Student" : "Tutor"}: ${item.text}`)
       .join("\n");
 
-    const withHistory = `${basePrompt}\n\n[이전 대화 맥락 복원: 이전 세션 연결이 끊겨 새 세션으로 자동 전환되었습니다. 아래 이전 대화 내용을 숙지하고 학생에게 끊김 없이 자연스럽게 대화를 이어가세요]:\n${summary}`;
+    const withHistory = `${basePrompt}\n\n[Context restored after a reconnect: continue naturally from the recent turns below. Reply in English only.]\n${summary}`;
     return isCorrectionMemoEnabled()
       ? appendMemoToSystemPrompt(withHistory, this.correctionMemo)
       : withHistory;

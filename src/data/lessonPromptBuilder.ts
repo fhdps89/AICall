@@ -57,13 +57,15 @@ export function stripTopicChoiceForCall(lines: string[]): string[] {
 
 /**
  * First block of the call prompt. Native-audio Live models pick the spoken language themselves (no languageCode), so
- * English is pinned here in the system instruction; it outranks the tutor prompt and the app rules below.
+ * English is pinned here in the system instruction; it outranks the tutor prompt and the app rules below. The first
+ * line is the Live API best-practices wording for a fixed output language.
  */
-const ENGLISH_ONLY_BLOCK = `[Language: English only - overrides everything below]
-- Speak only English the whole call (every reply, greeting, filler). Never switch to Korean, Spanish or any other language, not even one sentence.
-- If the learner speaks Korean or something that sounds like another language, understand it but answer in English; restate Korean in simple English (e.g. "You mean 'no, stop' - okay, let's stop.") and go on.
-- Treat short or unclear speech (e.g. "Okay, here we go") as English and reply in English.
-- Explain word meanings in simple English, even if the tutor prompt says "in Korean". The learner may use Korean; you never do.`;
+const ENGLISH_ONLY_BLOCK = `RESPOND IN ENGLISH. YOU MUST RESPOND UNMISTAKABLY IN ENGLISH.
+- This overrides everything below. Every reply, greeting and filler is English. Never switch to Korean, Spanish or any other language, not even one word.
+- Korean in these instructions (learner notes, topics, weak points) is reference only; say it in English.
+- If the learner speaks or writes Korean or another language, answer in English (e.g. "You mean 'no, stop' - okay, let's stop.").
+- Treat short or unclear speech (e.g. "Okay, here we go") as English.
+- Explain word meanings in simple English, even if the tutor prompt says "in Korean".`;
 
 /** Kickoff text when the lesson is unknown (also the Live providers' default, CALL_KICKOFF_PROMPT). */
 export const DEFAULT_CALL_KICKOFF_PROMPT =
@@ -113,6 +115,21 @@ export function lessonNotesBlock(goal: Pick<GoalData, "id" | "type">, lesson: Go
   return lines.join("\n");
 }
 
+/** English track names for the call's Goal line; the stored goal title / why may be Korean and stay as they are. */
+const CALL_GOAL_NAMES: Record<string, string> = {
+  opic: "OPIc speaking (target AL)",
+  philly: "Business English for Hanwha Philly Shipyard",
+  travel: "Travel English for the USA and Australia",
+  bluey: "Listening to Bluey (Australian kids' cartoon)",
+};
+
+export function callGoalName(goal: Pick<GoalData, "id" | "type" | "title">): string {
+  const known = CALL_GOAL_NAMES[goal.type || goal.id];
+  if (known) return known;
+  const title = (goal.title || "").trim();
+  return title && !/[\u3131-\u318e\uac00-\ud7a3]/.test(title) ? title : "English practice";
+}
+
 /**
  * Builds the "오늘 수업 지시서" system prompt for Gemini Live (B-2 requirement 4)
  * Contains:
@@ -145,7 +162,8 @@ export function buildTodayLessonSystemPrompt(
 
   if (targetMistakes.length > 0) {
     const list = targetMistakes
-      .map((m, idx) => `${idx + 1}. "${m.myPhrase}" -> "${m.naturalPhrase}" (${m.reason})`)
+      // The reason is a Korean sentence from the review; it stays out of the call so the prompt stays English.
+      .map((m, idx) => `${idx + 1}. "${m.myPhrase}" -> "${m.naturalPhrase}"`)
       .join("\n");
 
     mistakesInstruction = `Review mistakes (wrong -> correct). Naturally create chances for the learner to use the correct forms:\n${list}`;
@@ -155,7 +173,7 @@ export function buildTodayLessonSystemPrompt(
   return `${ENGLISH_ONLY_BLOCK}
 
 [Today's lesson]
-Goal: ${goal.title} (${goal.why})
+Goal: ${callGoalName(goal)}
 Lesson ${currentLesson.index}: ${currentLesson.title}
 ${mistakesInstruction}${notes ? `\n${notes}` : ""}
 
