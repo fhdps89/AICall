@@ -29,7 +29,7 @@ import {
   MistakeData,
 } from "../../services/firebase/db";
 import { PromptPlaceholders } from "../../data/promptCustomizer";
-import { buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
+import { buildCallKickoffPrompt, buildTodayLessonSystemPrompt } from "../../data/lessonPromptBuilder";
 import { pickReviewTargets } from "../../services/mistakes/mistakeLoadState";
 import { createLiveProvider } from "../../services/providers";
 import { LiveCommand, LiveProvider, LiveTranscriptItem } from "../../services/providers/types";
@@ -280,9 +280,12 @@ export const NewCallScreen: React.FC<NewCallScreenProps> = ({
         );
         const sameCall = connectCountRef.current > 0;
         connectCountRef.current += 1;
+        // Stored English lesson title; "Lesson N" if none (the screen's own fallback title is Korean).
+        const kickoffLesson = goal.lessons.find((l) => l.index === lessonIndex);
         return provider.connect({
         sessionId: currentSessionId,
         systemPrompt,
+        kickoffPrompt: buildCallKickoffPrompt({ index: lessonIndex, title: kickoffLesson?.title || "" }),
         voiceName,
         goalType: goal.type || goal.id,
         sameCall,

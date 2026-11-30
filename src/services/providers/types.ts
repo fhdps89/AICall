@@ -34,6 +34,8 @@ export interface LiveSessionOptions {
   voiceName?: string;
   /** Track type of the lesson ("opic", "philly", ...); picks the wording of the control buttons (CL-16). */
   goalType?: string;
+  /** First-turn text naming today's lesson (buildCallKickoffPrompt); CALL_KICKOFF_PROMPT when absent. */
+  kickoffPrompt?: string;
   onMediaStreamReady?: (stream: MediaStream) => void;
   /** Mic failed; the session stays connected. Show guidance only. */
   onMicWarning?: (message: string) => void;

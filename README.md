@@ -26,6 +26,7 @@ AI 튜터와 영어로 통화하고, 통화에서 **틀린 말을 틀린 그대�
 | 3단계 | 개인화·통화 품질(2026-11-29): 복기 결과가 다음 통화의 「Recent weak points」로 자동 들어가고(직접 쓴 값이 있으면 그 값 우선), 프롬프트·과 목록 개선이 진도를 그대로 둔 채 기존 사용자에게도 반영됨. Bluey·호주 여행 과는 호주 억양 연습이 가능. 설정에서 시간대(예: 필라델피아)를 고르면 요일 루틴·오늘 트랙이 그 시간대로 바뀜(아침 강의 발송은 한국 시간 그대로). 통화 중 GoAway 때 문장 중간에 끊지 않고, 재연결이 계속 실패하면 「끝내고 복기」를 고를 수 있음. 복기 화면에 「추가로 찾은 표현」과 「이건 내가 한 말이 아니에요」 신고 추가 | `src/data/weakPoints.ts`, `src/data/timeZone.ts`, `src/services/providers/liveReconnect.ts`, `src/ui/review/ReviewModal.tsx` |
 | 3단계 | 마무리 정리(2026-11-29): 일시중지한 트랙은 트랙 고르기에서 빠지고, 통화에는 지금 트랙의 복습 실수가 먼저 들어감. 진도를 확인하는 중에 과를 바꾸면 조용히 닫히지 않고 안내가 뜸. 「다했어요」·「모범답안」 버튼은 OPIc가 아닌 트랙에서 회화 연습 문구로 나옴. 통화를 끝내면 바로 연결이 끊기고 저장됨. 설정의 알림 주소는 열자마자 보이고, 일주일 지난 강의 백업은 자동 정리 | `src/services/mistakes/hideReported.ts`, `src/services/providers/controlCommandPrompt.ts`, `server/feedPrune.ts` |
 | 3단계 | 통화 없는 날(2026-11-30): 직전 강의 이후 통화로 만든 새 실수가 없으면 아침 강의를 만들지도, 텔레그램으로 보내지도 않음(복습 실수만으로는 만들지 않음). 앱에서 직접 만들기·「다시 만들기」는 그대로 | `server/feed.ts` |
+| 3단계 | 통화 영어 고정·과 고정(2026-11-30): 튜터는 한국어를 알아듣되 모든 답을 영어로만 하고(프롬프트 맨 위 규칙, `gemini-3.8-live`는 언어 코드 지정을 지원하지 않아 시스템 지시로 고정), 오늘 과로 바로 시작하며 주제·장면을 묻지 않음(첫 턴 지시에 과 제목 포함, 통화 프롬프트에서 장면 고르기 문구 제거) | `src/data/lessonPromptBuilder.ts`, `src/services/providers/geminiLiveProvider.ts`, `src/ui/call/NewCallScreen.tsx` |
 
 ## 모델
 

@@ -267,7 +267,7 @@ export class CascadePocProvider implements PocCapableProvider {
           reject(e);
         },
       };
-      if (!this.sendTextPrompt(CALL_KICKOFF_PROMPT)) {
+      if (!this.sendTextPrompt(this.options?.kickoffPrompt || CALL_KICKOFF_PROMPT)) {
         this.firstAudioWaiter.reject(cascadeError("POC_KICKOFF_SEND_FAILED", "kickoff not sent"));
       }
     });
