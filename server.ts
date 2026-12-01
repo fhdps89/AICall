@@ -28,6 +28,7 @@ import { buildQuizGradePrompt } from './server/quizGradePrompt.ts';
 import { LIVE_MODEL, TEXT_MODEL, GEMINI_STT_MODEL, GEMINI_TTS_LITE_MODEL } from './src/config/models.ts';
 import { LIVE_LANGUAGE_CODE, normalizeVoiceName } from './src/config/voices.ts';
 import { buildLiveConfigAttempts, finishUpstreamAttempt, isActiveUpstreamAttempt } from './server/liveConfig.ts';
+import { buildLiveTokenConfig } from './server/liveToken.ts';
 import { handleQuizMeaningKo } from './server/quizMeaning.ts';
 import { buildLiveMemoClientContent } from './src/services/call/correctionMemo.ts';
 import { handleCascadeConnection } from './server/cascadeWs.ts';
@@ -371,15 +372,10 @@ app.post('/api/gemini/token', requireAuth, geminiLimit, async (req: Request, res
 
     if (typeof (ai as any).authTokens?.create === 'function') {
       const now = Date.now();
+      // CL-15: the token only opens the Live model the app uses. Only the model is locked (fieldMask "model");
+      // the client still sets systemInstruction, voice and the rest per call (server/liveToken.ts).
       const token = await (ai as any).authTokens.create({
-        config: {
-          uses: 1,
-          expireTime: new Date(now + 30 * 60 * 1000).toISOString(),
-          newSessionExpireTime: new Date(now + 60 * 1000).toISOString(),
-          // CL-15: the token only opens the Live model the app uses. Only the model is locked; the client still
-          // sets systemInstruction, voice and the rest per call, so a mismatch cannot reject a normal connect.
-          liveConnectConstraints: { model: LIVE_MODEL },
-        },
+        config: buildLiveTokenConfig(LIVE_MODEL, now),
       });
 
       const tokenName = typeof token?.name === 'string' ? token.name : (typeof token === 'string' ? token : null);

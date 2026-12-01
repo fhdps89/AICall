@@ -150,7 +150,10 @@ test("PG-17: 부팅 기본 프로필의 feedSecret은 generateFeedSecret()", () 
 test("CL-15: 임시 토큰은 Live 모델로 제한하고, 클라이언트가 같은 모델로 연결한다", () => {
   const server = src("server.ts");
   const call = server.slice(server.indexOf("authTokens.create({"), server.indexOf("const tokenName"));
-  assert.match(call, /liveConnectConstraints: \{ model: LIVE_MODEL \}/);
+  // 12/1: the constraints live in server/liveToken.ts with lockAdditionalFields: [] (only the model is locked).
+  assert.match(call, /config: buildLiveTokenConfig\(LIVE_MODEL, now\)/);
+  assert.match(src("server/liveToken.ts"), /liveConnectConstraints: \{ model \}/);
+  assert.match(src("server/liveToken.ts"), /lockAdditionalFields: \[\]/);
   assert.match(src("src/services/providers/geminiLiveProvider.ts"), /model: LIVE_MODEL/);
 });
 
