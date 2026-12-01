@@ -4,6 +4,13 @@
 
 ---
 
+### [2026-12-01 KST] 직접 연결 통화가 수업 지시서를 받지 못하던 문제 (임시 토큰 fieldMask)
+- **증상**: 12/1 12:03 KST 실제 통화(세션 call-1796094185732, connectionPath direct, travel 2과)에서 튜터가 과 제목을 모른 채 일반 수업을 시작했고, 학습자 「Tá, OK.」 뒤 포르투갈어로 답했다. 11/30 21:00 실제 통화와 21:41 QA(직접 연결)도 같은 계열. 같은 지시서(3,749자)를 쓴 cascade 경로 재현(12/1 12:3x, 키는 서버에만 있음)은 2과를 말하고 영어를 지켰다.
+- **원인**: PR-13(3d1bdf1, 11/30 08:02 배포)이 `/api/gemini/token`에 `liveConnectConstraints: { model: LIVE_MODEL }`만 넣었다. `lockAdditionalFields`가 없으면 SDK(@google/genai 2.24.0)는 `bidiGenerateContentSetup`을 `fieldMask` 없이 보낸다(오프라인 재현). API 문서(ai.google.dev/api/live, AuthToken.fieldMask)는 이 경우 「setup 전체를 토큰에서 가져오고, 연결의 setup 메시지는 무시」한다고 적고, Live Translate 문서는 이 경우 클라이언트의 system_instruction을 무시한다고 명시한다. 근거 수치: 11/30 21:41 QA(직접 연결)의 peakPrompt 970토큰이 그 통화 지시서 하나(OPIc 8과 1,037토큰 + 킥오프 58, Gemma 3 토크나이저 = Gemini 2.0 계열 토크나이저)보다 작다. 지시서가 들어갔다면 불가능한 값.
+- **수정**: `server/liveToken.ts` `buildLiveTokenConfig`에 `lockAdditionalFields: []`를 넣어 SDK가 `fieldMask: "model"`을 보내게 했다. 모델만 잠기고 systemInstruction·음성·받아쓰기·압축은 클라이언트 setup을 따른다(CL-15 원래 의도). 만료 시간(30분·새 세션 60초)과 `uses: 1`은 그대로.
+- **테스트**: `tests/liveTokenFieldMask.test.ts` 4건(실제 SDK 요청 빌더를 fetch 스텁으로 돌려 `fieldMask: "model"` 확인, 옛 설정은 fieldMask 없음 회귀, 만료 시간, server.ts가 빌더를 씀). `tests/pr13P3Cleanup.test.ts` CL-15 갱신. `npm test` 1193/1193, `tsc`(앱·서버)·`vite build` 통과. Gemini 호출 0회.
+- **남은 확인**: 받아쓰기는 이번 통화에도 동작해 「setup 전체 무시」 문구와 완전히 맞지는 않는다(문서와 포럼 보고는 system_instruction 무시를 명시). 배포 뒤 직접 연결 통화 1회로 첫 인사에 과 제목이 나오는지, [live-usage] peakPrompt가 지시서 크기(약 900토큰) 이상인지 확인.
+
 ### [2026-11-30 KST] 통화 영어 답 강화 (PR #89 배포 뒤 QA 후속)
 - **배경**: PR #89 배포(main 3f7d881) 뒤 11/30 21:41 KST QA 통화(기본 엔진 direct, ctx=on, 글 입력, OPIc(AL) 8과)에서 학습자가 글로 「아니야, 스톱」을 보내자 튜터가 「알겠습니다, 중단할게요. 다음으로 어떤 내용을 이어서 진행할까요?」로 한국어로만 답했고(같은 입력에 PoC 엔진은 영어), 첫 인사에 아랍어 단어(كيف)가 섞였다.
 - **원인 확인**: (1) 영어 블록은 직접 경로 `systemInstruction`에 잘림 없이 들어간다(`buildDirectSetup`이 `options.systemPrompt` 그대로, `systemPromptForSetup`도 자르지 않음; peakPrompt 970 토큰이 프롬프트+킥오프 추정치와 맞음). (2) 시스템 지시에 앱이 만든 한국어 문장이 섞였다: `lessonPromptBuilder.ts` `Goal: ${goal.title} (${goal.why})`(why는 네 트랙 모두 한국어, 제목도 필리·여행·Bluey는 한국어), 복습 실수 `(${m.reason})`(복기가 한국어로 만든 이유). (3) 글 답변은 `micCheck.ts` `The learner answers in writing: ` + 원문으로 `realtimeInput.text`에 들어가 마지막 사용자 턴이 한국어이고 언어 단서가 없다. (4) 영어 규칙이 공식 권장 문구가 아니다. 공식 문서(ai.google.dev Live API best practices, Language guidelines, 2026-11-30 확인): "If you want the model to respond in a specific language, include the following instruction in your system instructions: RESPOND IN {OUTPUT_LANGUAGE}. YOU MUST RESPOND UNMISTAKABLY IN {OUTPUT_LANGUAGE}." 네이티브 오디오는 언어 코드 지정 미지원(capabilities)이라 `LIVE_LANGUAGE_CODE=null` 유지. (5) 재연결 요약(`buildConversationSummaryPrompt`) 지시문이 한국어였다(이번 통화와 무관한 같은 종류 원인).
