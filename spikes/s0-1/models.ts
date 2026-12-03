@@ -37,7 +37,7 @@ export function resolveGeminiApiKey(env: EnvMap): { envName: string; apiKey: str
 
 
 export const SPIKE_MODEL_IDS = {
-  live: 'gemini-3.8-live', // TODO(S0-1): confirm
+  live: 'gemini-4-live', // 찬식님 2026-12-03 t752u: 비교 없이 Live 엔진을 Gemini 4 Live로 사용. STT·TTS는 그대로.
   transcribe: 'gemini-3.5-transcribe', // TODO(S0-1): confirm
   flash: 'gemini-3.8-flash', // TODO(S0-1): confirm
   ttsFlex: 'gemini-3.8-flash-tts', // TODO(S0-1): confirm TTS model ID & Flex tier
