@@ -132,3 +132,5 @@ npx tsx spikes/s2-1/instruction-question.ts
 키는 `ONCALL_V2_GEMINI_API_KEY`를 먼저 보고, 없으면 `GEMINI_API_KEY`를 쓴다. 결과는 한 줄이다.
 
 `gemini-4-live`는 Live 통화에만 쓰고, `countTokens`는 지원하지 않는다. 지시서 토큰 수는 `COUNT_TOKENS_MODEL_ID`(`gemini-3.8-flash`)의 countTokens로 센다. 오프라인 토큰 추정은 쓰지 않는다.
+
+Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안치]`, `LIVE_CONNECT_TIMEOUT_MS`)가 지나면 실패로 끝난다. SDK `live.connect` 자체는 그때 reject하지 않는다.

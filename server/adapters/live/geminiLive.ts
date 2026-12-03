@@ -44,13 +44,25 @@ export function dispatchGeminiMessage(msg: LiveServerMessage, handlers: LiveSock
   }
 }
 
+/**
+ * SDK `live.connect`는 소켓이 열리고 `setupComplete`가 올 때까지 기다린다.
+ * 그 두 Promise는 resolve만 하고 reject하지 않는다(@google/genai 2.24.0).
+ * 핸드셰이크 실패나 setup 전 종료는 onerror·onclose로만 오므로, setup 전에는 그 콜백과 시간 제한으로 init을 거절한다.
+ * 시간 제한은 [제안치] 15초다.
+ */
+export const LIVE_CONNECT_TIMEOUT_MS = 15_000;
+
 class GeminiLiveSocket implements LiveSocket {
   private session: Session | null = null;
   private inited = false;
+  private established = false;
+  private abandoned = false;
+  private rejectSetup: ((error: Error) => void) | null = null;
 
   constructor(
     private readonly ai: GeminiLiveClient,
     private readonly handlers: LiveSocketHandlers,
+    private readonly connectTimeoutMs: number,
   ) {}
 
   async init(setup: LiveSetup): Promise<void> {
@@ -58,8 +70,19 @@ class GeminiLiveSocket implements LiveSocket {
       throw new Error('GeminiLiveSocket.init called twice');
     }
     this.inited = true;
+
+    const beforeSetupFailure = new Promise<never>((_resolve, reject) => {
+      this.rejectSetup = reject;
+    });
+    // 성공한 연결 뒤에 시간 제한이 이 Promise를 거절해도 unhandled rejection이 되지 않게 한다.
+    void beforeSetupFailure.catch(() => undefined);
+
+    const timer = setTimeout(() => {
+      this.failBeforeSetup('live connect timeout');
+    }, this.connectTimeoutMs);
+
     // SDK의 live.connect가 setup 메시지를 소켓당 한 번 보낸다. 지시서는 systemInstruction으로만 간다.
-    this.session = await this.ai.live.connect({
+    const connectPromise = this.ai.live.connect({
       model: modelIdForRole('live'),
       config: {
         responseModalities: [Modality.AUDIO],
@@ -74,16 +97,65 @@ class GeminiLiveSocket implements LiveSocket {
       },
       callbacks: {
         onmessage: (msg) => {
+          if (this.abandoned) return;
           dispatchGeminiMessage(msg, this.handlers);
         },
         onerror: (err) => {
-          this.handlers.onError(err.message || 'live_ws_error');
+          const detail = err.message || 'live_ws_error';
+          if (!this.established) {
+            this.failBeforeSetup(detail);
+            return;
+          }
+          if (this.abandoned) return;
+          this.handlers.onError(detail);
         },
         onclose: () => {
+          if (!this.established) {
+            this.failBeforeSetup('live_ws_closed_before_setup');
+            return;
+          }
+          if (this.abandoned) return;
           this.handlers.onClose();
         },
       },
     });
+
+    try {
+      const session = await Promise.race([connectPromise, beforeSetupFailure]);
+      if (this.abandoned) {
+        try {
+          session.close();
+        } catch {
+          // 이미 닫힌 소켓
+        }
+        throw new Error('live socket closed before setup');
+      }
+      this.established = true;
+      this.session = session;
+    } catch (error) {
+      this.abandoned = true;
+      void connectPromise.then(
+        (session) => {
+          if (this.session === session) return;
+          try {
+            session.close();
+          } catch {
+            // 이미 닫힌 소켓
+          }
+        },
+        () => undefined,
+      );
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.rejectSetup = null;
+    }
+  }
+
+  private failBeforeSetup(detail: string): void {
+    if (this.established || this.abandoned) return;
+    this.abandoned = true;
+    this.rejectSetup?.(new Error(detail));
   }
 
   sendAudio(pcm16k: Uint8Array): void {
@@ -97,6 +169,9 @@ class GeminiLiveSocket implements LiveSocket {
   }
 
   close(): void {
+    if (!this.established) {
+      this.failBeforeSetup('live socket closed before setup');
+    }
     const session = this.session;
     this.session = null;
     session?.close();
@@ -104,10 +179,13 @@ class GeminiLiveSocket implements LiveSocket {
 }
 
 export class GeminiLiveTransport implements LiveTransport {
-  constructor(private readonly ai: GeminiLiveClient) {}
+  constructor(
+    private readonly ai: GeminiLiveClient,
+    private readonly connectTimeoutMs: number = LIVE_CONNECT_TIMEOUT_MS,
+  ) {}
 
   connect(handlers: LiveSocketHandlers): LiveSocket {
-    return new GeminiLiveSocket(this.ai, handlers);
+    return new GeminiLiveSocket(this.ai, handlers, this.connectTimeoutMs);
   }
 }
 
@@ -119,12 +197,14 @@ export function reconnectBackoffMs(failedAttempts: number): number {
 export interface GeminiLiveEngineOptions {
   ai: GeminiLiveClient;
   clock: Clock;
+  /** setup 전 연결 시간 제한(ms). 기본 `LIVE_CONNECT_TIMEOUT_MS`. */
+  connectTimeoutMs?: number;
 }
 
 /** 운영용 Live 엔진(Gemini Live). 통화 한 건당 하나를 만든다. 시험은 실제 호출 없이 모의 엔진을 쓴다. */
 export function createGeminiLiveEngine(options: GeminiLiveEngineOptions): LiveEngine {
   return new LiveEngineCore({
-    transport: new GeminiLiveTransport(options.ai),
+    transport: new GeminiLiveTransport(options.ai, options.connectTimeoutMs ?? LIVE_CONNECT_TIMEOUT_MS),
     clock: options.clock,
     backoff: async (failedAttempts) => {
       await requestWait(reconnectBackoffMs(failedAttempts));

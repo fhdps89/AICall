@@ -162,3 +162,72 @@ describe('models SSOT', () => {
     expect(PRICING_RATES.liveOutAudioPer1M).toBe(12);
   });
 });
+
+describe('Gemini Live connect that never finishes setup', () => {
+  it('rejects start when the socket closes before setup, and end returns', async () => {
+    const ai = {
+      live: {
+        connect: (params: FakeConnect['params']) => {
+          queueMicrotask(() => {
+            params.callbacks?.onclose?.({} as never);
+          });
+          return new Promise<Session>(() => undefined);
+        },
+      },
+    } as unknown as GeminiLiveClient;
+    const engine = createGeminiLiveEngine({ ai, clock: new FixedClock(0), connectTimeoutMs: 5_000 });
+    await expect(engine.start(SESSION, instruction)).rejects.toThrow(/live connect failed: live_ws_closed_before_setup/);
+    const ended = await engine.end('network_drop');
+    expect(ended.end_reason).toBe('network_drop');
+  });
+
+  it('rejects start when setup never arrives before the connect timeout', async () => {
+    const ai = {
+      live: {
+        connect: () => new Promise<Session>(() => undefined),
+      },
+    } as unknown as GeminiLiveClient;
+    const engine = createGeminiLiveEngine({ ai, clock: new FixedClock(0), connectTimeoutMs: 30 });
+    await expect(engine.start(SESSION, instruction)).rejects.toThrow(/live connect timeout/);
+    const ended = await engine.end('network_drop');
+    expect(ended.end_reason).toBe('network_drop');
+  });
+
+  it('counts setup-before-close reconnects and stops at reconnect_exhausted', async () => {
+    let connectCount = 0;
+    const callbacks: Array<NonNullable<FakeConnect['params']['callbacks']>> = [];
+    const ai = {
+      live: {
+        connect: (params: FakeConnect['params']) => {
+          connectCount += 1;
+          if (params.callbacks) callbacks.push(params.callbacks);
+          if (connectCount === 1) {
+            const session = {
+              sendRealtimeInput: () => undefined,
+              sendClientContent: () => undefined,
+              close: () => undefined,
+            } as unknown as Session;
+            return Promise.resolve(session);
+          }
+          queueMicrotask(() => {
+            params.callbacks?.onclose?.({} as never);
+          });
+          return new Promise<Session>(() => undefined);
+        },
+      },
+    } as unknown as GeminiLiveClient;
+    const engine = createGeminiLiveEngine({ ai, clock: new FixedClock(0), connectTimeoutMs: 5_000 });
+    const events: LiveEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+    await engine.start(SESSION, instruction);
+    callbacks[0]?.onmessage?.(message({ sessionResumptionUpdate: { resumable: true, newHandle: 'HANDLE-1' } }));
+    callbacks[0]?.onclose?.({} as never);
+    await (engine as unknown as { settled(): Promise<void> }).settled();
+    expect(events.filter((e) => e.type === 'error')).toEqual([
+      { type: 'error', code: 'reconnect_exhausted', detail: expect.stringContaining('failures=5') },
+    ]);
+    expect(connectCount).toBe(1 + 5);
+    const ended = await engine.end('network_drop');
+    expect(ended.end_reason).toBe('reconnect_exhausted');
+  }, 15_000);
+});
