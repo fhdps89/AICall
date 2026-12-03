@@ -3,8 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
+import {
+  GenerateContentResponse,
+  GoogleGenAI,
+  Modality,
+  type GenerateContentParameters,
+  type LiveConnectParameters,
+  type Session,
+} from '@google/genai';
 import { describe, expect, it } from 'vitest';
+import { SPIKE_MODEL_IDS, TTS_SAMPLE_ENGLISH_TEXT } from '../spikes/s0-1/models.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const AIS_APP_ID = '1bc322d0-1646-4556-a8fb-a70e9638dc34';
@@ -60,6 +68,95 @@ describe('AIS app markers and SDK major', () => {
     const ai = new GoogleGenAI({ apiKey: 'FAKE_KEY_FOR_SHAPE_TEST' });
     expect(typeof ai.models.generateContent).toBe('function');
     expect(typeof ai.live.connect).toBe('function');
+  });
+
+  it('accepts the generateContent and live.connect argument shapes V2 actually passes (no network)', async () => {
+    // Argument objects match spikes/s0-1/main.ts (createModelProber, buildGeminiConnectLive).
+    // Typed as 2.x SDK parameters so a signature change fails typecheck, not just typeof.
+    const flashProbe: GenerateContentParameters = {
+      model: SPIKE_MODEL_IDS.flash,
+      contents: 'Reply with OK.',
+    };
+    const transcribeProbe: GenerateContentParameters = {
+      model: SPIKE_MODEL_IDS.transcribe,
+      contents: [
+        { text: 'Transcribe verbatim.' },
+        { inlineData: { mimeType: 'audio/wav', data: 'AAAA' } },
+      ],
+    };
+    const ttsProbe: GenerateContentParameters = {
+      model: SPIKE_MODEL_IDS.ttsFlex,
+      contents: TTS_SAMPLE_ENGLISH_TEXT,
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Kore' },
+          },
+        },
+      },
+    };
+    const liveProbe: LiveConnectParameters = {
+      model: SPIKE_MODEL_IDS.live,
+      callbacks: {
+        onmessage: () => {
+          /* no-op, same as the connection smoke probe */
+        },
+      },
+    };
+    const liveSession: LiveConnectParameters = {
+      model: SPIKE_MODEL_IDS.live,
+      config: {
+        responseModalities: [Modality.AUDIO],
+        sessionResumption: {},
+        contextWindowCompression: {
+          triggerTokens: '12000',
+          slidingWindow: { targetTokens: '6000' },
+        },
+      },
+      callbacks: {
+        onmessage: () => undefined,
+        onerror: () => undefined,
+        onclose: () => undefined,
+      },
+    };
+
+    const ai = new GoogleGenAI({ apiKey: 'FAKE_KEY_FOR_SHAPE_TEST' });
+    const contentCalls: GenerateContentParameters[] = [];
+    const liveCalls: LiveConnectParameters[] = [];
+    const sessionStub = {
+      close: () => undefined,
+      sendRealtimeInput: () => undefined,
+      sendClientContent: () => undefined,
+    };
+
+    ai.models.generateContent = (async (params: GenerateContentParameters) => {
+      contentCalls.push(params);
+      return new GenerateContentResponse();
+    }) as typeof ai.models.generateContent;
+    ai.live.connect = (async (params: LiveConnectParameters) => {
+      liveCalls.push(params);
+      return sessionStub as unknown as Session;
+    }) as typeof ai.live.connect;
+
+    await ai.models.generateContent(flashProbe);
+    await ai.models.generateContent(transcribeProbe);
+    await ai.models.generateContent(ttsProbe);
+    const session = await ai.live.connect(liveProbe);
+    session.close();
+    session.sendRealtimeInput({
+      audio: { data: 'AAAA', mimeType: 'audio/pcm;rate=16000' },
+    });
+    const live = await ai.live.connect(liveSession);
+    live.sendClientContent({ turns: [{ role: 'user', parts: [{ text: 'hi' }] }], turnComplete: true });
+
+    expect(contentCalls).toEqual([flashProbe, transcribeProbe, ttsProbe]);
+    expect(liveCalls).toEqual([liveProbe, liveSession]);
+    expect(liveCalls[1]?.config?.contextWindowCompression).toEqual({
+      triggerTokens: '12000',
+      slidingWindow: { targetTokens: '6000' },
+    });
+    expect(liveCalls[1]?.config?.responseModalities).toEqual([Modality.AUDIO]);
   });
 
   it('keeps metadata.json with the server-side Gemini capability', () => {
