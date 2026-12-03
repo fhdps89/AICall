@@ -456,30 +456,43 @@ export class GoogleDriveStore implements DriveStore {
     }));
   }
 
-  async listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number }>> {
+  async listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number; trashed: boolean }>> {
     const escapedId = escapeDriveQueryLiteral(folderId);
-    const query = `'${escapedId}' in parents and trashed = false`;
-    const url = `${DRIVE_FILES_URL}?q=${encodeURIComponent(query)}&fields=files(id,name,size)&pageSize=100`;
-    const res = await this.requestWithRetry((token) => ({
-      url,
-      init: {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
+    // 휴지통 파일도 돌려준다. 만료된 녹음이 휴지통에 있으면 영구 삭제하고 메타를 비운다.
+    const query = `'${escapedId}' in parents`;
+    const results: Array<{ id: string; name: string; size: number; trashed: boolean }> = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const url = `${DRIVE_FILES_URL}?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,size,trashed)&pageSize=1000${tokenParam}`;
+      const res = await this.requestWithRetry((token) => ({
+        url,
+        init: {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      },
-    }));
+      }));
 
-    const json = await parseJsonSafe(res);
-    const files = Array.isArray(json?.files) ? json.files : [];
-    return files.map((item) => {
-      const rec = (item ?? {}) as { id?: unknown; name?: unknown; size?: unknown };
-      return {
-        id: typeof rec.id === 'string' ? rec.id : '',
-        name: typeof rec.name === 'string' ? rec.name : '',
-        size: Number(rec.size ?? 0),
-      };
-    });
+      const json = await parseJsonSafe(res);
+      const files = Array.isArray(json?.files) ? json.files : [];
+      for (const item of files) {
+        const rec = (item ?? {}) as { id?: unknown; name?: unknown; size?: unknown; trashed?: unknown };
+        results.push({
+          id: typeof rec.id === 'string' ? rec.id : '',
+          name: typeof rec.name === 'string' ? rec.name : '',
+          size: Number(rec.size ?? 0),
+          trashed: rec.trashed === true,
+        });
+      }
+      const next = json?.nextPageToken;
+      if (typeof next !== 'string' || next.length === 0) {
+        return results;
+      }
+      pageToken = next;
+    }
+    throw new DriveStoreError('api_error', 200, 'Drive listChildren exceeded page limit');
   }
 
   async getQuota(): Promise<{ usage: number; limit: number | null }> {

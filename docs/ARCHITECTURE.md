@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S1-3 반영)
+# 원콜 V2 아키텍처 (S1-4 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -115,3 +115,19 @@ S1-1부터 매 PR이 통과해야 한다. 각 가드는 합성 위반 문자열�
 - **클라이언트 번들**: Firebase Auth SDK는 Login 화면에서만 동적 `import()`로 불러온다(`client/src/lib/firebase.ts`, 설정 점검은 SDK 없는 `firebaseConfig.ts`). Home 첫 로드 번들에는 SDK가 들어가지 않는다. `t_home_ready_ms`는 페이지를 새로 연 경우 페이지 시작부터, 앱 안에서 넘어온 경우 Home 마운트부터 잰다.
 - **어댑터**: `server/adapters/auth.ts`(인터페이스), `adapters/auth/firebaseAuth.ts`(Firebase Admin, 처음 쓸 때 초기화), `adapters/mock/mockAuth.ts`(테스트용, 네트워크·난수 없음). 운영 의존성(Firestore·Auth·내부 비밀)은 `startServer` 때 `server/lib/realDeps.ts`가 만들고 Firebase 초기화는 첫 사용 때다. `createApp`은 `deps`를 주면 인증·계정·홈·내부 라우트를 올리고, 없으면 `/api/health`만 있다.
 
+
+## 8. 미디어 모듈: 드라이브 업로드·검증·만료·감사 (S1-4)
+
+MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이터를 한 곳에서 다룬다. 결정 이유는 `ADR-002`.
+
+- **경로**: `원콜V2/lectures/{uid}/{YYYY-MM-DD}_v{n}.mp3`, `원콜V2/recordings/{uid}/{YYYY-MM-DD}_{call_id}.mp3`(`paths.ts`, 날짜 폴더 없음). `uid`·`call_id`는 `[A-Za-z0-9_-]`만 허용한다. 사용자 폴더 ID는 `system_state/drive.user_folders`에 캐시한다(`folders.ts`, 같은 프로세스 동시 호출은 합치고 프로세스 사이 경합은 트랜잭션 재확인으로 먼저 기록한 값에 모은다).
+- **업로드·검증**(`upload.ts`, `verify.ts`): 재개 가능 업로드만, MIME `audio/mpeg`, 설명에 uid·날짜·종류·비트레이트·표본 추출률·바이트 수·SHA-256, 공개 권한 없음. 검증은 어댑터의 `verifyUploaded`(바이트 수 → SHA-256 `required` → Range 16KB가 206 → 휴지통 아님)이고 하나라도 어긋나면 그 자리에서 영구 삭제한다. 결과는 `ok`/`deferred`(속도 제한, `nextRetryAt`)/`failed`다. 메타 쓰기는 소유 모듈 함수(`lectureMediaFields`·`writeLectureMedia`·`writeRecordingMedia`·`writeRecordingDeferral`)가 호출 쪽 트랜잭션 안에서 한다.
+- **만료·삭제**(`expire.ts`, `remove.ts`): `expires_at`은 올린 날(KST) D의 D+14일 04:00(`computeExpiresAt`). `media/run`이 지난 파일을 영구 삭제 → `drive_file_id`·`drive_path`·`expires_at` 비우기·`playable=false` → MediaAudit `expire`. 삭제 실패는 메타를 남겨 다음 run이 재시도하고, 그 파일의 MediaAudit delete fail이 3건이면 `DRIVE_DELETE_FAILED`. 이미 없는 파일(404)·휴지통 파일도 같은 호출로 끝난다. 강의 `script_text`는 그대로.
+- **만료 대상 찾기**: 강의는 계정마다 `lectures` 컬렉션 범위 질의(`expires_at <= now`, `Db.list`). 녹음은 `system_state/drive.user_folders`의 드라이브 폴더를 훑어 파일 이름 날짜로 후보를 거른 뒤 그 후보의 `recording/main`만 읽는다(컬렉션 그룹 질의 금지, 통화 전체 스캔 없음).
+- **쿼터**(`quota.ts`): `about.get`, 한도가 있고 90% 이상이면 `QUOTA_90`(`raiseOpsAlert`가 날짜당 1건으로 막음). 한도 없음·0은 경보 없음.
+- **감사**(`audit.ts`): 업로드·검증·삭제·만료·프리플라이트·다운로드 실패마다 `MediaAudit` 1건(오류는 코드만, 메시지 없음). 재생 Range 요청은 쓰지 않는다. 고아 파일은 `ORPHAN_ALERT_CODE = null`이라 로그 + 감사 한 건(`error=orphan_*`)만 남긴다.
+- **인증 실패**(`authGuard.ts`, `proxy.ts`): 갱신 토큰이 거부되면 업로드와 재생 프록시(`readPlaybackRange`, 쓰기 0건)가 `MediaError('DRIVE_AUTH_FAILED')`로 막힌다. `media/run`의 쿼터 확인이 성공하면 풀린다. 새 서버 기동은 드라이브 비밀 3개가 없거나 갱신 토큰이 거부되면 거부한다(`server/index.ts`만, 루트 `server.ts`·`REQUIRED_SECRETS_S0_1`은 그대로, `REQUIRED_SECRETS_V2_STARTUP`).
+- **`POST /internal/jobs/media/run`**(`server/internal/jobs/mediaRun.ts`, API-43): 비밀 검사 → JSON 파싱 순서는 그대로다(비밀이 틀리면 본문이 깨져도 404). 쿼터 확인 → 만료 대상 수집 → 시간 예산(240초) 안 처리 → (04:00~05:00 run) 고아 파일 기록. 응답 `{remaining, processed}`. 인증이 막혀 있으면 `{0, 0}`.
+- **내부 비밀 실패 경보**: `X-Internal-Secret` 실패가 분당 10회(1분 슬라이딩 창, 프로세스 메모리)를 넘으면 `ops_alerts`에 `INTERNAL_AUTH_FAILED`(날짜당 1건). 응답은 항상 같은 404이고 값은 기록하지 않는다(`authFailures.ts`).
+- **데이터 계층 추가**: `Db.list(collectionPath, filter?)`(직계 문서, 필드 하나의 `==`/`<=`/`>=`, `MeteredDb`는 문서 수만큼 읽기로 센다).
+- **어댑터·하네스**: 운영은 `createGoogleDriveStore`(`requestWait`으로 백오프), 테스트는 `MockDriveStore`(삭제 실패·휴지통·쿼터 주입 보조 메서드 추가)를 `createTestEnv`가 등록한다. 네트워크·실제 드라이브는 쓰지 않는다.

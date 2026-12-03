@@ -580,4 +580,69 @@ describe('server/adapters/drive GoogleDriveStore & verifyUploaded', () => {
       }
     }
   });
+
+  it('listChildren follows nextPageToken and includes trashed files', async () => {
+    const clock = new FixedClock('2026-12-03T00:00:00.000Z');
+    const listUrls: string[] = [];
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return createJsonResponse(200, { access_token: FAKE_ACCESS_TOKEN, expires_in: 3600 });
+      }
+      listUrls.push(url);
+      if (url.includes('pageToken=page-2')) {
+        return createJsonResponse(200, {
+          files: [{ id: 'trashed-1', name: '2026-12-03_call.mp3', size: '12', trashed: true }],
+        });
+      }
+      return createJsonResponse(200, {
+        nextPageToken: 'page-2',
+        files: [{ id: 'live-1', name: '2026-12-03_live.mp3', size: '8', trashed: false }],
+      });
+    };
+    const store = new GoogleDriveStore({
+      clientId: FAKE_CLIENT_ID,
+      clientSecret: FAKE_CLIENT_SECRET,
+      refreshToken: FAKE_REFRESH_TOKEN,
+      fetch: mockFetch,
+      clock,
+      sleep: async () => undefined,
+    });
+    const children = await store.listChildren('folder-1');
+    expect(children).toEqual([
+      { id: 'live-1', name: '2026-12-03_live.mp3', size: 8, trashed: false },
+      { id: 'trashed-1', name: '2026-12-03_call.mp3', size: 12, trashed: true },
+    ]);
+    expect(listUrls).toHaveLength(2);
+    expect(listUrls[1]).toContain('pageToken=page-2');
+    expect(listUrls.every((url) => !decodeURIComponent(url).includes('trashed ='))).toBe(true);
+  });
+
+
+  it('listChildren throws when the page limit is exceeded instead of returning a partial list', async () => {
+    const clock = new FixedClock('2026-12-03T00:00:00.000Z');
+    let listCalls = 0;
+    const mockFetch: FetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return createJsonResponse(200, { access_token: FAKE_ACCESS_TOKEN, expires_in: 3600 });
+      }
+      listCalls += 1;
+      return createJsonResponse(200, {
+        nextPageToken: `page-${listCalls + 1}`,
+        files: [{ id: `f-${listCalls}`, name: '2026-12-03_x.mp3', size: '1', trashed: false }],
+      });
+    };
+    const store = new GoogleDriveStore({
+      clientId: FAKE_CLIENT_ID,
+      clientSecret: FAKE_CLIENT_SECRET,
+      refreshToken: FAKE_REFRESH_TOKEN,
+      fetch: mockFetch,
+      clock,
+      sleep: async () => undefined,
+    });
+    await expect(store.listChildren('folder-1')).rejects.toMatchObject({ code: 'api_error' });
+    expect(listCalls).toBe(20);
+  });
+
 });

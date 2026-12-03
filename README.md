@@ -36,7 +36,7 @@ npm start
    ```
    `npm run build`는 서버(`tsc -p tsconfig.build.json`)만 빌드합니다. 클라이언트 도구(Vite, React)가 없어도 됩니다.
 2. 필요한 비밀 이름(값은 실행 환경 또는 AIS Secrets에 주입, 저장소 기록 금지):
-   - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
+   - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`, `ONCALL_V2_DRIVE_CLIENT_ID`, `ONCALL_V2_DRIVE_CLIENT_SECRET`, `ONCALL_V2_DRIVE_REFRESH_TOKEN`(드라이브 3개는 S1-4부터 새 서버 기동에 필수)
    - 모델·Live 스파이크용: `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`(예약 이름은 게시 서버에 안 들어갈 수 있음), 그다음 AIS 관례 이름 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY`
    - 서버 Gemini 클라이언트는 `server/lib/genai.ts`의 `createServerGoogleGenAI`를 쓴다(AIS Update app 표지, User-Agent `aistudio-build`). 호출부가 `resolveGeminiApiKey()` 결과를 넘긴다.
    - 클라이언트 SDK 쓰기 확인용(`client-sdk-write.ts`): 환경 변수 없이 Firebase 웹 설정 JSON 파일 경로를 첫 인자로 준다(`FIREBASE_PROJECT_ID` 등은 V2에서 필요 없고 코드가 읽지 않는다)
@@ -80,7 +80,7 @@ npm start
    ```bash
    npm run serve:v2
    ```
-   기동 전에 필수 비밀 이름(`FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`)이 환경에 있어야 하며, 없으면 이름만 로그에 남기고 종료합니다.
+   기동 전에 필수 비밀 이름(`FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`, 그리고 S1-4부터 드라이브 3개 `ONCALL_V2_DRIVE_CLIENT_ID`·`ONCALL_V2_DRIVE_CLIENT_SECRET`·`ONCALL_V2_DRIVE_REFRESH_TOKEN`)이 환경에 있어야 하며, 없으면 이름만 로그에 남기고 종료합니다. 이 드라이브 비밀 검사는 새 서버(`npm run serve:v2`)에만 있고, 게시 진입점(루트 `server.ts`, `npm start`)은 그대로입니다.
 3. 상태 확인: `GET /api/health` → `{ "ok": true, "status": "ok", "version": "<version.txt 값, 없으면 unknown>" }`
 4. 클라이언트(Vite + React 빈 앱)는 `npm run build:client`(`vite build --config client/vite.config.ts`)가 `dist/client/`에 만듭니다. `npm run build`에는 포함되지 않습니다. react, react-dom은 Vite가 번들하므로 devDependencies에 둡니다. 루트 `index.html`(시험 안내 페이지)과는 별개입니다.
 5. CI(`.github/workflows/ci.yml`): PR과 `main` push에서 `typecheck`·`lint`·`test`·`build`·`build:client`·`smoke`를 돌리고(ffmpeg 설치 포함), `main` push에서 `verify`가 통과하면 방금 머지된 커밋(머지 커밋)의 해시 7자리를 `version.txt`에 써서 `[skip ci]`로 자동 커밋합니다(`version` 잡은 `needs: verify`, 동시 실행은 `concurrency: version-txt`로 직렬화). `main`이 브랜치 보호 상태면 이 push에는 우회 권한이 필요하며, 이 자동 커밋은 S1 묶음 머지 뒤에 확인합니다.
@@ -92,7 +92,7 @@ npm start
 새 서버(`npm run serve:v2`)에만 붙는 기능이다. 게시 진입점(루트 `server.ts`, `npm start`)은 그대로이고 이 라우트가 없다. 자동 테스트는 모의 인증만 쓰고 네트워크를 타지 않는다(`npm test`).
 
 1. 서버 환경 변수(이름만, 값은 저장소에 두지 않는다):
-   - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
+   - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`, 그리고 S1-4부터 드라이브 3개 `ONCALL_V2_DRIVE_CLIENT_ID`·`ONCALL_V2_DRIVE_CLIENT_SECRET`·`ONCALL_V2_DRIVE_REFRESH_TOKEN`(새 서버 `serve:v2`만)
    - 선택: `ONCALL_V2_ALLOWED_ORIGINS` — 상태를 바꾸는 모든 `/api` 요청(로그인 포함)이 받는 Origin 목록(쉼표 구분, 비밀 아님, `Origin`이 없거나 목록에 없으면 `403`). 없으면 `https://aicall.ai.studio`(현재 라이브 AI Studio 주소, 위 PROJECT_CONTEXT·이 README 기록). 로컬 시험에는 클라이언트 개발 서버 주소(예: `http://localhost:5173`)를 넣는다.
    - 서비스 계정 JSON 형식 오류는 기동이 아니라 첫 인증·DB 요청에서 드러난다(Firebase를 처음 쓸 때 초기화).
 2. 클라이언트 환경 변수(Vite, 빌드 때 번들에 들어간다. Firebase 웹 설정은 비밀이 아니지만 값은 저장소에 넣지 않는다):
@@ -111,4 +111,11 @@ npm start
    ```
    비밀이 틀리면(본문이 깨진 JSON이어도) `404`다. test 계정에는 전용 테스트 구글 계정만 쓴다. 초대 명단에 있는 이메일로는 만들 수 없고(`409`), 반대로 test 계정이 있는 이메일은 초대할 수 없다(`409`). 초대받지 않은 계정은 가입(`POST /api/account`)에서 `403 NOT_INVITED`가 된다.
 5. 아직 확정·실행되지 않은 것: `aicall-v2` Authentication의 Google 로그인 사용 설정과 초대할 이메일 등록(찬식님·EL 조치), `CONSENT_VERSION`은 `2026-12-02`(`shared/consent.ts`, `server/config/consent.ts`가 다시 내보냄).
+
+## S1-4 미디어 모듈 로컬 시험
+
+새 서버(`npm run serve:v2`)의 내부 작업 `POST /internal/jobs/media/run`이 만료된 드라이브 파일을 영구 삭제한다. 게시 진입점은 그대로다. 자동 테스트는 모의 드라이브만 쓴다(`npm test`).
+
+- 선택: `ONCALL_V2_DRIVE_FOLDER_ID` — `system_state/drive`에 루트가 없을 때만 루트 `원콜V2`의 시작값으로 한 번 쓴다. 없으면 루트 폴더를 이름으로 찾거나 만든다.
+- 이미 정한 값: `DRIVE_VERIFY_SHA256_MODE='required'`, `ORPHAN_ALERT_CODE=null`(로그+감사만).
 

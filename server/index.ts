@@ -2,11 +2,13 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SystemClock, type Clock } from './adapters/clock.js';
+import { createGoogleDriveStore, probeDriveAuth } from './adapters/drive/createDriveStore.js';
+import type { DriveStore } from './adapters/drive/types.js';
 import type { AppDeps } from './api/deps.js';
 import { createApp } from './app.js';
 import {
   assertRequiredSecretsOrExit,
-  REQUIRED_SECRETS_S0_1,
+  REQUIRED_SECRETS_V2_STARTUP,
   type EnvMap,
 } from './config/env.js';
 import { createRealDeps } from './lib/realDeps.js';
@@ -25,6 +27,8 @@ export interface StartServerOptions {
   versionPath?: string;
   /** 없으면 환경 변수로 운영 의존성(Firebase Admin, 내부 비밀)을 만든다. 테스트가 모의 값을 넣을 때 쓴다. */
   deps?: AppDeps;
+  /** 없으면 환경 변수의 드라이브 비밀 3개로 Google Drive 어댑터를 만든다. 테스트·smoke가 모의 드라이브를 넣을 때 쓴다(`deps`가 있으면 그 `deps.drive`가 우선). */
+  drive?: DriveStore;
 }
 
 function resolvePort(env: EnvMap, port: number | undefined): number {
@@ -37,6 +41,8 @@ function resolvePort(env: EnvMap, port: number | undefined): number {
 
 /**
  * 필수 비밀이 없으면 listen 전에 exit(1)하고 undefined를 돌려준다(fail-closed).
+ * 드라이브 비밀 3개(S1-4)는 이 새 서버 경로에서만 필수다. 게시 진입점(루트 server.ts)과 공용 `server/config/env.ts`의 S0-1 목록은 바꾸지 않는다.
+ * 비밀이 있어도 갱신 토큰이 거부되면(`about.get` 확인) 기동을 거부한다. 일시 장애는 기동을 막지 않는다.
  */
 export async function startServer(options: StartServerOptions): Promise<Server | undefined> {
   const { env, exit, clock, sink } = options;
@@ -47,7 +53,7 @@ export async function startServer(options: StartServerOptions): Promise<Server |
   let failed = false;
   assertRequiredSecretsOrExit(
     env,
-    REQUIRED_SECRETS_S0_1,
+    REQUIRED_SECRETS_V2_STARTUP,
     (code) => {
       failed = true;
       exit(code);
@@ -59,7 +65,13 @@ export async function startServer(options: StartServerOptions): Promise<Server |
   }
 
   // 운영 의존성은 여기서 만든다(import 때는 만들지 않는다). Firebase 자체는 첫 사용 때 초기화된다.
-  const deps = options.deps ?? createRealDeps(env, clock ?? new SystemClock(), sink);
+  const effectiveClock = clock ?? new SystemClock();
+  const deps = options.deps ?? createRealDeps(env, effectiveClock, sink, options.drive ?? createGoogleDriveStore(env, effectiveClock));
+  if ((await probeDriveAuth(deps.drive)) === 'auth_failed') {
+    log({ stage: 'boot', status: 'error', extra: { message: 'DRIVE_AUTH_FAILED: drive credentials were rejected', version } }, logOptions);
+    exit(1);
+    return undefined;
+  }
   const app = createApp({ version, deps });
   const port = resolvePort(env, options.port);
 

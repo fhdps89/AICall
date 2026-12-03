@@ -1,9 +1,12 @@
 import { createFirebaseAuth, defaultAuthClient } from '../adapters/auth/firebaseAuth.js';
 import type { Clock } from '../adapters/clock.js';
+import { createGoogleDriveStore } from '../adapters/drive/createDriveStore.js';
+import type { DriveStore } from '../adapters/drive/types.js';
 import type { AppDeps } from '../api/deps.js';
 import { parseAllowedOrigins } from '../config/session.js';
 import type { EnvMap } from '../config/env.js';
 import type { LogOptions } from '../logger.js';
+import { DriveAuthGuard } from '../modules/media/authGuard.js';
 import { createAdminDb, initAdminFirestore, type Db } from './firestore.js';
 
 /**
@@ -12,7 +15,7 @@ import { createAdminDb, initAdminFirestore, type Db } from './firestore.js';
  * 그래서 서비스 계정 JSON 형식 오류는 기동이 아니라 첫 요청에서 드러난다. 필수 비밀의 존재는 기동 때 이미 검사했다.
  * Firestore를 먼저 초기화한다(`ignoreUndefinedProperties` 설정이 앱을 만든 쪽에서만 걸리기 때문).
  */
-export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sink']): AppDeps {
+export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sink'], drive?: DriveStore): AppDeps {
   const serviceAccountJson = env.FIREBASE_SERVICE_ACCOUNT_JSON ?? '';
   const internalSecret = env.ONCALL_V2_INTERNAL_SECRET ?? '';
 
@@ -25,6 +28,7 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
   const db: Db = {
     get: async (path) => getInner().get(path),
     countWhere: async (collectionPath, field, value) => getInner().countWhere(collectionPath, field, value),
+    list: async (collectionPath, filter) => getInner().list(collectionPath, filter),
     create: async (path, data) => getInner().create(path, data),
     set: async (path, data) => getInner().set(path, data),
     update: async (path, patch) => getInner().update(path, patch),
@@ -43,6 +47,12 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     clock,
     internalSecret,
     allowedOrigins: parseAllowedOrigins(env),
+    // 드라이브 어댑터를 만들 때는 네트워크를 쓰지 않는다(첫 호출 때 토큰을 받는다). 비밀 3개의 존재는 새 서버 기동(server/index.ts)이 검사한다.
+    drive: drive ?? createGoogleDriveStore(env, clock),
+    driveGuard: new DriveAuthGuard(),
+    ...(env.ONCALL_V2_DRIVE_FOLDER_ID?.trim()
+      ? { driveRootFolderId: env.ONCALL_V2_DRIVE_FOLDER_ID.trim() }
+      : {}),
     ...(sink ? { sink } : {}),
   };
 }

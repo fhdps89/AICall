@@ -4,6 +4,10 @@ import { Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { FixedClock } from '../../server/adapters/clock.js';
 import { MockAuth } from '../../server/adapters/mock/mockAuth.js';
+import { MockDriveStore } from '../../server/adapters/mock/mockDriveStore.js';
+import { raiseOpsAlert } from '../../server/internal/opsAlerts.js';
+import { DriveAuthGuard } from '../../server/modules/media/authGuard.js';
+import type { MediaDeps } from '../../server/modules/media/types.js';
 import { createApp } from '../../server/app.js';
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SEC } from '../../server/config/session.js';
 import { InMemoryDb } from '../../server/lib/inMemoryDb.js';
@@ -14,7 +18,7 @@ import type { Account } from '../../shared/types/entities.js';
 
 /**
  * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
- * 미래 단계의 모의 어댑터(drive, live, llm, stt, tts, push)는 도입 단계에서 하나씩 더한다.
+ * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다). live, llm, stt, tts, push는 도입 단계에서 하나씩 더한다.
  */
 export interface AuthedRequest {
   baseUrl: string;
@@ -45,6 +49,12 @@ export interface TestEnv {
   meter: RequestMeter;
   app: Express;
   auth: MockAuth;
+  /** 앱이 쓰는 모의 드라이브(S1-4). 파일·폴더를 메모리에 두고 `calls`에 호출을 남긴다. */
+  drive: MockDriveStore;
+  /** 앱이 쓰는 드라이브 인증 차단 상태. */
+  driveGuard: DriveAuthGuard;
+  /** 미디어 모듈 함수에 바로 넘기는 의존성(같은 db·drive·clock·guard, 경보는 `raiseOpsAlert`로 이 db에 쓴다). */
+  mediaDeps(): MediaDeps;
   /** 앱이 남긴 로그 줄(한 줄 JSON). */
   logs: string[];
   internalSecret: string;
@@ -63,7 +73,15 @@ export const TEST_ALLOWED_ORIGIN = 'https://onecall.example.test';
 export const TEST_INTERNAL_SECRET = 'FAKE_INTERNAL_SECRET_FOR_TESTS_32_BYTES_MIN';
 export const TEST_CSRF_TOKEN = 'test-csrf-token-0123456789abcdef';
 
-export function createTestEnv(options: { now?: Date | number | string } = {}): TestEnv {
+export interface TestEnvOptions {
+  now?: Date | number | string;
+  /** 시험용으로 동작을 바꾼 모의 드라이브(MockDriveStore를 상속). 없으면 기본 모의. */
+  drive?: MockDriveStore;
+  /** `POST /internal/jobs/media/run` 시간 예산(ms). */
+  mediaRunBudgetMs?: number;
+}
+
+export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
   const clock = new FixedClock(options.now ?? DEFAULT_NOW);
   const store = new InMemoryDb();
   const auth = new MockAuth(clock);
@@ -74,10 +92,30 @@ export function createTestEnv(options: { now?: Date | number | string } = {}): T
   // 시딩과 일반 쓰기가 막히지 않게 POST로 시작한다. GET 차단을 확인하려면 meter.method를 바꾼다.
   const meter = new RequestMeter('POST');
   const db = new MeteredDb(store, meter);
+  const drive = options.drive ?? new MockDriveStore();
+  const driveGuard = new DriveAuthGuard();
   const app = createApp({
     version: 'test',
     requestMeter: { clock, sink },
-    deps: { db: store, auth, clock, internalSecret: TEST_INTERNAL_SECRET, allowedOrigins: [TEST_ALLOWED_ORIGIN], sink },
+    deps: {
+      db: store,
+      auth,
+      clock,
+      internalSecret: TEST_INTERNAL_SECRET,
+      allowedOrigins: [TEST_ALLOWED_ORIGIN],
+      drive,
+      driveGuard,
+      ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
+      sink,
+    },
+  });
+  const mediaDeps = (): MediaDeps => ({
+    db: store,
+    drive,
+    clock,
+    guard: driveGuard,
+    raiseAlert: (code, accountKind, detail) => raiseOpsAlert(store, clock, code, accountKind, detail),
+    sink,
   });
   const servers: Server[] = [];
   let seeded = 0;
@@ -182,6 +220,9 @@ export function createTestEnv(options: { now?: Date | number | string } = {}): T
     meter,
     app,
     auth,
+    drive,
+    driveGuard,
+    mediaDeps,
     logs,
     internalSecret: TEST_INTERNAL_SECRET,
     allowedOrigin: TEST_ALLOWED_ORIGIN,

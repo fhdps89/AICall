@@ -6,12 +6,18 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FixedClock } from '../../../server/adapters/mock/fixedClock.js';
 import { createApp } from '../../../server/app.js';
-import { REQUIRED_SECRETS_S0_1 } from '../../../server/config/env.js';
+import { MockDriveStore } from '../../../server/adapters/mock/mockDriveStore.js';
+import { REQUIRED_SECRETS_DRIVE, REQUIRED_SECRETS_S0_1 } from '../../../server/config/env.js';
 import { DEFAULT_PORT, startServer } from '../../../server/index.js';
 import { defaultVersionPath, readVersion } from '../../../server/version.js';
 
 const FAKE_SA_VALUE = 'FAKE_FIREBASE_SERVICE_ACCOUNT_JSON_VALUE';
 const FAKE_INTERNAL_VALUE = 'FAKE_INTERNAL_SECRET_VALUE_32_BYTES_MIN';
+const FAKE_DRIVE_VALUES = {
+  ONCALL_V2_DRIVE_CLIENT_ID: 'FAKE_DRIVE_CLIENT_ID_VALUE',
+  ONCALL_V2_DRIVE_CLIENT_SECRET: 'FAKE_DRIVE_CLIENT_SECRET_VALUE',
+  ONCALL_V2_DRIVE_REFRESH_TOKEN: 'FAKE_DRIVE_REFRESH_TOKEN_VALUE',
+};
 
 let tmpDir: string;
 const servers: Server[] = [];
@@ -123,6 +129,7 @@ describe('server/index startServer', () => {
   const env = {
     FIREBASE_SERVICE_ACCOUNT_JSON: FAKE_SA_VALUE,
     ONCALL_V2_INTERNAL_SECRET: FAKE_INTERNAL_VALUE,
+    ...FAKE_DRIVE_VALUES,
   };
 
   it('exits 1 without listening when required secrets are missing and logs only names', async () => {
@@ -159,9 +166,49 @@ describe('server/index startServer', () => {
     const server = await startServer({ env: {}, exit, port: 0, sink: (l) => lines.push(l) });
     expect(server).toBeUndefined();
     expect(exit).toHaveBeenCalledWith(1);
-    for (const name of REQUIRED_SECRETS_S0_1) {
+    for (const name of [...REQUIRED_SECRETS_S0_1, ...REQUIRED_SECRETS_DRIVE]) {
       expect(lines.join('\n')).toContain(name);
     }
+  });
+
+  it('S1-4: refuses to start when a drive secret is missing, logging only the names', async () => {
+    const lines: string[] = [];
+    const exit = vi.fn();
+    const server = await startServer({
+      env: { FIREBASE_SERVICE_ACCOUNT_JSON: FAKE_SA_VALUE, ONCALL_V2_INTERNAL_SECRET: FAKE_INTERNAL_VALUE, ONCALL_V2_DRIVE_CLIENT_ID: FAKE_DRIVE_VALUES.ONCALL_V2_DRIVE_CLIENT_ID },
+      exit,
+      port: 0,
+      sink: (line) => lines.push(line),
+      drive: new MockDriveStore(),
+    });
+    expect(server).toBeUndefined();
+    expect(exit).toHaveBeenCalledWith(1);
+    const text = lines.join('\n');
+    expect(text).toContain('ONCALL_V2_DRIVE_CLIENT_SECRET');
+    expect(text).toContain('ONCALL_V2_DRIVE_REFRESH_TOKEN');
+    expect(text).not.toContain('ONCALL_V2_DRIVE_CLIENT_ID,');
+    for (const value of [FAKE_SA_VALUE, FAKE_INTERNAL_VALUE, ...Object.values(FAKE_DRIVE_VALUES)]) {
+      expect(text).not.toContain(value);
+    }
+  });
+
+  it('S1-4: refuses to start when the drive refresh token is rejected, but not on a transient drive error', async () => {
+    const lines: string[] = [];
+    const exit = vi.fn();
+    const rejected = new MockDriveStore({ quotaError: 401 });
+    expect(await startServer({ env, exit, port: 0, sink: (line) => lines.push(line), drive: rejected })).toBeUndefined();
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(lines.join('\n')).toContain('DRIVE_AUTH_FAILED');
+    for (const value of Object.values(FAKE_DRIVE_VALUES)) {
+      expect(lines.join('\n')).not.toContain(value);
+    }
+
+    const busy = new MockDriveStore({ quotaError: 429 });
+    const exitBusy = vi.fn();
+    const server = await startServer({ env, exit: exitBusy, port: 0, sink: () => undefined, drive: busy });
+    expect(server).toBeDefined();
+    servers.push(server as Server);
+    expect(exitBusy).not.toHaveBeenCalled();
   });
 
   it('listens with FAKE secrets, serves /api/health and logs a boot line with the version', async () => {
@@ -176,6 +223,7 @@ describe('server/index startServer', () => {
       clock: new FixedClock('2026-12-03T00:00:00Z'),
       sink: (line) => lines.push(line),
       versionPath: file,
+      drive: new MockDriveStore(),
     });
     expect(server).toBeDefined();
     servers.push(server as Server);
@@ -204,6 +252,7 @@ describe('server/index startServer', () => {
       env: { ...env, PORT: '0' },
       exit: vi.fn(),
       sink: () => undefined,
+      drive: new MockDriveStore(),
     });
     servers.push(server as Server);
     expect((server?.address() as AddressInfo).port).toBeGreaterThan(0);
