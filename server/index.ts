@@ -5,13 +5,14 @@ import { SystemClock, type Clock } from './adapters/clock.js';
 import { createGoogleDriveStore, probeDriveAuth } from './adapters/drive/createDriveStore.js';
 import type { DriveStore } from './adapters/drive/types.js';
 import type { AppDeps } from './api/deps.js';
-import { createApp } from './app.js';
+import { createApp, createCallService } from './app.js';
 import {
   assertRequiredSecretsOrExit,
   REQUIRED_SECRETS_V2_STARTUP,
   type EnvMap,
 } from './config/env.js';
 import { createRealDeps } from './lib/realDeps.js';
+import { attachCallWebSocket } from './modules/call/wsProxy.js';
 import { log } from './logger.js';
 import { readVersion } from './version.js';
 
@@ -72,7 +73,9 @@ export async function startServer(options: StartServerOptions): Promise<Server |
     exit(1);
     return undefined;
   }
-  const app = createApp({ version, deps });
+  // 통화 서비스는 HTTP(API-10)와 WS(API-11)가 같은 인스턴스를 쓴다.
+  const callService = createCallService(deps);
+  const app = createApp({ version, deps, ...(callService ? { callService } : {}) });
   const port = resolvePort(env, options.port);
 
   const server = await new Promise<Server>((resolve, reject) => {
@@ -82,6 +85,10 @@ export async function startServer(options: StartServerOptions): Promise<Server |
     });
     listening.once('error', reject);
   });
+
+  if (callService) {
+    attachCallWebSocket(server, deps, callService);
+  }
 
   log({ stage: 'boot', status: 'ok', extra: { version } }, logOptions);
   return server;

@@ -52,7 +52,7 @@ export interface HomeResponse {
   lesson_title_en: string | null;
   /** 오늘 강의 요약. 강의 단계(S4-3) 전까지 항상 null. */
   lecture_today: null;
-  /** 오늘 남은 통화 초. 상한 판정 모듈(S2-2/S5-3) 전까지 null. */
+  /** 오늘 남은 통화 초(S2-2부터 항상 숫자). 타입은 이전 단계와 맞추려고 null을 남겨 둔다. */
   usage_remaining_sec: number | null;
   consent_required: boolean;
   curriculum_done: boolean;

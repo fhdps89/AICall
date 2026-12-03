@@ -103,7 +103,7 @@ npm start
    ONCALL_V2_ALLOWED_ORIGINS=http://localhost:5173 npm run serve:v2   # API, 8081
    npx vite --config client/vite.config.ts                             # 화면, 5173 (/api를 8081로 넘김)
    ```
-   `http://localhost:5173`에서 로그인하면 된다. 쿠키(`__Host-onecall_session`, `__Host-csrf_token`)는 `Secure`라서 `localhost`가 아닌 `http` 주소에서는 저장되지 않고, `localhost`에서도 Chrome·Firefox만 받는다(Safari는 거부).
+   `http://localhost:5173`에서 로그인하면 된다. 통화(S2-2)의 WebSocket `/ws/call`도 개발 서버가 8081로 넘기며, 로그인한 같은 `Origin`(`ONCALL_V2_ALLOWED_ORIGINS`)이어야 업그레이드가 통과한다. 통화에는 동의가 필요하고, 홈의 통화 시작·남은 시간(`usage_remaining_sec`)은 하루 상한(`real` 600초, `test` 1800초)을 따른다. 시험은 모의 엔진만 쓰며 실제 Gemini를 부르지 않는다. 쿠키(`__Host-onecall_session`, `__Host-csrf_token`)는 `Secure`라서 `localhost`가 아닌 `http` 주소에서는 저장되지 않고, `localhost`에서도 Chrome·Firefox만 받는다(Safari는 거부).
 4. 초대와 테스트 계정(운영자가 내부 API로 한다):
    ```bash
    curl -X POST http://localhost:8081/internal/beta-invites -H "X-Internal-Secret: $ONCALL_V2_INTERNAL_SECRET" -H "Content-Type: application/json" -d '{"email":"초대할 주소"}'

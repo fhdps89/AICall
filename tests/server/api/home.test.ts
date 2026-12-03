@@ -31,8 +31,8 @@ describe('acceptance 6: GET /api/home (API-07)', () => {
     expect(env.store.writes).toHaveLength(0);
     const entry = lastRequestLog(env);
     expect(entry).toMatchObject({ method: 'GET', status: '200', fs_writes: 0 });
-    // 계정(세션 검사) + Plan + Progress: 세 문서 읽기. 그 밖의 읽기가 없다.
-    expect(entry.fs_reads).toBe(3);
+    // 계정(세션 검사) + Plan + Progress + 오늘 usage_daily(S2-2): 네 문서 읽기. 그 밖의 읽기가 없다.
+    expect(entry.fs_reads).toBe(4);
 
     const body = (await response.json()) as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(
@@ -43,7 +43,7 @@ describe('acceptance 6: GET /api/home (API-07)', () => {
       next_lesson_index: 0,
       lesson_title_en: loadCurriculum('us_travel')[0]?.title_en,
       lecture_today: null,
-      usage_remaining_sec: null,
+      usage_remaining_sec: 600,
       consent_required: true,
       curriculum_done: false,
     });

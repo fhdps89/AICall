@@ -1,6 +1,8 @@
 import type { AuthAdapter } from '../adapters/auth.js';
 import type { Clock } from '../adapters/clock.js';
 import type { DriveStore } from '../adapters/drive/types.js';
+import type { Llm } from '../adapters/llm.js';
+import type { LiveEngine } from '../adapters/liveEngine.js';
 import type { Db } from '../lib/firestore.js';
 import type { DriveAuthGuard } from '../modules/media/authGuard.js';
 import type { LogOptions } from '../logger.js';
@@ -22,6 +24,20 @@ export interface AppDeps {
   mediaRunBudgetMs?: number;
   /** `ONCALL_V2_DRIVE_FOLDER_ID`(선택). `system_state/drive`가 비었을 때 루트 폴더의 시작값. 로그에 쓰지 않는다. */
   driveRootFolderId?: string;
+  /** `reviews/run` 시간 예산(ms). 없으면 240초. 시험이 짧게 줄일 때만 준다. */
+  reviewsRunBudgetMs?: number;
+  /**
+   * 통화 의존성(S2-2). 없으면 `POST /api/calls`가 503이고 WS 경로를 붙이지 않는다.
+   * `createLiveEngine`은 통화 한 건당 새 엔진을 만든다(운영 Gemini Live, 시험 모의).
+   */
+  call?: CallEngineDeps;
   /** 오류 로그를 가로채는 테스트용 출력. */
   sink?: LogOptions['sink'];
+}
+
+export interface CallEngineDeps {
+  llm: Pick<Llm, 'countTokens'>;
+  createLiveEngine: () => LiveEngine;
+  /** `CallSession.engine_name`(모델 이름은 `adapters/models.ts`만 안다). */
+  engineName: string;
 }
