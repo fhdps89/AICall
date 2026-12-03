@@ -76,6 +76,7 @@ async function main(): Promise<void> {
   let gapFrames = 0; // frames that could not be sent because no socket was ready
   let goAwayResumes = 0; // Gemini-side resume signals, counted separately from socket rollovers
   let endedReceived = false;
+  let pendingEnd = false;
   const pendingFrames: Buffer[] = [];
 
   const sendFrame = (frame: Buffer): void => {
@@ -88,6 +89,12 @@ async function main(): Promise<void> {
   const flushPending = (): void => {
     while (pendingFrames.length > 0 && rolling.isReady()) {
       rolling.send(pendingFrames.shift()!);
+    }
+  };
+
+  const sendEnd = (): void => {
+    if (!rolling.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }))) {
+      pendingEnd = true; // sent as soon as a socket is ready again (1006 gap)
     }
   };
 
@@ -105,9 +112,12 @@ async function main(): Promise<void> {
 
       const elapsedSec = (Date.now() - startedAtMs) / 1000;
       if (!injectedTextSent && injectAtSec > 0 && elapsedSec >= injectAtSec) {
-        injectedTextSent = true;
-        rolling.send(JSON.stringify({ type: 'inject_text', kind: 'nudge', text: injectTextPrompt }));
-        writeLine('stream_inject_text_sent', { elapsed_ms: Date.now() - startedAtMs });
+        injectedTextSent = rolling.send(
+          JSON.stringify({ type: 'inject_text', kind: 'nudge', text: injectTextPrompt }),
+        );
+        if (injectedTextSent) {
+          writeLine('stream_inject_text_sent', { elapsed_ms: Date.now() - startedAtMs });
+        }
       }
     }, FRAME_DURATION_MS);
 
@@ -118,7 +128,7 @@ async function main(): Promise<void> {
         elapsed_ms: Date.now() - startedAtMs,
         frames_sent: seq,
       });
-      rolling.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }));
+      sendEnd();
     }, targetDurationMs);
   };
 
@@ -161,6 +171,10 @@ async function main(): Promise<void> {
       writeLine('stream_live_ready', { elapsed_ms: Date.now() - startedAtMs, socket_index: info.index, reason: info.reason });
       startStreaming();
       flushPending();
+      if (pendingEnd) {
+        pendingEnd = false;
+        sendEnd();
+      }
     },
     onMessage: (m) => {
       if (m.type === 'resuming' || m.type === 'resumed') goAwayResumes += m.type === 'resumed' ? 1 : 0;

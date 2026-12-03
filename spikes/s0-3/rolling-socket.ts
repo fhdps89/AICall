@@ -3,7 +3,8 @@
 // Keeps one logical connection alive across a proxy that cuts every WebSocket after ~300s:
 // before `rolloverMs` elapses on the current socket, open a replacement, wait until it is ready,
 // switch sends to it, then close the old one with 1000. If the current socket dies first
-// (e.g. 1006), reconnect immediately. Send never targets a socket that is not ready.
+// (e.g. 1006), reconnect immediately. send() only writes to an OPEN current socket; before the
+// first `ready` the caller must not treat the connection as established (see isReady callback).
 
 import WebSocket, { type RawData } from 'ws';
 
@@ -72,8 +73,18 @@ export class RollingSocket {
     this.closing = true;
     if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
     this.rolloverTimer = null;
-    for (const s of [this.current, this.pendingNext]) {
-      if (s && s.ws.readyState === WebSocket.OPEN) s.ws.close(1000, reason);
+    const open = [this.current, this.pendingNext].filter(
+      (s): s is { ws: WebSocket; index: number } => s !== null,
+    );
+    if (!this.current || this.current.ws.readyState !== WebSocket.OPEN) {
+      // Nothing to wait for (gap between sockets): report the end right away.
+      for (const s of open) s.ws.terminate();
+      this.opts.onFinalClose?.({ code: 1000, reason, index: this.current?.index ?? -1 });
+      return;
+    }
+    for (const s of open) {
+      if (s.ws.readyState === WebSocket.OPEN) s.ws.close(1000, reason);
+      else if (s.ws.readyState === WebSocket.CONNECTING) s.ws.terminate();
     }
   }
 
@@ -91,12 +102,17 @@ export class RollingSocket {
     let ready = false;
 
     ws.on('open', () => {
+      if (this.closing) {
+        ws.close(1000, 'closing');
+        return;
+      }
       this.openedAt.set(index, Date.now());
       this.log('socket_open', { index, reason });
       this.opts.onSocketOpen?.(ws, { index, reason });
     });
 
     ws.on('message', (data: RawData) => {
+      if (this.closing && !this.current) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
@@ -128,6 +144,20 @@ export class RollingSocket {
       const wasCurrent = this.current?.index === index;
       const wasPending = this.pendingNext?.index === index;
       if (wasPending) this.pendingNext = null;
+      if (wasPending && reason === 'rollover' && this.current && !wasCurrent) {
+        // The proactive replacement failed but the current socket is still alive: retry the
+        // rollover shortly instead of treating it as a lost connection.
+        this.unexpectedCloses -= 1;
+        this.log('rollover_failed_retrying', { index });
+        if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
+        this.rolloverTimer = setTimeout(() => {
+          this.rolloverTimer = null;
+          if (this.closing || this.pendingNext) return;
+          this.rollovers += 1;
+          this.open('rollover');
+        }, 2000);
+        return;
+      }
       if (wasCurrent) {
         this.current = null;
         if (this.rolloverTimer) clearTimeout(this.rolloverTimer);

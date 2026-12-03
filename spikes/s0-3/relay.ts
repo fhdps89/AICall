@@ -144,7 +144,8 @@ function sendWsJson(ws: WebSocket, payload: Record<string, unknown>): void {
 
 /**
  * Creates stateful in-memory controller for S0-3 Gemini Live relay and reporting.
- * Uses no internal timers; all state transitions are driven by WS/Live events.
+ * State transitions are driven by WS/Live events. The only timer is the per-session detach grace
+ * timer (`detachGraceMs`), armed when the last client socket is lost unexpectedly.
  */
 export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayController {
   const state: LiveRelayReport = {
@@ -173,7 +174,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     callId: () => string;
     isEnded: () => boolean;
     attach: (next: WebSocket) => void;
-    onMessage: (from: WebSocket, data: RawData, isBinary: boolean) => void;
+    onMessage: (data: RawData, isBinary: boolean) => void;
     onSocketClose: (from: WebSocket) => void;
   }
 
@@ -186,6 +187,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     let ws = initialWs;
     const sockets = new Set<WebSocket>([initialWs]);
     let detachTimer: ReturnType<typeof setTimeout> | null = null;
+    let readySent = false;
     let initialized = false;
     let sessionEnded = false;
     let callId = '';
@@ -346,10 +348,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
           consecutive_reconnects: consecutiveReconnects,
         });
         await closeSession('engine_error');
-        sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-        if (ws.readyState === ws.OPEN) {
-          ws.close(1011, 'live_reconnect_exhausted');
-        }
+        notifyEndedAndCloseAll('engine_error', 1011, 'live_reconnect_exhausted');
         return;
       }
       consecutiveReconnects += 1;
@@ -433,10 +432,16 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         });
         if (!sessionEnded) {
           await closeSession('engine_error');
-          sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-          if (ws.readyState === ws.OPEN) {
-            ws.close(1011, 'live_reconnect_failed');
-          }
+          notifyEndedAndCloseAll('engine_error', 1011, 'live_reconnect_failed');
+        }
+      }
+    };
+
+    const notifyEndedAndCloseAll = (endReason: string, closeCode: number, closeReason: string): void => {
+      for (const sock of sockets) {
+        sendWsJson(sock, { type: 'ended', end_reason: endReason });
+        if (sock.readyState === sock.OPEN) {
+          sock.close(closeCode, closeReason);
         }
       }
     };
@@ -453,7 +458,9 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       if (callId) {
         sessions.delete(callId);
       }
-      state.status = 'ended';
+      if (state.call_id === callId) {
+        state.status = 'ended';
+      }
       pendingAudioQueue.length = 0;
       const conn = currentConn;
       currentConn = null;
@@ -469,7 +476,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       deps.logger.info('spike_live_ended', { call_id: callId, end_reason: endReason });
     };
 
-    const onMessage = (from: WebSocket, data: RawData, isBinary: boolean): void => {
+    const onMessage = (data: RawData, isBinary: boolean): void => {
       if (sessionEnded) {
         return;
       }
@@ -525,7 +532,8 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         void openLiveConnection(undefined)
           .then((closedImmediately) => {
             if (!sessionEnded) {
-              sendWsJson(ws, { type: 'ready' });
+              readySent = true;
+              for (const sock of sockets) sendWsJson(sock, { type: 'ready' });
               if (closedImmediately) {
                 void triggerReconnect();
               }
@@ -536,8 +544,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
             pushEvent('live_error', { code: errorClass });
             deps.logger.error('spike_live_connect_failed', { call_id: callId, error_class: errorClass });
             void closeSession('engine_error').then(() => {
-              sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-              ws.close(1011, 'live_connect_failed');
+              notifyEndedAndCloseAll('engine_error', 1011, 'live_connect_failed');
             });
           });
         return;
@@ -586,15 +593,9 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       if (msgType === 'end' && initialized) {
         const endReason = typeof parsed.end_reason === 'string' ? parsed.end_reason : 'user_hangup';
         void closeSession(endReason).then(() => {
-          for (const sock of sockets) {
-            sendWsJson(sock, { type: 'ended', end_reason: endReason });
-            if (sock.readyState === sock.OPEN) {
-              sock.close(1000, endReason);
-            }
-          }
+          notifyEndedAndCloseAll(endReason, 1000, endReason);
         });
       }
-      void from;
     };
 
     const attach = (next: WebSocket): void => {
@@ -614,7 +615,8 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         call_id: callId,
         attach_count: state.client_socket_reconnects,
       });
-      sendWsJson(next, { type: 'ready', reattached: true });
+      // If Live is not up yet, the init flow broadcasts a single `ready` to every socket instead.
+      if (readySent) sendWsJson(next, { type: 'ready', reattached: true });
       // Frames queued while no socket/Live connection was ready are flushed once Live is up.
       flushPendingAudioQueue();
     };
@@ -663,7 +665,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         } catch {
           return;
         }
-        if (parsed.type !== 'init' || typeof parsed.call_id !== 'string') return;
+        if (parsed.type !== 'init' || typeof parsed.call_id !== 'string' || parsed.call_id.length === 0) return;
         const existing = sessions.get(parsed.call_id);
         if (existing && !existing.isEnded()) {
           bound = existing;
@@ -673,7 +675,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         bound = createSession(socket);
         sessions.set(parsed.call_id, bound);
       }
-      bound.onMessage(socket, data, isBinary);
+      bound.onMessage(data, isBinary);
     });
     socket.on('close', () => {
       if (bound) {

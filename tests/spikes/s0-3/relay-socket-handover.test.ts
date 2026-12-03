@@ -226,4 +226,53 @@ describe('spikes/s0-3/relay client socket handover', () => {
     b.ws.close();
     await b.closed;
   });
+
+  it('ignores init with an empty call_id', async () => {
+    const { url, controller } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: '' }));
+    await new Promise<void>((r) => setTimeout(r, 30));
+    expect(controller.getReport().status).toBe('idle');
+    a.ws.close();
+    await a.closed;
+  });
+
+  it('engine_error closes every overlapping client socket with ended', async () => {
+    const clock = new FixedClock('2026-12-03T06:00:00.000Z');
+    const logger = createSpikeLogger(clock, () => {});
+    const app = express();
+    const server = http.createServer(app);
+    const calls: LiveRelayConnectOptions[] = [];
+    const { wss } = attachLiveRelay(
+      { app, server },
+      {
+        connectLive: async (opts) => {
+          calls.push(opts);
+          if (calls.length > 1) throw new Error('boom');
+          return { sendAudio: () => {}, injectText: async () => {}, close: () => {} };
+        },
+        clock,
+        logger,
+        internalSecret: SECRET,
+      },
+    );
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(async () => {
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+    });
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}${LIVE_RELAY_WS_PATH}`;
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-engine-error' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-engine-error' }));
+    await b.next('ready');
+    calls[0]!.onClose?.(); // Live drops -> reconnect throws
+    expect((await a.next('ended')).end_reason).toBe('engine_error');
+    expect((await b.next('ended')).end_reason).toBe('engine_error');
+    expect(await a.closed).toBe(1011);
+    expect(await b.closed).toBe(1011);
+  });
 });

@@ -66,4 +66,24 @@ describe('spikes/s0-3/rolling-socket', () => {
     expect(rs.reconnects).toBeGreaterThanOrEqual(2);
     expect(rs.rollovers).toBe(0);
   });
+
+  it('stop() during a connection gap reports the final close instead of hanging', async () => {
+    const url = await cuttingServer(100);
+    let finals = 0;
+    const rs = new RollingSocket({
+      url,
+      headers: {},
+      rolloverMs: 5000,
+      isReady: (m) => m.type === 'connected',
+      onFinalClose: () => {
+        finals += 1;
+      },
+    });
+    rs.start();
+    await new Promise<void>((r) => setTimeout(r, 120)); // server cut at 100ms -> gap
+    rs.stop();
+    await new Promise<void>((r) => setTimeout(r, 150));
+    expect(finals).toBeGreaterThanOrEqual(1);
+    expect(rs.isReady()).toBe(false);
+  });
 });
