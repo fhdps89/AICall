@@ -27,3 +27,4 @@
 
 ## 2026-12-03 KST (S1-1)
 - 2026-12-03 S1-1: Express+React 최소 골격(`server/app.ts`, `server/index.ts`, `server/api/health.ts`, `client/`), `server/logger.ts`, `server/lib/kstDate.ts`, `server/version.ts`, `server/smoke.ts`, `.github/workflows/ci.yml`, `docs/ARCHITECTURE.md`, `docs/adr/ADR-006-*.md`, 정적 아키텍처 가드 7종(`tests/server/architecture.test.ts`)을 추가했다(Draft PR). 게시 진입점 `server.ts`·루트 `index.html`·`start`/`dev` 스크립트·스파이크는 그대로다. `npm run build`는 서버만, 클라이언트는 `build:client`. CI의 `version.txt` 자동 커밋은 S1 묶음 머지 뒤 확인한다.
+- 2026-12-03 S1-2: 데이터 계층(`shared/types/`, Zod strict 스키마, `OwnedPatch`·`RequestMeter`/`MeteredDb`, `InMemoryDb`, ULID·문서 키, `raiseOpsAlert`, `lessonPace`·`planValidation`·`curricula`·`stateMachines`, Plan/Progress 기본값, `firestore.indexes.json`, `firebase.json`, `createTestEnv`)와 전면 거부 규칙 테스트(`npm run test:rules`) 추가. `curricula/*.json`은 원본에 제목만 있어 `goal_en`·`key_phrases_en`을 비워 두었고 OPIC은 찬식님 확인 전 초안이다.

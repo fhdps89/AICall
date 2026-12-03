@@ -17,5 +17,5 @@
     "outDir": "dist",
     "types": ["node"]
   },
-  "include": ["server.ts", "server/**/*.ts", "spikes/**/*.ts", "tests/**/*.ts"]
+  "include": ["server.ts", "server/**/*.ts", "shared/**/*.ts", "spikes/**/*.ts", "tests/**/*.ts"]
 }

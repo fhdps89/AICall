@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:rules": "npx --yes firebase-tools@15 emulators:exec --only firestore --project demo-onecall-rules \"vitest run --config vitest.rules.config.ts\"",
     "typecheck": "tsc --noEmit && tsc --noEmit -p client/tsconfig.json && tsc --noEmit -p client/tsconfig.node.json",
     "build": "tsc -p tsconfig.build.json",
     "build:client": "vite build --config client/vite.config.ts",
@@ -25,9 +26,11 @@
     "firebase-admin": "^13.0.0",
     "lamejs": "^1.2.1",
     "tsx": "^4.19.2",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.12",
