@@ -7,10 +7,12 @@ import type { DriveStore } from './adapters/drive/types.js';
 import type { AppDeps } from './api/deps.js';
 import { createApp, createCallService } from './app.js';
 import {
+  assertEncoderAvailableOrExit,
   assertRequiredSecretsOrExit,
   REQUIRED_SECRETS_V2_STARTUP,
   type EnvMap,
 } from './config/env.js';
+import { probeEncoders, type EncoderAvailability } from './lib/audio/encodeMp3.js';
 import { createRealDeps } from './lib/realDeps.js';
 import { attachCallWebSocket } from './modules/call/wsProxy.js';
 import { log } from './logger.js';
@@ -30,6 +32,8 @@ export interface StartServerOptions {
   deps?: AppDeps;
   /** 없으면 환경 변수의 드라이브 비밀 3개로 Google Drive 어댑터를 만든다. 테스트·smoke가 모의 드라이브를 넣을 때 쓴다(`deps`가 있으면 그 `deps.drive`가 우선). */
   drive?: DriveStore;
+  /** 없으면 실제로 ffmpeg·lamejs를 확인한다. 시험이 "인코더 없음"을 흉내 낼 때 넣는다. */
+  encoders?: EncoderAvailability;
 }
 
 function resolvePort(env: EnvMap, port: number | undefined): number {
@@ -55,6 +59,19 @@ export async function startServer(options: StartServerOptions): Promise<Server |
   assertRequiredSecretsOrExit(
     env,
     REQUIRED_SECRETS_V2_STARTUP,
+    (code) => {
+      failed = true;
+      exit(code);
+    },
+    (message) => log({ stage: 'boot', status: 'error', extra: { message, version } }, logOptions),
+  );
+  if (failed) {
+    return undefined;
+  }
+
+  // 녹음 인코더(ffmpeg 또는 lamejs)가 하나도 없으면 listen 전에 거부한다(S3-1).
+  assertEncoderAvailableOrExit(
+    options.encoders ?? probeEncoders(),
     (code) => {
       failed = true;
       exit(code);

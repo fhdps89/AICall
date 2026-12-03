@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { EndReason } from '../../../shared/types/entities';
 import { CALL_WS_CLOSE, CALL_WS_PATH, type ClientWsEvent } from '../../../shared/types/ws';
-import { ApiRequestError, api } from '../lib/api';
+import type { CallDetailResponse, EndCallResponse } from '../../../shared/types/api';
+import { ApiRequestError, api, readCsrfToken } from '../lib/api';
 import { navigate } from '../lib/router';
+import { finalizeCall, type FrameStore } from './chunkBackup';
+import { createIndexedDbFrameStore } from './chunkBackupIdb';
 import { startAudioCapture, type AudioCapture } from './audioCapture';
 import { createAudioPlayback, type AudioPlayback } from './audioPlayback';
 import { encodeAudioFrame } from './downsample';
@@ -10,6 +13,26 @@ import { createEchoGate, onAiAudio, onTurnComplete, setMuted, shouldSendMic } fr
 
 // 통화 화면(/call). 서버 프록시 WS 단일 경로만 쓴다(직접 연결·폴백 없음). 통화 중 WebSpeech는 쓰지 않는다.
 // 순서: POST /api/calls → WS /ws/call(쿼리 문자열 없음, 인증은 세션 쿠키) → init → ready 뒤 마이크 → 1000으로 닫으면 끊기.
+
+// 통화가 끝나면 브라우저 백업을 올리고(API-13) 종료 처리를 요청한다(API-12). 서버 상태를 확인한 뒤에만 백업을 지운다.
+const backupTransport = {
+  async postChunk(callId: string, batch: { seq: number; frameBytes: number; body: Uint8Array }): Promise<void> {
+    const response = await fetch(`/api/calls/${callId}/chunks`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-CSRF-Token': readCsrfToken(),
+        'X-Chunk-Seq': String(batch.seq),
+        'X-Chunk-Frame-Bytes': String(batch.frameBytes),
+      },
+      body: new Blob([batch.body as BlobPart]),
+    });
+    if (!response.ok) throw new Error(`chunk ${response.status}`);
+  },
+  endCall: (callId: string) => api<EndCallResponse>(`/api/calls/${callId}/end`, { method: 'POST', body: { reason: 'user_hangup' } }),
+  getDetail: (callId: string) => api<CallDetailResponse>(`/api/calls/${callId}`),
+};
 
 type Phase = 'idle' | 'starting' | 'live' | 'ended';
 
@@ -53,6 +76,8 @@ export function CallScreen() {
   const gateRef = useRef(createEchoGate());
   const seqRef = useRef(0);
   const endedRef = useRef(false);
+  const backupRef = useRef<FrameStore | null>(null);
+  const callIdRef = useRef<string | null>(null);
 
   const cleanup = (): void => {
     const capture = captureRef.current;
@@ -77,6 +102,8 @@ export function CallScreen() {
         isGateOpen: () => shouldSendMic(gateRef.current, performance.now(), ws.readyState === WebSocket.OPEN),
         onFrame: (pcm16) => {
           ws.send(encodeAudioFrame(seqRef.current, pcm16));
+          const id = callIdRef.current;
+          if (id !== null) void backupRef.current?.put(id, seqRef.current, new Uint8Array(pcm16.buffer.slice(pcm16.byteOffset, pcm16.byteOffset + pcm16.byteLength))).catch(() => undefined);
           seqRef.current = (seqRef.current + 1) >>> 0;
         },
       });
@@ -112,6 +139,7 @@ export function CallScreen() {
     setMessage(null);
     endedRef.current = false;
     seqRef.current = 0;
+    backupRef.current ??= createIndexedDbFrameStore();
     gateRef.current = createEchoGate();
     // 사용자 동작 안에서, 네트워크 대기 전에 재생 컨텍스트를 만든다(자동 재생 정책).
     playbackRef.current = createAudioPlayback();
@@ -130,6 +158,7 @@ export function CallScreen() {
       return;
     }
 
+    callIdRef.current = callId;
     const ws = new WebSocket(wsUrl());
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
@@ -146,6 +175,8 @@ export function CallScreen() {
       wsRef.current = null;
       cleanup();
       setPhase('ended');
+      const store = backupRef.current;
+      if (store !== null) void finalizeCall(callId, store, backupTransport).catch(() => undefined);
       if (!endedRef.current) {
         setMessage(CLOSE_CODE_KO[close.code] ?? END_REASON_KO.network_drop);
       }

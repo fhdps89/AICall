@@ -60,15 +60,15 @@ describe('acceptance 4: reviews/run stuck cleanup', () => {
     expect(await readUsageDoc(env, account.uid, TODAY)).toBeNull();
   });
 
-  it('a live call whose heartbeat was refreshed is not touched, and ended calls are ignored', async () => {
+  it('a live call whose heartbeat was refreshed is not touched; an ended call is no longer ignored (S3-1 reviews it, no material → qualified=false)', async () => {
     const env = createTestEnv({ now: START });
     const account = await seedCallReadyAccount(env);
     const alive = await seedCall(env, account.uid, { status: 'live', started_at: ts(0), last_heartbeat_at: ts(300) });
     const done = await seedCall(env, account.uid, { status: 'ended', end_reason: 'user_hangup', started_at: ts(0), ended_at: ts(10), duration_sec: 10 });
     env.clock.set(at(300 + 119));
-    expect(await run(env)).toEqual({ status: 200, json: { remaining: 0, processed: 0 } });
+    expect(await run(env)).toEqual({ status: 200, json: { remaining: 0, processed: 1 } });
     expect((await readCall(env, account.uid, alive.call_id)).status).toBe('live');
-    expect((await readCall(env, account.uid, done.call_id)).status).toBe('ended');
+    expect(await readCall(env, account.uid, done.call_id)).toMatchObject({ status: 'reviewed', qualified: false });
   });
 
   it('a call that dropped right after start is closed with started_at→last heartbeat as its duration (live entry heartbeat), refunded so net use is 0', async () => {

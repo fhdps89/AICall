@@ -15,6 +15,8 @@ import { ACCOUNTS_COLLECTION } from '../../modules/account/paths.js';
 import { txIncrementCallUsage, txReadUsage } from '../../modules/call/dailyLimit.js';
 import { resolveEndTransition, resolveSetupFailure, usageDelta } from '../../modules/call/endMapping.js';
 import { isLiveStuck, isSetupStuck } from '../../modules/call/heartbeat.js';
+import type { EndProcessor } from '../../modules/call/endCall.js';
+import { endProcessorFor } from '../../api/endProcessor.js';
 import { callDocPath, callsCollectionPath } from '../../modules/call/paths.js';
 
 /** 각 run POST의 시간 예산(제안치, Part3 §6 공통). */
@@ -28,6 +30,8 @@ export interface ReviewsRunResult {
 export interface ReviewsRunDeps {
   db: Db;
   clock: Clock;
+  /** 종료 처리기(S3-1). 없으면 고착 통화 정리만 한다(S2-2 동작). */
+  endProcessor?: EndProcessor;
   sink?: LogOptions['sink'];
 }
 
@@ -120,8 +124,10 @@ async function closeStuckCall(db: Db, clock: Clock, target: StuckCall): Promise<
 }
 
 /**
- * API-42 본체(S2-2는 고착 정리만, 복기는 S3-1). 시간 예산 안에서 고착 통화를 닫고 `{remaining, processed}`를 돌려준다.
+ * API-42 본체. 시간 예산 안에서 ① 고착 통화를 닫고(S2-2; 끊긴 통화는 닫는 즉시 녹음을 올린다)
+ * ② 복기가 안 된 `ended`와, 종료 뒤 10분이 지난 `ended_interrupted`를 복기해 `{remaining, processed}`를 돌려준다(S3-1).
  * 하트비트는 통화 중 받은 프레임 시각으로만 쓰므로, 서버가 죽었거나 프레임이 끊긴 통화는 여기서 닫힌다.
+ * 복기 커밋이 실패한 통화는 `next_retry_at`(+10·+20·+30분)이 될 때까지 건너뛰고(처리·남음에 세지 않음), 네 번째 실패가 최종 실패(`REVIEW_COMMIT_FAILED`)다.
  */
 export async function runReviewsJob(deps: ReviewsRunDeps, budgetMs: number = REVIEWS_RUN_BUDGET_MS): Promise<ReviewsRunResult> {
   const startMs = deps.clock.now().getTime();
@@ -135,6 +141,9 @@ export async function runReviewsJob(deps: ReviewsRunDeps, budgetMs: number = REV
     try {
       if (await closeStuckCall(deps.db, deps.clock, target)) {
         closed = { ...closed, [target.kind]: closed[target.kind] + 1 };
+        if (target.kind === 'live') {
+          await deps.endProcessor?.recordInterrupted(target.uid, target.callId);
+        }
       }
     } catch (error) {
       if (!(error instanceof InvalidTransitionError)) {
@@ -146,13 +155,41 @@ export async function runReviewsJob(deps: ReviewsRunDeps, budgetMs: number = REV
     }
     processed += 1;
   }
-  const remaining = targets.length - processed;
+  let remaining = targets.length - processed;
+
+  let reviewed = 0;
+  if (deps.endProcessor) {
+    const candidates = await deps.endProcessor.listReviewCandidates();
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index] as { uid: string; callId: string };
+      if (deps.clock.now().getTime() >= deadlineMs) {
+        remaining += candidates.length - index;
+        break;
+      }
+      try {
+        const result = await deps.endProcessor.processEnded(candidate.uid, candidate.callId);
+        if (result === 'reviewed') {
+          reviewed += 1;
+          processed += 1;
+        } else if (result === 'pending') {
+          processed += 1;
+        }
+      } catch (error) {
+        if (!(error instanceof InvalidTransitionError)) {
+          log(
+            { stage: 'reviews_run_review', status: 'error', call_id: candidate.callId, extra: { error_name: error instanceof Error ? error.name : 'unknown' } },
+            logOptions,
+          );
+        }
+      }
+    }
+  }
   log(
     {
       stage: 'reviews_run',
       status: 'ok',
       latency_ms: deps.clock.now().getTime() - startMs,
-      extra: { processed, remaining, stuck_live_closed: closed.live, stuck_setup_failed: closed.setup },
+      extra: { processed, remaining, reviewed, stuck_live_closed: closed.live, stuck_setup_failed: closed.setup },
     },
     logOptions,
   );
@@ -168,7 +205,12 @@ export function reviewsRunHandler(deps: AppDeps): (req: Request, res: Response) 
       throw validationFailed();
     }
     const result = await runReviewsJob(
-      { db: requestDb(res, deps.db), clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) },
+      {
+        db: requestDb(res, deps.db),
+        clock: deps.clock,
+        ...(endProcessorFor(deps) ? { endProcessor: endProcessorFor(deps) as EndProcessor } : {}),
+        ...(deps.sink ? { sink: deps.sink } : {}),
+      },
       deps.reviewsRunBudgetMs ?? REVIEWS_RUN_BUDGET_MS,
     );
     res.status(200).json(result);

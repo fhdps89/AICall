@@ -20,6 +20,7 @@
     "dev": "tsx server.ts"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "@google/genai": "^2.24.0",
     "express": "^4.21.2",
     "firebase": "^11.0.0",

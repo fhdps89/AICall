@@ -79,3 +79,49 @@ export interface InternalStatus {
   deliveries: { delivered: number; skipped_no_subscription: number; not_delivered: number; not_playable: number };
   reviews: { unreviewed: number; stuck_live: number };
 }
+
+/** API-12 응답. 120초 안에 복기까지 끝나면 `reviewed`, 아니면 `pending`(`reviews/run`이 마무리). */
+export interface EndCallResponse {
+  review: 'reviewed' | 'pending';
+}
+
+/** API-14 응답의 통화 요약. 내부 식별자(uid)·원가·지시서 해시는 싣지 않는다. 시각은 ISO 8601. */
+export interface CallDetailSession {
+  call_id: string;
+  curriculum_id: CurriculumId;
+  status: string;
+  end_reason: string | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number | null;
+  qualified: boolean | null;
+  user_turns: number | null;
+}
+
+export interface CallDetailTranscript {
+  source: 'verbatim_stt' | 'live_fallback';
+  turns: Array<{
+    seq: number;
+    speaker: 'user' | 'ai' | 'system_nudge';
+    source: 'verbatim_stt' | 'live_output' | 'server';
+    text: string;
+    offset_ms: number;
+    pause_ms: number;
+  }>;
+}
+
+export interface CallDetailRecording {
+  upload_status: 'upload_pending' | 'verified' | 'upload_failed';
+  /** 지금 재생할 수 있는가(검증됨 + 파일이 있음 + 만료 전). */
+  playable: boolean;
+  tracks: 'mixed' | 'user_only';
+  duration_sec: number;
+  expires_at: string | null;
+}
+
+/** API-14 응답. 복기 전이면 `transcript`가 null, 녹음 전이면 `recording`이 null. */
+export interface CallDetailResponse {
+  session: CallDetailSession;
+  transcript: CallDetailTranscript | null;
+  recording: CallDetailRecording | null;
+}

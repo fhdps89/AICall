@@ -29,6 +29,7 @@ import {
 } from './dailyLimit.js';
 import { resolveEndTransition, resolveSetupFailure, usageDelta } from './endMapping.js';
 import { callSecCapReached, CallStartError, maintenanceMode } from './errors.js';
+import type { AudioBufferStore, CallAudioBuffer } from './audioBuffer.js';
 import { HeartbeatTracker, writeHeartbeat } from './heartbeat.js';
 import { buildInstruction } from './instructionBuilder.js';
 import { buildNudgeText, buildWrapUpText, NudgeSchedule } from './nudgeSchedule.js';
@@ -62,6 +63,10 @@ export interface CallDeps {
   createLiveEngine: () => LiveEngine;
   /** `CallSession.engine_name`. 모델 이름은 어댑터(`models.ts`)가 정한다. */
   engineName: string;
+  /** 서버 PCM 임시 버퍼(S3-1). 없으면 오디오를 기록하지 않는다(시험·S2 단계 호환). */
+  audio?: AudioBufferStore;
+  /** 통화가 닫힌 직후 부른다(S3-1: 끊긴 통화는 이때 녹음을 바로 올린다). 기다리지 않는다. */
+  onEnded?: (info: { uid: string; callId: string; status: CallStatus | null }) => void;
   sink?: LogOptions['sink'];
 }
 
@@ -381,6 +386,7 @@ export class CallRuntime {
   private engine: LiveEngine | null = null;
   private handle: LiveStreamHandle | null = null;
   private heartbeat: HeartbeatTracker | null = null;
+  private buffer: CallAudioBuffer | null = null;
   private liveStartMs = 0;
   private firstAudioMs: number | null = null;
   private lastRemainingNoticeMs = 0;
@@ -430,6 +436,7 @@ export class CallRuntime {
     }
     this.handle.sendAudio(pcm16k, seq);
     const now = this.deps.clock.now();
+    this.buffer?.appendUser(seq, pcm16k, now.getTime());
     this.enqueue(() => this.tick(now));
   }
 
@@ -441,6 +448,14 @@ export class CallRuntime {
       this.enqueue(() => this.finish(endReasonForClientClose(code)));
     }
     // connecting이면 launch가 끝난 뒤 처리한다.
+  }
+
+  /** API-12가 종료를 요청했다(사용자 끊기). 통화 문서가 `ended`로 닫힐 때까지 기다린다. 이미 끝났으면 바로 돌아온다. */
+  async requestEnd(reason: EndReason): Promise<void> {
+    if (this.phase === 'live') {
+      this.enqueue(() => this.finish(reason));
+    }
+    await this.settled();
   }
 
   // --- 내부 ---
@@ -489,6 +504,12 @@ export class CallRuntime {
       throw error instanceof InvalidTransitionError ? new CallStartError(CALL_WS_CLOSE.CONFLICT, 'call_closed') : error;
     }
 
+    if (this.deps.audio) {
+      this.buffer = this.deps.audio.forCall(this.callId);
+      void this.buffer
+        .writeMeta({ started_at_ms: this.init.startedAt.getTime(), live_start_ms: now.getTime() })
+        .catch(() => undefined);
+    }
     this.phase = 'live';
     this.liveStartMs = now.getTime();
     this.heartbeat = new HeartbeatTracker(this.liveStartMs);
@@ -535,8 +556,12 @@ export class CallRuntime {
       case 'error':
         this.enqueue(() => this.finish(event.code));
         break;
+      case 'live_transcript':
+        // 클라이언트로 보내지 않는다(v1.1 복구). 서버 버퍼에만 적는다: 복기가 AI 턴과 STT 실패 폴백 전사로 쓴다.
+        this.buffer?.appendLive({ kind: 'live', speaker: event.speaker, text: event.text, offset_ms: event.offset_ms });
+        break;
       default:
-        // live_transcript·usage는 클라이언트로 보내지 않는다(v1.1 복구).
+        // usage는 클라이언트로 보내지 않는다.
         break;
     }
   }
@@ -545,6 +570,7 @@ export class CallRuntime {
     if (this.firstAudioMs === null) {
       this.firstAudioMs = now.getTime();
     }
+    this.buffer?.appendAi(pcm24k, now.getTime());
     this.init.channel.sendAudio(pcm24k);
   }
 
@@ -610,7 +636,9 @@ export class CallRuntime {
         return;
       }
       this.pending.shift();
-      this.injected.push({ ...item, offset_ms: Math.max(0, now.getTime() - this.liveStartMs) });
+      const injected = { ...item, offset_ms: Math.max(0, now.getTime() - this.liveStartMs) };
+      this.injected.push(injected);
+      this.buffer?.appendLive({ kind: 'injected', inject_kind: injected.kind, mistake_id: injected.mistake_id, text: injected.text, offset_ms: injected.offset_ms });
     }
   }
 
@@ -676,6 +704,7 @@ export class CallRuntime {
         logOptions(this.deps),
       );
     }
+    this.deps.onEnded?.({ uid: this.uid, callId: this.callId, status: this.endedStatus });
     this.init.channel.sendJson({ type: 'ended', end_reason: finalReason });
     this.init.channel.close(CALL_WS_CLOSE.NORMAL, 'ended');
     this.init.service.release(this.uid, this);

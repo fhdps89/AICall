@@ -10,6 +10,11 @@ export function callsCollectionPath(uid: string): string {
   return `accounts/${uid}/calls`;
 }
 
+/** accounts/{uid}/calls/{call_id}/transcript/main (ReviewModule 소유 Transcript, E-10). */
+export function transcriptDocPath(uid: string, callId: string): string {
+  return `${callDocPath(uid, callId)}/transcript/main`;
+}
+
 /** accounts/{uid}/mistakes (ReviewModule 소유). 통화 모듈은 읽기만 한다. */
 export function mistakesCollectionPath(uid: string): string {
   return `accounts/${uid}/mistakes`;

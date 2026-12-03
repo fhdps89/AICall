@@ -134,3 +134,13 @@ npx tsx spikes/s2-1/instruction-question.ts
 `gemini-4-live`는 Live 통화에만 쓰고, `countTokens`는 지원하지 않는다. 지시서 토큰 수는 `COUNT_TOKENS_MODEL_ID`(`gemini-3.8-flash`)의 countTokens로 센다. 오프라인 토큰 추정은 쓰지 않는다.
 
 Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안치]`, `LIVE_CONNECT_TIMEOUT_MS`)가 지나면 실패로 끝난다. SDK `live.connect` 자체는 그때 reject하지 않는다.
+
+## S3-1 통화 종료 처리 로컬 시험
+
+통화가 끝나면 병합·녹음(192k mp3)·STT·복기가 이어집니다(`docs/ARCHITECTURE.md` §11). 게시 진입점(루트 `server.ts`, `index.html`, `npm start`)은 바꾸지 않았습니다.
+
+- 필요: `ffmpeg`(libmp3lame)나 의존성 `@breezystack/lamejs` 중 하나(없으면 `npm run serve:v2`가 기동을 거부합니다). 자동 시험의 mp3 형식 확인은 `ffprobe`도 씁니다. 경로는 `FFMPEG_PATH`로 지정할 수 있습니다.
+- 임시 파일: 통화마다 `/tmp/onecall-pcm/{call_id}/`(녹음 검증과 복기가 모두 끝나면 지워집니다).
+- 새 API: `POST /api/calls/:id/end`, `POST /api/calls/:id/chunks`, `GET /api/calls/:id`, `GET /api/calls/:id/recording`. 내부 작업 `reviews/run`·`media/run`이 지연된 복기·녹음 재시도·14일 만료를 맡습니다.
+- 시험은 모의 드라이브·모의 STT·모의 Live만 쓰며 실제 Gemini·드라이브를 부르지 않습니다(`npm test`).
+

@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
@@ -7,6 +10,10 @@ import { MockAuth } from '../../server/adapters/mock/mockAuth.js';
 import { MockDriveStore } from '../../server/adapters/mock/mockDriveStore.js';
 import { MockLiveEngine, type MockLiveEngineOptions } from '../../server/adapters/mock/mockLiveEngine.js';
 import { MockLlm } from '../../server/adapters/mock/mockLlm.js';
+import { MockStt } from '../../server/adapters/mock/mockStt.js';
+import { endProcessorFor } from '../../server/api/endProcessor.js';
+import { AudioBufferStore } from '../../server/modules/call/audioBuffer.js';
+import type { EndProcessor } from '../../server/modules/call/endCall.js';
 import { raiseOpsAlert } from '../../server/internal/opsAlerts.js';
 import { DriveAuthGuard } from '../../server/modules/media/authGuard.js';
 import type { MediaDeps } from '../../server/modules/media/types.js';
@@ -62,6 +69,14 @@ export interface TestEnv {
   liveFactory(options?: Omit<MockLiveEngineOptions, 'clock'>): MockLiveEngine;
   /** 모의 Llm(S2-1). `countTokens`는 글자 수 기반 결정론적 값, 시험이 `setCountTokens`로 바꾼다. */
   llm: MockLlm;
+  /** 모의 VERBATIM STT(S3-1). `calls`에 어댑터가 받은 사용자 PCM이 남는다. */
+  stt: MockStt;
+  /** 서버 PCM 임시 버퍼(S3-1). 시험마다 새 임시 폴더. */
+  audio: AudioBufferStore;
+  /** 종료 처리기(S3-1). 앱·통화 서비스·`reviews/run`이 같은 인스턴스를 쓴다. */
+  endProcessor: EndProcessor;
+  /** 임시 폴더를 지운다(`afterEach`에서 부른다). */
+  dispose(): void;
   /** 통화 서비스(S2-2). 앱(API-10)과 WS(API-11)가 같은 인스턴스를 쓴다. 통화마다 `liveFactory`로 새 모의 엔진을 만든다. */
   calls: CallService;
   /** 통화가 만든 모의 엔진(만든 순서). */
@@ -98,6 +113,8 @@ export interface TestEnvOptions {
   drive?: MockDriveStore;
   /** `POST /internal/jobs/media/run` 시간 예산(ms). */
   mediaRunBudgetMs?: number;
+  /** 종료 처리 조절값(인코더 선택·마감 대기·동기 예산). */
+  endTuning?: NonNullable<AppDeps['endTuning']>;
 }
 
 export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
@@ -117,6 +134,9 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     new MockLiveEngine({ clock, ...liveOptions });
   const live = liveFactory();
   const llm = new MockLlm();
+  const stt = new MockStt();
+  const audioDir = mkdtempSync(path.join(tmpdir(), 'onecall-test-pcm-'));
+  const audio = new AudioBufferStore(audioDir);
   const liveEngines: MockLiveEngine[] = [];
   const liveScripts: Array<Omit<MockLiveEngineOptions, 'clock'>> = [];
   const appDeps: AppDeps = {
@@ -127,6 +147,9 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     allowedOrigins: [TEST_ALLOWED_ORIGIN],
     drive,
     driveGuard,
+    audio,
+    stt,
+    ...(options.endTuning ? { endTuning: options.endTuning } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
     call: {
       llm,
@@ -276,6 +299,10 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     live,
     liveFactory,
     llm,
+    stt,
+    audio,
+    endProcessor: endProcessorFor(appDeps) as EndProcessor,
+    dispose: () => rmSync(audioDir, { recursive: true, force: true }),
     calls,
     liveEngines,
     queueLiveScripts: (...scripts) => {
