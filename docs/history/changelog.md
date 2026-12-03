@@ -37,3 +37,9 @@
 ## 2026-12-03 KST (S1-4)
 - 2026-12-03 S1-4: `MediaModule`(업로드·검증·삭제·만료·감사·쿼터·폴더 캐시·경로), `POST /internal/jobs/media/run`(API-43, `{remaining, processed}`), `system_state/drive`, 평탄 경로 규칙, 인증 실패 시 `DRIVE_AUTH_FAILED` 차단, `X-Internal-Secret` 분당 10회 초과 `INTERNAL_AUTH_FAILED`, `Db.list`, `ADR-002`, `docs/ARCHITECTURE.md`. 테스트는 모의 드라이브만 쓴다.
 - 2026-12-03 S1-4: 이미 정한 값 유지: `DRIVE_VERIFY_SHA256_MODE='required'`, `ORPHAN_ALERT_CODE=null`(로그+감사만), `CONSENT_VERSION='2026-12-02'`. 드라이브 비밀 3개 필수 검사는 `server/index.ts`(`serve:v2`)에만 두었고 게시 진입점(루트 `server.ts`·`index.html`·`start`/`dev`)은 그대로다. `ONCALL_V2_DRIVE_FOLDER_ID`(선택)는 `system_state/drive`에 루트가 없을 때만 루트 `원콜V2`의 시작값으로 한 번 쓴다. 만료 스캔의 드라이브 폴더 목록은 휴지통 파일도 포함한다.
+
+## 2026-12-03 KST (S2-1)
+- 2026-12-03 S2-1: `LiveEngine` 인터페이스(§3.4)와 정책 코어(`adapters/live/liveCore.ts`: 소켓당 `init` 1회, 턴 경계 `goAway` 재개, 재연결 연속 5회 실패 `reconnect_exhausted`, 재연결 첫 턴 재검증 1회 재시도), 운영 어댑터 `adapters/live/geminiLive.ts`(`@google/genai` Live), 모의 `adapters/mock/mockLiveEngine.ts`, `Llm` 인터페이스·`llm/gemini.ts`(`countTokens`만)·`mock/mockLlm.ts`, 모델·단가 SSOT `adapters/models.ts`(`PRICING_RATES` 이식), `createTestEnv`에 `live`·`llm` 모의 등록.
+- 2026-12-03 S2-1: `InstructionBuilder`(`modules/call/instructionBuilder.ts`, English-only 블록·한글/장면 선택 문구 검증기·SHA-256 해시·킥오프)와 고정 규칙 `prompts/coach_instruction_en.md`, 수신 판정 `domain/instructionReceipt.ts`(0.9배 미만만 실패, `RECEIPT_CHECK_MODE='pass_when_missing'` `[미확인]`), 원가 `domain/liveCost.ts`(구 앱 누적기·원가식 이식, 재연결 승계·실패 통화 집계), `ADR-001`, 테스트 4종(+geminiLive 가짜 SDK 시험), `spikes/s2-1/instruction-question.ts`(실호출 스크립트, 실행하지 않음).
+- 2026-12-03 S2-1: 유효 목록 조립(`effectiveLessons.ts`)은 이 단계에 만들지 않았다. `InstructionBuilder`는 호출자가 넘기는 활성 목록(기본 과 + 사용자 주제)을 `lessonPace`로 고른다. 실제 Gemini 호출은 하지 않았고 Gemini 4 Live 단가는 `[미확인]`(구 앱 값 사본)이다.
+
