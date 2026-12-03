@@ -49,9 +49,9 @@ npm run spike:s0-1
    curl -sS -X POST "https://<HOST>/internal/spike/firestore-write" \
      -H "X-Internal-Secret: $ONCALL_V2_INTERNAL_SECRET"
    ```
-2. 클라이언트 SDK 쓰기 차단 확인(`FIREBASE_WEB_CONFIG_JSON` 또는 `FIREBASE_WEB_API_KEY`, `FIREBASE_PROJECT_ID`, `FIREBASE_APP_ID` 주입):
+2. 클라이언트 SDK 쓰기 차단 확인(Firebase 웹 설정 JSON 파일 경로를 첫 인자로 준다. 환경 변수는 쓰지 않는다):
    ```bash
-   npx tsx spikes/s0-1/client-sdk-write.ts
+   npx tsx spikes/s0-1/client-sdk-write.ts <웹설정.json 경로>
    ```
 3. 두 결과를 각 한 줄씩 아래 결과표에 기록.
 

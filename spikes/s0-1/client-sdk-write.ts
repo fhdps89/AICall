@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { initializeApp, type FirebaseOptions } from 'firebase/app';
 import { doc, getFirestore, setDoc } from 'firebase/firestore';
 
@@ -5,34 +6,27 @@ function writeOut(line: string): void {
   process.stdout.write(`${line}\n`);
 }
 
-function loadFirebaseWebConfig(): FirebaseOptions | null {
-  const rawJson = process.env.FIREBASE_WEB_CONFIG_JSON;
-  if (rawJson && rawJson.trim().length > 0) {
-    return JSON.parse(rawJson) as FirebaseOptions;
+// The web config comes from a JSON file path given as the first argument, not from process.env,
+// so AI Studio does not treat Firebase project settings as secrets the app must be given.
+function loadFirebaseWebConfig(configPath: string | undefined): FirebaseOptions | null {
+  if (!configPath) {
+    return null;
   }
-  const apiKey = process.env.FIREBASE_WEB_API_KEY;
-  const projectId = process.env.FIREBASE_PROJECT_ID;
-  const appId = process.env.FIREBASE_APP_ID;
-  if (apiKey && projectId && appId) {
-    return { apiKey, projectId, appId };
-  }
-  return null;
+  return JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseOptions;
 }
 
 async function main(): Promise<void> {
   let config: FirebaseOptions | null;
   try {
-    config = loadFirebaseWebConfig();
+    config = loadFirebaseWebConfig(process.argv[2]);
   } catch {
-    writeOut('CLIENT_WRITE_ERROR reason=INVALID_FIREBASE_WEB_CONFIG_JSON');
+    writeOut('CLIENT_WRITE_ERROR reason=INVALID_FIREBASE_WEB_CONFIG_FILE');
     process.exit(1);
     return;
   }
 
   if (!config) {
-    writeOut(
-      'CLIENT_WRITE_MISSING_ENV required=FIREBASE_WEB_CONFIG_JSON (or FIREBASE_WEB_API_KEY, FIREBASE_PROJECT_ID, FIREBASE_APP_ID)',
-    );
+    writeOut('CLIENT_WRITE_MISSING_ARG required=<path to Firebase web config JSON file>');
     process.exit(1);
     return;
   }

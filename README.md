@@ -37,7 +37,7 @@ npm start
 2. 필요한 비밀 이름(값은 실행 환경 또는 AIS Secrets에 주입, 저장소 기록 금지):
    - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
    - 모델·Live 스파이크용: `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`(예약 이름은 게시 서버에 안 들어갈 수 있음), 그다음 AIS 관례 이름 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY`
-   - 클라이언트 SDK 쓰기 확인용(`client-sdk-write.ts`): `FIREBASE_WEB_CONFIG_JSON` (또는 `FIREBASE_WEB_API_KEY`, `FIREBASE_PROJECT_ID`, `FIREBASE_APP_ID`)
+   - 클라이언트 SDK 쓰기 확인용(`client-sdk-write.ts`): 환경 변수 없이 Firebase 웹 설정 JSON 파일 경로를 첫 인자로 준다(`FIREBASE_PROJECT_ID` 등은 V2에서 필요 없고 코드가 읽지 않는다)
    - WS 유지 측정용(`ws-hold-client.ts`): `SPIKE_WS_URL`, `ONCALL_V2_INTERNAL_SECRET`
 3. 스파이크 서버 실행:
    ```bash
