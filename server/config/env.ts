@@ -18,7 +18,21 @@ export const REQUIRED_SECRETS_DRIVE = [
   'ONCALL_V2_DRIVE_REFRESH_TOKEN',
 ] as const;
 
+/** `ONCALL_V2_DRIVE_FOLDER_ID`는 선택. `system_state/drive`에 루트가 없을 때만 루트 `원콜V2`의 시작값으로 한 번 쓴다. */
 export const OPTIONAL_SECRETS_DRIVE = ['ONCALL_V2_DRIVE_FOLDER_ID'] as const;
+
+/**
+ * 새 서버(`server/index.ts`, `npm run serve:v2`)의 기동 필수 비밀: S0-1 둘 + 드라이브 3개(S1-4).
+ * 드라이브 3개를 `REQUIRED_SECRETS_S0_1`에 넣지 않은 이유: 게시 진입점(루트 server.ts, `npm start`)은 이 파일의 목록을 쓰지 않고
+ * 비밀이 없어도 죽지 않아야 한다. 드라이브 비밀을 필수로 거는 곳은 새 서버 기동 경로 하나다.
+ */
+export const REQUIRED_SECRETS_V2_STARTUP = [
+  'FIREBASE_SERVICE_ACCOUNT_JSON',
+  'ONCALL_V2_INTERNAL_SECRET',
+  'ONCALL_V2_DRIVE_CLIENT_ID',
+  'ONCALL_V2_DRIVE_CLIENT_SECRET',
+  'ONCALL_V2_DRIVE_REFRESH_TOKEN',
+] as const;
 
 export const REQUIRED_SECRETS_VAPID = [
   'ONCALL_V2_VAPID_PUBLIC_KEY',

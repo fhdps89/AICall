@@ -1,5 +1,5 @@
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
-import { getFirestore, type Firestore, type Transaction } from 'firebase-admin/firestore';
+import { getFirestore, type Firestore, type Timestamp, type Transaction } from 'firebase-admin/firestore';
 import type { RequestHandler } from 'express';
 import type { z } from 'zod';
 import type { Clock } from '../adapters/clock.js';
@@ -103,8 +103,25 @@ export interface DbTransaction {
   update(path: string, patch: DocData): void;
 }
 
+/**
+ * 컬렉션 하나(직계 문서만, 컬렉션 그룹 아님)를 읽는 질의. 필터는 필드 하나의 동등·범위 비교 하나뿐이라 단일 필드 자동 인덱스로 충분하다.
+ * 범위 비교는 그 필드가 없거나 null인 문서를 돌려주지 않는다(Firestore와 같다). Timestamp는 시각으로 비교한다.
+ */
+export interface ListFilter {
+  field: string;
+  op: '==' | '<=' | '>=';
+  value: string | number | boolean | Timestamp | null;
+}
+
+export interface ListedDoc {
+  id: string;
+  data: DocData;
+}
+
 export interface Db {
   get(path: string): Promise<DocData | null>;
+  /** 문서 ID 오름차순. 필터가 없으면 컬렉션 전체이므로 문서 수가 작은 컬렉션(accounts 등)에만 쓴다. */
+  list(collectionPath: string, filter?: ListFilter): Promise<ListedDoc[]>;
   countWhere(collectionPath: string, field: string, value: CountValue): Promise<number>;
   /** 이미 있으면 DocumentAlreadyExistsError. */
   create(path: string, data: DocData): Promise<void>;
@@ -171,6 +188,14 @@ export function createAdminDb(firestore: Firestore): Db {
     async countWhere(collectionPath, field, value) {
       const snapshot = await firestore.collection(collectionPath).where(field, '==', value).count().get();
       return snapshot.data().count;
+    },
+    async list(collectionPath, filter) {
+      const collection = firestore.collection(collectionPath);
+      const query = filter ? collection.where(filter.field, filter.op, filter.value) : collection;
+      const snapshot = await query.get();
+      return snapshot.docs
+        .map((doc) => ({ id: doc.id, data: doc.data() as DocData }))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     },
     async create(path, data) {
       try {
@@ -278,6 +303,13 @@ export class MeteredDb implements Db {
   async get(path: string): Promise<DocData | null> {
     this.beforeRead();
     return this.inner.get(path);
+  }
+
+  /** 질의는 돌려준 문서 수만큼 읽기로 센다(결과가 없어도 1회, Firestore 과금과 같다). */
+  async list(collectionPath: string, filter?: ListFilter): Promise<ListedDoc[]> {
+    const docs = await this.inner.list(collectionPath, filter);
+    this.meter.fs_reads += Math.max(1, docs.length);
+    return docs;
   }
 
   /** 집계 질의는 읽기 1회로 센다(Firestore 과금도 인덱스 항목 1000개당 읽기 1회). */

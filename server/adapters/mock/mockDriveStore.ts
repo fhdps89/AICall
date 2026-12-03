@@ -67,9 +67,13 @@ export class MockDriveStore implements DriveStore {
 
   private readonly scenario: MockDriveScenario;
   private readonly createError?: 403 | 404 | 429;
-  private readonly quotaError?: 401 | 403 | 404 | 429;
-  private readonly quotaValue: { usage: number; limit: number | null };
+  private quotaError?: 401 | 403 | 404 | 429;
   private readonly readFileFn: (filePath: string) => Promise<Uint8Array | Buffer>;
+
+  private quotaState: { usage: number; limit: number | null };
+  /** 앞으로 deleteForever가 실패할 횟수(S1-4 삭제 재시도 시험용). Infinity면 계속 실패한다. */
+  private deleteFailuresLeft = 0;
+  private deleteFailureStatus: 403 | 429 | 500 = 500;
 
   private seq = 0;
   private readonly folders = new Map<string, StoredFolder>();
@@ -79,7 +83,7 @@ export class MockDriveStore implements DriveStore {
     this.scenario = options.scenario ?? 'ok';
     this.createError = options.createError;
     this.quotaError = options.quotaError;
-    this.quotaValue = options.quota ?? { usage: 1024, limit: 5_000_000_000_000 };
+    this.quotaState = options.quota ?? { usage: 1024, limit: 5_000_000_000_000 };
     this.readFileFn = options.readFile ?? ((filePath) => fs.readFile(filePath));
   }
 
@@ -220,24 +224,31 @@ export class MockDriveStore implements DriveStore {
   async deleteForever(fileId: string): Promise<void> {
     this.calls.push({ method: 'deleteForever', args: [fileId] });
 
+    if (this.deleteFailuresLeft > 0) {
+      this.deleteFailuresLeft -= 1;
+      if (this.deleteFailureStatus === 500) {
+        throw new DriveStoreError('api_error', 500, 'Mock Drive 500 delete failure');
+      }
+      throw makeHttpError(this.deleteFailureStatus);
+    }
     if (!this.files.has(fileId)) {
       throw makeHttpError(404);
     }
     this.files.delete(fileId);
   }
 
-  async listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number }>> {
+  async listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number; trashed: boolean }>> {
     this.calls.push({ method: 'listChildren', args: [folderId] });
 
-    const results: Array<{ id: string; name: string; size: number }> = [];
+    const results: Array<{ id: string; name: string; size: number; trashed: boolean }> = [];
     for (const folder of this.folders.values()) {
       if (folder.parentId === folderId) {
-        results.push({ id: folder.id, name: folder.name, size: 0 });
+        results.push({ id: folder.id, name: folder.name, size: 0, trashed: false });
       }
     }
     for (const file of this.files.values()) {
-      if (file.parentId === folderId && !file.trashed) {
-        results.push({ id: file.id, name: file.name, size: file.size });
+      if (file.parentId === folderId) {
+        results.push({ id: file.id, name: file.name, size: file.size, trashed: file.trashed });
       }
     }
     return results;
@@ -249,7 +260,36 @@ export class MockDriveStore implements DriveStore {
     if (this.quotaError) {
       throw makeHttpError(this.quotaError);
     }
-    return { ...this.quotaValue };
+    return { ...this.quotaState };
+  }
+
+  /** 다음 `times`번의 deleteForever를 실패시킨다(기본 500 api_error). */
+  failNextDeletes(times: number, status: 403 | 429 | 500 = 500): void {
+    this.deleteFailuresLeft = times;
+    this.deleteFailureStatus = status;
+  }
+
+  /** 이후 getQuota가 성공하게 한다(quotaError 해제). */
+  quotaStatusOk(): void {
+    this.quotaError = undefined;
+  }
+
+  setQuota(quota: { usage: number; limit: number | null }): void {
+    this.quotaState = { ...quota };
+  }
+
+  /** 파일을 휴지통에 넣는다(영구 삭제 전 상태 시험용). 없으면 false. */
+  trashFile(fileId: string): boolean {
+    const file = this.files.get(fileId);
+    if (!file) {
+      return false;
+    }
+    file.trashed = true;
+    return true;
+  }
+
+  hasFile(fileId: string): boolean {
+    return this.files.has(fileId);
   }
 
   getStoredFileCount(): number {

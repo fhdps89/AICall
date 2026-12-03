@@ -22,7 +22,7 @@ export interface DriveStore {
     range: { start: number; end: number },
   ): Promise<{ status: number; body: NodeJS.ReadableStream; headers: Record<string, string> }>;
   deleteForever(fileId: string): Promise<void>;
-  listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number }>>;
+  listChildren(folderId: string): Promise<Array<{ id: string; name: string; size: number; trashed: boolean }>>;
   getQuota(): Promise<{ usage: number; limit: number | null }>;
 }
 

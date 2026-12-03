@@ -5,6 +5,8 @@ import {
   type Db,
   type DbTransaction,
   type DocData,
+  type ListFilter,
+  type ListedDoc,
 } from './firestore.js';
 
 const MAX_TRANSACTION_ATTEMPTS = 5;
@@ -37,6 +39,29 @@ function cloneData(data: DocData): DocData {
     }
   }
   return out;
+}
+
+// Timestamp는 toMillis()로 비교한다. 범위 비교는 값이 없거나 null이거나 종류가 다른 문서를 제외한다(Firestore와 같다).
+function comparable(value: unknown): number | string | boolean | null | undefined {
+  if (typeof value === 'object' && value !== null && typeof (value as { toMillis?: unknown }).toMillis === 'function') {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean' || value === null) {
+    return value;
+  }
+  return undefined;
+}
+
+function matchesFilter(actual: unknown, filter: ListFilter): boolean {
+  const left = comparable(actual);
+  const right = comparable(filter.value);
+  if (filter.op === '==') {
+    return left !== undefined && left === right;
+  }
+  if (left === null || left === undefined || right === null || right === undefined || typeof left !== typeof right) {
+    return false;
+  }
+  return filter.op === '<=' ? left <= right : left >= right;
 }
 
 function assertDocPath(path: string): void {
@@ -110,6 +135,20 @@ export class InMemoryDb implements Db {
 
   async countWhere(collectionPath: string, field: string, value: CountValue): Promise<number> {
     return this.peekCountWhere(collectionPath, field, value);
+  }
+
+  async list(collectionPath: string, filter?: ListFilter): Promise<ListedDoc[]> {
+    const prefix = `${collectionPath}/`;
+    const found: ListedDoc[] = [];
+    for (const [path, doc] of this.docs) {
+      if (!path.startsWith(prefix) || path.slice(prefix.length).includes('/')) {
+        continue;
+      }
+      if (filter === undefined || matchesFilter(doc[filter.field], filter)) {
+        found.push({ id: path.slice(prefix.length), data: cloneData(doc) });
+      }
+    }
+    return found.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
   async create(path: string, data: DocData): Promise<void> {

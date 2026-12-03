@@ -78,6 +78,70 @@ describe('internal secret check (404, never reveals existence)', () => {
   });
 });
 
+describe('acceptance 6: more than 10 secret failures per minute raise INTERNAL_AUTH_FAILED', () => {
+  const alertDocs = (env: TestEnv): Array<Record<string, unknown>> =>
+    env.store.paths().filter((path) => path.startsWith('ops_alerts/')).map((path) => env.store.peek(path) as Record<string, unknown>);
+
+  it('10 failures in a minute raise nothing, the 11th raises one alert (still 404), further failures add no document', async () => {
+    const env = createTestEnv();
+    const { call } = await internal(env);
+    for (let i = 1; i <= 10; i += 1) {
+      expect((await call('/internal/jobs/media/run', {}, `wrong-${i}`)).status).toBe(404);
+    }
+    expect(alertDocs(env)).toEqual([]);
+    const eleventh = await call('/internal/jobs/media/run', {}, 'wrong-11');
+    expect(eleventh.status).toBe(404);
+    expect(await eleventh.json()).toEqual({ error: 'NOT_FOUND', message_ko: '찾을 수 없습니다.' });
+    expect(alertDocs(env)).toMatchObject([{ code: 'INTERNAL_AUTH_FAILED', date: '2026-12-03', account_kind: 'real' }]);
+    expect(env.store.paths()).toContain('ops_alerts/2026-12-03_INTERNAL_AUTH_FAILED');
+    for (let i = 0; i < 5; i += 1) {
+      await call('/internal/test-accounts', { email: 'a@example.test' }, null);
+    }
+    expect(alertDocs(env)).toHaveLength(1);
+    const text = JSON.stringify(alertDocs(env)) + env.logs.join('\n');
+    expect(text).not.toContain(env.internalSecret);
+    expect(text).not.toContain('wrong-11');
+  });
+
+  it('failures spread over more than a minute never exceed the window', async () => {
+    const env = createTestEnv();
+    const { call } = await internal(env);
+    for (let i = 0; i < 30; i += 1) {
+      await call('/internal/test-accounts', { email: 'a@example.test' }, 'wrong');
+      env.clock.advanceBy(7_000); // 분당 약 8.5회
+    }
+    expect(alertDocs(env)).toEqual([]);
+  });
+
+  it('successful calls do not count, and unknown paths with the right secret do not count', async () => {
+    const env = createTestEnv();
+    const { call } = await internal(env);
+    for (let i = 0; i < 15; i += 1) {
+      await call('/internal/does-not-exist', {});
+    }
+    for (let i = 0; i < 9; i += 1) {
+      await call('/internal/beta-invites', { email: `u${i}@example.test` });
+    }
+    for (let i = 0; i < 10; i += 1) {
+      await call('/internal/beta-invites', { email: 'x@example.test' }, 'wrong');
+    }
+    expect(alertDocs(env)).toEqual([]);
+  });
+
+  it('a failure on the same date after the window restarts does not add a second document', async () => {
+    const env = createTestEnv();
+    const { call } = await internal(env);
+    for (let i = 0; i < 12; i += 1) {
+      await call('/internal/test-accounts', { email: 'a@example.test' }, 'wrong');
+    }
+    env.clock.advanceBy(5 * 60_000);
+    for (let i = 0; i < 12; i += 1) {
+      await call('/internal/test-accounts', { email: 'a@example.test' }, 'wrong');
+    }
+    expect(alertDocs(env)).toHaveLength(1);
+  });
+});
+
 describe('API-50 POST /internal/beta-invites', () => {
   it('creates the invite under the lowercase address with one write, 409 when it exists', async () => {
     const env = createTestEnv();

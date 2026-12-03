@@ -2,12 +2,16 @@ import type { AddressInfo } from 'node:net';
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { MockDriveStore } from './adapters/mock/mockDriveStore.js';
 import { log } from './logger.js';
 
 // 빌드된 dist/server/ 안의 모든 .js를 import해 보고(깨진 import·즉시 부작용 검출), 가짜 env로 기동한 뒤 /api/health를 확인한다.
 const FAKE_ENV = {
   FIREBASE_SERVICE_ACCOUNT_JSON: 'FAKE_FIREBASE_SERVICE_ACCOUNT_JSON',
   ONCALL_V2_INTERNAL_SECRET: 'FAKE_ONCALL_V2_INTERNAL_SECRET_32_BYTES_MIN',
+  ONCALL_V2_DRIVE_CLIENT_ID: 'FAKE_DRIVE_CLIENT_ID',
+  ONCALL_V2_DRIVE_CLIENT_SECRET: 'FAKE_DRIVE_CLIENT_SECRET',
+  ONCALL_V2_DRIVE_REFRESH_TOKEN: 'FAKE_DRIVE_REFRESH_TOKEN',
 };
 
 function listModuleFiles(dir: string, selfPath: string): string[] {
@@ -36,6 +40,8 @@ async function main(): Promise<void> {
   let exitCode: number | undefined;
   const server = await startServer({
     env: { ...FAKE_ENV },
+    // 가짜 비밀로 진짜 드라이브에 나가지 않도록 모의 드라이브를 넣는다(네트워크 없음).
+    drive: new MockDriveStore(),
     exit: (code) => {
       exitCode = code;
     },
