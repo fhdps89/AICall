@@ -1,0 +1,32 @@
+import type { EnvMap } from '../../server/config/env.js';
+
+// Preferred custom AIS secret first: reserved GEMINI_API_KEY may not reach a published AIS server.
+export const GEMINI_API_KEY_PREFERRED_ENV_NAME = 'ONCALL_V2_GEMINI_API_KEY';
+export const GEMINI_API_KEY_FALLBACK_ENV_NAME = 'GEMINI_API_KEY';
+export const GEMINI_API_KEY_ENV_NAMES = [
+  GEMINI_API_KEY_PREFERRED_ENV_NAME,
+  GEMINI_API_KEY_FALLBACK_ENV_NAME,
+] as const;
+
+/** Fallback secret name. Prefer resolveGeminiApiKey() for lookups. */
+export const GEMINI_API_KEY_ENV_NAME = GEMINI_API_KEY_FALLBACK_ENV_NAME;
+
+export function resolveGeminiApiKey(env: EnvMap): { envName: string; apiKey: string } | null {
+  for (const envName of GEMINI_API_KEY_ENV_NAMES) {
+    const raw = env[envName];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return { envName, apiKey: raw.trim() };
+    }
+  }
+  return null;
+}
+
+export const SPIKE_MODEL_IDS = {
+  live: 'gemini-3.8-live', // TODO(S0-1): confirm
+  transcribe: 'gemini-3.5-transcribe', // TODO(S0-1): confirm
+  flash: 'gemini-3.8-flash', // TODO(S0-1): confirm
+  ttsFlex: 'gemini-3.8-flash-tts', // TODO(S0-1): confirm TTS model ID & Flex tier
+} as const;
+
+export const TTS_SAMPLE_ENGLISH_TEXT =
+  'Hello! Yesterday you wanted to say that your flight was delayed, so let us practice saying it naturally today.';
