@@ -5,6 +5,8 @@ import { effectiveLessonCount, nextLessonIndex } from '../domain/lessonPace.js';
 import type { RequestLogLocals } from '../lib/firestore.js';
 import { PlanSchema, ProgressSchema } from '../lib/schema/index.js';
 import { hasConsent } from '../modules/account/consent.js';
+import { dailyCallLimitSec, readUsage, remainingCallSec } from '../modules/call/dailyLimit.js';
+import { kstDate } from '../lib/kstDate.js';
 import { markSeenToday } from '../modules/account/seen.js';
 import { toAccountView } from '../modules/account/view.js';
 import { planDocPath } from '../modules/plan/defaults.js';
@@ -17,7 +19,7 @@ import { validationFailed, wrap } from './errors.js';
 const SeenBody = z.object({ t_home_ready_ms: z.number().finite().nonnegative() }).strict();
 
 /**
- * API-07 GET /api/home(HTTP 왕복 1회, 쓰기 0건)과 API-08 POST /api/home/seen. 세션 검사 뒤에 /api 아래로 마운트한다.
+ * API-07 GET /api/home(HTTP 왕복 1회, 쓰기 0건, 읽기 계정 외 3건: 목록·진도·오늘 사용량)과 API-08 POST /api/home/seen. 세션 검사 뒤에 /api 아래로 마운트한다.
  */
 export function createHomeRouter(deps: Pick<AppDeps, 'db' | 'clock'>): Router {
   const router = Router();
@@ -28,9 +30,10 @@ export function createHomeRouter(deps: Pick<AppDeps, 'db' | 'clock'>): Router {
       const account = accountOf(res);
       const db = requestDb(res, deps.db);
       const curriculumId = account.active_curriculum;
-      const [planDoc, progressDoc] = await Promise.all([
+      const [planDoc, progressDoc, usage] = await Promise.all([
         db.get(planDocPath(account.uid, curriculumId)),
         db.get(progressDocPath(account.uid, curriculumId)),
+        readUsage(db, account.uid, kstDate(deps.clock.now())),
       ]);
       // 가입 때 두 목록 모두 만들어지므로 없으면 데이터 이상이다(500).
       const plan = PlanSchema.parse(planDoc);
@@ -49,8 +52,8 @@ export function createHomeRouter(deps: Pick<AppDeps, 'db' | 'clock'>): Router {
         lesson_title_en: title,
         // TODO(S4-3): 오늘 강의 요약. 강의 단계 전까지 null.
         lecture_today: null,
-        // TODO(S2-2): 하루 통화 상한 판정(최종 caps 모듈은 S5-3). 상한 모듈이 생기기 전에는 남은 초를 지어내지 않고 null.
-        usage_remaining_sec: null,
+        // S2-2 하루 통화 상한: 상한 - (사용분 - 보상분). 시작 횟수 상한은 S5-3.
+        usage_remaining_sec: remainingCallSec(dailyCallLimitSec(account.kind), usage),
         consent_required: !hasConsent(account),
         curriculum_done: pace.completed,
       };

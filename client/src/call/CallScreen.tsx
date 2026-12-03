@@ -1,0 +1,191 @@
+import { useEffect, useRef, useState } from 'react';
+import type { EndReason } from '../../../shared/types/entities';
+import { CALL_WS_CLOSE, CALL_WS_PATH, type ClientWsEvent } from '../../../shared/types/ws';
+import { ApiRequestError, api } from '../lib/api';
+import { navigate } from '../lib/router';
+import { startAudioCapture, type AudioCapture } from './audioCapture';
+import { createAudioPlayback, type AudioPlayback } from './audioPlayback';
+import { encodeAudioFrame } from './downsample';
+import { createEchoGate, onAiAudio, onTurnComplete, setMuted, shouldSendMic } from './echoGate';
+
+// 통화 화면(/call). 서버 프록시 WS 단일 경로만 쓴다(직접 연결·폴백 없음). 통화 중 WebSpeech는 쓰지 않는다.
+// 순서: POST /api/calls → WS /ws/call(쿼리 문자열 없음, 인증은 세션 쿠키) → init → ready 뒤 마이크 → 1000으로 닫으면 끊기.
+
+type Phase = 'idle' | 'starting' | 'live' | 'ended';
+
+const END_REASON_KO: Record<EndReason, string> = {
+  user_hangup: '통화를 마쳤어요.',
+  limit_reached: '오늘 통화 시간을 다 썼어요.',
+  network_drop: '연결이 끊겼어요.',
+  server_restart: '서버 문제로 통화가 끊겼어요. 쓴 시간은 돌려드려요.',
+  engine_error: '통화 연결에 문제가 생겼어요. 쓴 시간은 돌려드려요.',
+  instruction_missing: '통화 준비에 문제가 생겼어요. 쓴 시간은 돌려드려요.',
+  reconnect_exhausted: '다시 연결하지 못해 통화가 끊겼어요.',
+};
+
+const CLOSE_CODE_KO: Record<number, string> = {
+  [CALL_WS_CLOSE.FORBIDDEN]: '통화를 시작할 수 없어요. 녹음 동의를 확인해 주세요.',
+  [CALL_WS_CLOSE.NOT_FOUND]: '통화를 찾지 못했어요. 다시 걸어 주세요.',
+  [CALL_WS_CLOSE.CONFLICT]: '이미 진행 중인 통화가 있어요.',
+  [CALL_WS_CLOSE.LIMIT]: '오늘 통화할 수 있는 시간이 1분도 남지 않았어요.',
+  [CALL_WS_CLOSE.ENGINE_UNAVAILABLE]: '통화 연결을 준비하지 못했어요. 잠시 뒤 다시 걸어 주세요.',
+};
+
+function wsUrl(): string {
+  const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${scheme}://${window.location.host}${CALL_WS_PATH}`;
+}
+
+function formatSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+export function CallScreen() {
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [message, setMessage] = useState<string | null>(null);
+  const [remainingSec, setRemainingSec] = useState<number | null>(null);
+  const [muted, setMutedState] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const captureRef = useRef<AudioCapture | null>(null);
+  const playbackRef = useRef<AudioPlayback | null>(null);
+  const gateRef = useRef(createEchoGate());
+  const seqRef = useRef(0);
+  const endedRef = useRef(false);
+
+  const cleanup = (): void => {
+    const capture = captureRef.current;
+    captureRef.current = null;
+    void capture?.stop();
+    const playback = playbackRef.current;
+    playbackRef.current = null;
+    void playback?.close();
+  };
+
+  useEffect(
+    () => () => {
+      wsRef.current?.close(CALL_WS_CLOSE.NORMAL, 'leave');
+      cleanup();
+    },
+    [],
+  );
+
+  const startMic = async (ws: WebSocket): Promise<void> => {
+    try {
+      captureRef.current = await startAudioCapture({
+        isGateOpen: () => shouldSendMic(gateRef.current, performance.now(), ws.readyState === WebSocket.OPEN),
+        onFrame: (pcm16) => {
+          ws.send(encodeAudioFrame(seqRef.current, pcm16));
+          seqRef.current = (seqRef.current + 1) >>> 0;
+        },
+      });
+    } catch {
+      setMessage('마이크를 쓸 수 없어요. 브라우저의 마이크 권한을 확인해 주세요.');
+      ws.close(CALL_WS_CLOSE.NORMAL, 'mic_unavailable');
+    }
+  };
+
+  const onEvent = (ws: WebSocket, event: ClientWsEvent): void => {
+    switch (event.type) {
+      case 'ready':
+        setPhase('live');
+        void startMic(ws);
+        break;
+      case 'turn_complete':
+        onTurnComplete(gateRef.current, performance.now(), playbackRef.current?.remainingPlayMs() ?? 0);
+        break;
+      case 'remaining_sec':
+        setRemainingSec(event.value);
+        break;
+      case 'ended':
+        endedRef.current = true;
+        setMessage(END_REASON_KO[event.end_reason]);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const start = async (): Promise<void> => {
+    setPhase('starting');
+    setMessage(null);
+    endedRef.current = false;
+    seqRef.current = 0;
+    gateRef.current = createEchoGate();
+    // 사용자 동작 안에서, 네트워크 대기 전에 재생 컨텍스트를 만든다(자동 재생 정책).
+    playbackRef.current = createAudioPlayback();
+    let callId: string;
+    try {
+      callId = (await api<{ call_id: string }>('/api/calls', { method: 'POST', body: {} })).call_id;
+    } catch (error) {
+      void playbackRef.current.close();
+      playbackRef.current = null;
+      setPhase('idle');
+      if (error instanceof ApiRequestError && error.status === 401) {
+        navigate('/login');
+        return;
+      }
+      setMessage(error instanceof ApiRequestError ? error.messageKo : '통화를 시작하지 못했어요.');
+      return;
+    }
+
+    const ws = new WebSocket(wsUrl());
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'init', call_id: callId }));
+    ws.onmessage = (msg: MessageEvent<string | ArrayBuffer>) => {
+      if (typeof msg.data === 'string') {
+        onEvent(ws, JSON.parse(msg.data) as ClientWsEvent);
+        return;
+      }
+      onAiAudio(gateRef.current);
+      playbackRef.current?.play(new Uint8Array(msg.data));
+    };
+    ws.onclose = (close) => {
+      wsRef.current = null;
+      cleanup();
+      setPhase('ended');
+      if (!endedRef.current) {
+        setMessage(CLOSE_CODE_KO[close.code] ?? END_REASON_KO.network_drop);
+      }
+    };
+  };
+
+  const hangUp = (): void => {
+    wsRef.current?.close(CALL_WS_CLOSE.NORMAL, 'hangup');
+  };
+
+  const toggleMute = (): void => {
+    const next = !muted;
+    setMuted(gateRef.current, next);
+    setMutedState(next);
+  };
+
+  return (
+    <main>
+      <h1>통화</h1>
+      {remainingSec !== null && <p>오늘 남은 통화 시간 {formatSec(remainingSec)}</p>}
+      {message !== null && <p role="status">{message}</p>}
+      {phase === 'idle' || phase === 'ended' ? (
+        <button type="button" onClick={() => void start()}>
+          {phase === 'ended' ? '다시 걸기' : '통화 시작'}
+        </button>
+      ) : phase === 'starting' ? (
+        <p>연결하는 중…</p>
+      ) : (
+        <>
+          <button type="button" onClick={toggleMute}>
+            {muted ? '음소거 해제' : '음소거'}
+          </button>
+          <button type="button" onClick={hangUp}>
+            끊기
+          </button>
+        </>
+      )}
+      <p>
+        <a href="/" onClick={(event) => { event.preventDefault(); navigate('/'); }}>홈으로</a>
+      </p>
+    </main>
+  );
+}

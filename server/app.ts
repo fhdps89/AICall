@@ -1,5 +1,6 @@
 import express, { type Express } from 'express';
 import { createAccountRouter } from './api/account.js';
+import { createCallsRouter } from './api/calls.js';
 import type { AppDeps } from './api/deps.js';
 import { createErrorHandler } from './api/errors.js';
 import { createHealthRouter } from './api/health.js';
@@ -9,6 +10,7 @@ import { createAuthChain } from './api/middleware/chain.js';
 import { createSessionRouter } from './api/session.js';
 import { createInternalRouter } from './internal/router.js';
 import { logBaseUrl, meterMiddleware, type MeterMiddlewareOptions } from './lib/firestore.js';
+import { CallService } from './modules/call/callService.js';
 
 export interface CreateAppOptions {
   version: string;
@@ -19,9 +21,29 @@ export interface CreateAppOptions {
    * 이 객체는 startServer 때만 만들고(Firebase 초기화 포함) import 때는 만들지 않는다.
    */
   deps?: AppDeps;
+  /**
+   * 통화 서비스(S2-2). WS 경로(`attachCallWebSocket`)와 같은 인스턴스를 써야 하므로 기동 코드가 만들어 넘긴다.
+   * 없고 `deps.call`이 있으면 여기서 만든다(WS 없이 HTTP만 쓰는 경우).
+   */
+  callService?: CallService;
 }
 
-export function createApp({ version, requestMeter, deps }: CreateAppOptions): Express {
+/** `deps.call`이 있으면 통화 서비스를 만든다. 없으면 undefined(통화 API 503). */
+export function createCallService(deps: AppDeps): CallService | undefined {
+  if (!deps.call) {
+    return undefined;
+  }
+  return new CallService({
+    db: deps.db,
+    clock: deps.clock,
+    llm: deps.call.llm,
+    createLiveEngine: deps.call.createLiveEngine,
+    engineName: deps.call.engineName,
+    ...(deps.sink ? { sink: deps.sink } : {}),
+  });
+}
+
+export function createApp({ version, requestMeter, deps, callService }: CreateAppOptions): Express {
   const app = express();
   app.disable('x-powered-by');
   // 요청 로그에는 항상 version이 실린다(고정 필드 7개 + version, S1-3 수용 기준 5). deps가 있으면 계측을 자동으로 붙인다.
@@ -42,6 +64,7 @@ export function createApp({ version, requestMeter, deps }: CreateAppOptions): Ex
       ...createAuthChain(deps),
       createAccountRouter(deps),
       createHomeRouter(deps),
+      createCallsRouter(deps, callService ?? createCallService(deps)),
     );
     app.use('/internal', logBaseUrl, createInternalRouter(deps));
     app.use(createErrorHandler(deps.clock, deps.sink));

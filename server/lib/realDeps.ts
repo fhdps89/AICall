@@ -1,6 +1,9 @@
 import { createFirebaseAuth, defaultAuthClient } from '../adapters/auth/firebaseAuth.js';
 import type { Clock } from '../adapters/clock.js';
 import { createGoogleDriveStore } from '../adapters/drive/createDriveStore.js';
+import { createGeminiLiveEngine } from '../adapters/live/geminiLive.js';
+import { GeminiLlm } from '../adapters/llm/gemini.js';
+import { modelIdForRole } from '../adapters/models.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { AppDeps } from '../api/deps.js';
 import { parseAllowedOrigins } from '../config/session.js';
@@ -8,6 +11,7 @@ import type { EnvMap } from '../config/env.js';
 import type { LogOptions } from '../logger.js';
 import { DriveAuthGuard } from '../modules/media/authGuard.js';
 import { createAdminDb, initAdminFirestore, type Db } from './firestore.js';
+import { createServerGoogleGenAI } from './genai.js';
 
 /**
  * 운영 의존성(Firebase Admin Auth + Firestore, 내부 비밀)을 startServer 때 만든다. import 때는 호출되지 않는다.
@@ -41,6 +45,13 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     return defaultAuthClient();
   });
 
+  // Gemini 클라이언트도 첫 통화 때 만든다(기동 때 네트워크·키 검사 없음). 키는 V2 전용 키를 먼저 본다.
+  let ai: ReturnType<typeof createServerGoogleGenAI> | undefined;
+  const getAi = (): ReturnType<typeof createServerGoogleGenAI> => {
+    ai ??= createServerGoogleGenAI(env.ONCALL_V2_GEMINI_API_KEY?.trim() || env.GEMINI_API_KEY?.trim() || undefined);
+    return ai;
+  };
+
   return {
     db,
     auth,
@@ -50,6 +61,11 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     // 드라이브 어댑터를 만들 때는 네트워크를 쓰지 않는다(첫 호출 때 토큰을 받는다). 비밀 3개의 존재는 새 서버 기동(server/index.ts)이 검사한다.
     drive: drive ?? createGoogleDriveStore(env, clock),
     driveGuard: new DriveAuthGuard(),
+    call: {
+      llm: { countTokens: (req) => new GeminiLlm(getAi()).countTokens(req) },
+      createLiveEngine: () => createGeminiLiveEngine({ ai: getAi(), clock }),
+      engineName: modelIdForRole('live'),
+    },
     ...(env.ONCALL_V2_DRIVE_FOLDER_ID?.trim()
       ? { driveRootFolderId: env.ONCALL_V2_DRIVE_FOLDER_ID.trim() }
       : {}),

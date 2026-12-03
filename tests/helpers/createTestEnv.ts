@@ -1,4 +1,4 @@
-import type { Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
@@ -10,7 +10,10 @@ import { MockLlm } from '../../server/adapters/mock/mockLlm.js';
 import { raiseOpsAlert } from '../../server/internal/opsAlerts.js';
 import { DriveAuthGuard } from '../../server/modules/media/authGuard.js';
 import type { MediaDeps } from '../../server/modules/media/types.js';
-import { createApp } from '../../server/app.js';
+import type { AppDeps } from '../../server/api/deps.js';
+import { createApp, createCallService } from '../../server/app.js';
+import type { CallService } from '../../server/modules/call/callService.js';
+import { attachCallWebSocket } from '../../server/modules/call/wsProxy.js';
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SEC } from '../../server/config/session.js';
 import { InMemoryDb } from '../../server/lib/inMemoryDb.js';
 import { MeteredDb, RequestMeter, createValidated } from '../../server/lib/firestore.js';
@@ -59,6 +62,14 @@ export interface TestEnv {
   liveFactory(options?: Omit<MockLiveEngineOptions, 'clock'>): MockLiveEngine;
   /** 모의 Llm(S2-1). `countTokens`는 글자 수 기반 결정론적 값, 시험이 `setCountTokens`로 바꾼다. */
   llm: MockLlm;
+  /** 통화 서비스(S2-2). 앱(API-10)과 WS(API-11)가 같은 인스턴스를 쓴다. 통화마다 `liveFactory`로 새 모의 엔진을 만든다. */
+  calls: CallService;
+  /** 통화가 만든 모의 엔진(만든 순서). */
+  liveEngines: MockLiveEngine[];
+  /** 다음 통화들이 쓸 엔진 연결 대본(통화 하나에 대본 하나씩 앞에서부터 쓴다). */
+  queueLiveScripts(...scripts: Array<Omit<MockLiveEngineOptions, 'clock'>>): void;
+  /** WS 경로(`/ws/call`)까지 붙인 서버를 띄운다. */
+  startServer(): Promise<{ baseUrl: string; wsUrl: string; close(): Promise<void> }>;
   /** 앱이 쓰는 드라이브 인증 차단 상태. */
   driveGuard: DriveAuthGuard;
   /** 미디어 모듈 함수에 바로 넘기는 의존성(같은 db·drive·clock·guard, 경보는 `raiseOpsAlert`로 이 db에 쓴다). */
@@ -106,21 +117,30 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     new MockLiveEngine({ clock, ...liveOptions });
   const live = liveFactory();
   const llm = new MockLlm();
-  const app = createApp({
-    version: 'test',
-    requestMeter: { clock, sink },
-    deps: {
-      db: store,
-      auth,
-      clock,
-      internalSecret: TEST_INTERNAL_SECRET,
-      allowedOrigins: [TEST_ALLOWED_ORIGIN],
-      drive,
-      driveGuard,
-      ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
-      sink,
+  const liveEngines: MockLiveEngine[] = [];
+  const liveScripts: Array<Omit<MockLiveEngineOptions, 'clock'>> = [];
+  const appDeps: AppDeps = {
+    db: store,
+    auth,
+    clock,
+    internalSecret: TEST_INTERNAL_SECRET,
+    allowedOrigins: [TEST_ALLOWED_ORIGIN],
+    drive,
+    driveGuard,
+    ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
+    call: {
+      llm,
+      createLiveEngine: () => {
+        const engine = liveFactory(liveScripts.shift() ?? {});
+        liveEngines.push(engine);
+        return engine;
+      },
+      engineName: 'mock-live',
     },
-  });
+    sink,
+  };
+  const calls = createCallService(appDeps) as CallService;
+  const app = createApp({ version: 'test', requestMeter: { clock, sink }, deps: appDeps, callService: calls });
   const mediaDeps = (): MediaDeps => ({
     db: store,
     drive,
@@ -221,6 +241,26 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     return listen(() => undefined, 'missing', null);
   }
 
+  async function startServer(): Promise<{ baseUrl: string; wsUrl: string; close(): Promise<void> }> {
+    const server = createServer(app);
+    attachCallWebSocket(server, appDeps, calls);
+    await new Promise<void>((resolve, reject) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+      server.once('error', reject);
+    });
+    servers.push(server);
+    const { port } = server.address() as AddressInfo;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      wsUrl: `ws://127.0.0.1:${port}`,
+      close: () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    };
+  }
+
   function requestLogs(): Array<Record<string, unknown>> {
     return logs.map((line) => JSON.parse(line) as Record<string, unknown>).filter((entry) => entry.stage === 'request');
   }
@@ -236,6 +276,12 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     live,
     liveFactory,
     llm,
+    calls,
+    liveEngines,
+    queueLiveScripts: (...scripts) => {
+      liveScripts.push(...scripts);
+    },
+    startServer,
     driveGuard,
     mediaDeps,
     logs,

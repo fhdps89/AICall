@@ -65,9 +65,9 @@ export function Home() {
           통화를 시작하려면 녹음 동의가 필요해요. <a href="/settings" onClick={(event) => { event.preventDefault(); navigate('/settings'); }}>설정에서 동의하기</a>
         </p>
       )}
-      {/* 통화 시작은 S2-2에서 만든다. 지금은 비활성. */}
-      <button type="button" disabled>
-        통화 시작 (준비 중)
+      {home.usage_remaining_sec !== null && <p>오늘 남은 통화 시간 {Math.floor(home.usage_remaining_sec / 60)}분 {home.usage_remaining_sec % 60}초</p>}
+      <button type="button" disabled={home.consent_required} onClick={() => navigate('/call')}>
+        통화 시작
       </button>
       <p>
         <a href="/settings" onClick={(event) => { event.preventDefault(); navigate('/settings'); }}>설정</a>
