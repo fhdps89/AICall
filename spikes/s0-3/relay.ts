@@ -38,6 +38,24 @@ export interface LiveRelayDeps {
   clock: Clock;
   logger: SpikeLogger;
   internalSecret: string;
+  /**
+   * How long a session whose last client socket closed abnormally (e.g. proxy cut, close 1006;
+   * anything but 1000) waits for the client to re-attach with the same call_id before the Live
+   * session is torn down. A last socket closing with 1000 ends the session immediately.
+   */
+  detachGraceMs?: number;
+}
+
+export const DEFAULT_DETACH_GRACE_MS = 30_000;
+
+/** Ended call_ids remembered so a late init cannot resurrect them (oldest evicted first). */
+const MAX_ENDED_CALLS = 200;
+
+/** Class the client reports with `attach_class` right after its socket became current (promote). */
+export type AttachClass = 'initial' | 'rollover' | 'reconnect';
+
+function parseAttachClass(value: unknown): AttachClass | null {
+  return value === 'initial' || value === 'rollover' || value === 'reconnect' ? value : null;
 }
 
 export interface LiveRelayResumeRecord {
@@ -71,6 +89,9 @@ export interface LiveRelayEvent {
     | 'audio_queue_overflow'
     | 'text_injection'
     | 'live_error'
+    | 'client_socket_attached'
+    | 'client_socket_classified'
+    | 'client_socket_detached'
     | 'session_ended';
   meta?: Record<string, unknown>;
 }
@@ -81,6 +102,21 @@ export interface LiveRelayReport {
   first_turn_prompt_token_count: number | null;
   first_turn_prompt_token_received: boolean;
   go_away_count: number;
+  /**
+   * Every client<->server socket attached to an existing session by the same call_id, counted at
+   * attach time. Distinct from Gemini goAway resumes; not required to equal rollovers + reconnects.
+   */
+  client_socket_attaches: number;
+  /**
+   * Sockets the client promoted as a proactive rollover (current never lost before the promote),
+   * counted when its `attach_class: 'rollover'` message arrives.
+   */
+  client_socket_rollovers: number;
+  /**
+   * Sockets the client promoted after current was lost, counted when its
+   * `attach_class: 'reconnect'` message arrives. `initial` and unknown values count in neither.
+   */
+  client_socket_reconnects: number;
   ai_audio_chunks: number;
   user_audio_frames: number;
   resumes: LiveRelayResumeRecord[];
@@ -133,7 +169,10 @@ function sendWsJson(ws: WebSocket, payload: Record<string, unknown>): void {
 
 /**
  * Creates stateful in-memory controller for S0-3 Gemini Live relay and reporting.
- * Uses no internal timers; all state transitions are driven by WS/Live events.
+ * State transitions are driven by WS/Live events. The only timer is the per-session detach grace
+ * timer (`detachGraceMs`), armed when the last client socket closes with a code other than 1000. This timer is
+ * an exception to the no-internal-timers rule for server code; an injected scheduler is a
+ * follow-up.
  */
 export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayController {
   const state: LiveRelayReport = {
@@ -142,6 +181,9 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     first_turn_prompt_token_count: null,
     first_turn_prompt_token_received: false,
     go_away_count: 0,
+    client_socket_attaches: 0,
+    client_socket_rollovers: 0,
+    client_socket_reconnects: 0,
     ai_audio_chunks: 0,
     user_audio_frames: 0,
     resumes: [],
@@ -157,7 +199,26 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     });
   };
 
-  const handleConnection = (ws: WebSocket): void => {
+  interface RelaySession {
+    callId: () => string;
+    isEnded: () => boolean;
+    attach: (next: WebSocket) => void;
+    onMessage: (data: RawData, isBinary: boolean, from: WebSocket) => void;
+    onSocketClose: (from: WebSocket, code: number) => void;
+  }
+
+  const sessions = new Map<string, RelaySession>();
+  const endedCalls = new Map<string, string>(); // call_id -> end_reason, insertion-ordered
+  const detachGraceMs = deps.detachGraceMs ?? DEFAULT_DETACH_GRACE_MS;
+
+  const createSession = (initialWs: WebSocket): RelaySession => {
+    // `ws` is the socket outbound messages go to. A proxy-forced reconnect swaps it for the new
+    // socket; the Gemini Live session, resume handle and counters below survive the swap.
+    let ws = initialWs;
+    const sockets = new Set<WebSocket>([initialWs]);
+    const classifiedSockets = new WeakSet<WebSocket>(); // each socket reports its class once
+    let detachTimer: ReturnType<typeof setTimeout> | null = null;
+    let readySent = false;
     let initialized = false;
     let sessionEnded = false;
     let callId = '';
@@ -318,10 +379,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
           consecutive_reconnects: consecutiveReconnects,
         });
         await closeSession('engine_error');
-        sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-        if (ws.readyState === ws.OPEN) {
-          ws.close(1011, 'live_reconnect_exhausted');
-        }
+        notifyEndedAndCloseAll('engine_error', 1011, 'live_reconnect_exhausted');
         return;
       }
       consecutiveReconnects += 1;
@@ -405,10 +463,16 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         });
         if (!sessionEnded) {
           await closeSession('engine_error');
-          sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-          if (ws.readyState === ws.OPEN) {
-            ws.close(1011, 'live_reconnect_failed');
-          }
+          notifyEndedAndCloseAll('engine_error', 1011, 'live_reconnect_failed');
+        }
+      }
+    };
+
+    const notifyEndedAndCloseAll = (endReason: string, closeCode: number, closeReason: string): void => {
+      for (const sock of sockets) {
+        sendWsJson(sock, { type: 'ended', end_reason: endReason });
+        if (sock.readyState === sock.OPEN) {
+          sock.close(closeCode, closeReason);
         }
       }
     };
@@ -418,7 +482,21 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         return;
       }
       sessionEnded = true;
-      state.status = 'ended';
+      if (detachTimer) {
+        clearTimeout(detachTimer);
+        detachTimer = null;
+      }
+      if (callId) {
+        sessions.delete(callId);
+        endedCalls.delete(callId);
+        endedCalls.set(callId, endReason);
+        if (endedCalls.size > MAX_ENDED_CALLS) {
+          endedCalls.delete(endedCalls.keys().next().value as string);
+        }
+      }
+      if (state.call_id === callId) {
+        state.status = 'ended';
+      }
       pendingAudioQueue.length = 0;
       const conn = currentConn;
       currentConn = null;
@@ -434,7 +512,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       deps.logger.info('spike_live_ended', { call_id: callId, end_reason: endReason });
     };
 
-    ws.on('message', (data: RawData, isBinary: boolean) => {
+    const onMessage = (data: RawData, isBinary: boolean, from: WebSocket): void => {
       if (sessionEnded) {
         return;
       }
@@ -490,7 +568,8 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         void openLiveConnection(undefined)
           .then((closedImmediately) => {
             if (!sessionEnded) {
-              sendWsJson(ws, { type: 'ready' });
+              readySent = true;
+              for (const sock of sockets) sendWsJson(sock, { type: 'ready' });
               if (closedImmediately) {
                 void triggerReconnect();
               }
@@ -501,10 +580,26 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
             pushEvent('live_error', { code: errorClass });
             deps.logger.error('spike_live_connect_failed', { call_id: callId, error_class: errorClass });
             void closeSession('engine_error').then(() => {
-              sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
-              ws.close(1011, 'live_connect_failed');
+              notifyEndedAndCloseAll('engine_error', 1011, 'live_connect_failed');
             });
           });
+        return;
+      }
+
+      if (msgType === 'attach_class' && initialized) {
+        // Sent by the client right after the socket was promoted; the class is its promote-time
+        // verdict, so it cannot ride on `init` (which goes out before `ready`).
+        const attachClass = parseAttachClass(parsed.attach_reason);
+        if (attachClass === null || classifiedSockets.has(from)) return;
+        classifiedSockets.add(from);
+        if (attachClass === 'rollover') state.client_socket_rollovers += 1;
+        else if (attachClass === 'reconnect') state.client_socket_reconnects += 1;
+        pushEvent('client_socket_classified', {
+          reason: attachClass,
+          rollovers: state.client_socket_rollovers,
+          reconnects: state.client_socket_reconnects,
+        });
+        deps.logger.info('spike_live_client_socket_classified', { call_id: callId, reason: attachClass });
         return;
       }
 
@@ -551,16 +646,106 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       if (msgType === 'end' && initialized) {
         const endReason = typeof parsed.end_reason === 'string' ? parsed.end_reason : 'user_hangup';
         void closeSession(endReason).then(() => {
-          sendWsJson(ws, { type: 'ended', end_reason: endReason });
-          if (ws.readyState === ws.OPEN) {
-            ws.close(1000, endReason);
-          }
+          notifyEndedAndCloseAll(endReason, 1000, endReason);
         });
       }
-    });
+    };
 
-    ws.on('close', () => {
-      void closeSession('ws_closed');
+    const attach = (next: WebSocket): void => {
+      if (sessionEnded) return;
+      if (detachTimer) {
+        clearTimeout(detachTimer);
+        detachTimer = null;
+      }
+      sockets.add(next);
+      ws = next;
+      state.client_socket_attaches += 1;
+      pushEvent('client_socket_attached', {
+        attach_count: state.client_socket_attaches,
+        open_sockets: sockets.size,
+      });
+      deps.logger.info('spike_live_client_socket_attached', {
+        call_id: callId,
+        attach_count: state.client_socket_attaches,
+      });
+      // If Live is not up yet, the init flow broadcasts a single `ready` to every socket instead.
+      if (readySent) sendWsJson(next, { type: 'ready', reattached: true });
+    };
+
+    const onSocketClose = (from: WebSocket, code: number): void => {
+      sockets.delete(from);
+      if (sessionEnded) return;
+      if (from !== ws) {
+        // Superseded socket (client moved to a newer one). Never ends the session.
+        pushEvent('client_socket_detached', { superseded: true, open_sockets: sockets.size, close_code: code });
+        return;
+      }
+      const fallback = [...sockets].find((s) => s.readyState === s.OPEN);
+      if (fallback) {
+        // Other sockets are still open (overlap or the newest one dropped): keep sending on one
+        // of them, no grace timer, whatever the close code was.
+        ws = fallback;
+        pushEvent('client_socket_detached', { superseded: false, open_sockets: sockets.size, close_code: code });
+        return;
+      }
+      pushEvent('client_socket_detached', { superseded: false, open_sockets: 0, close_code: code });
+      if (code === 1000) {
+        // The last socket closed normally: the client is done, nothing to wait for.
+        void closeSession('ws_closed');
+        return;
+      }
+      // Abnormal loss (proxy cut 1006 or any other non-1000 code) of the last socket: hold the
+      // Live session for detachGraceMs so the client can re-attach with the same call_id.
+      detachTimer = setTimeout(() => {
+        detachTimer = null;
+        void closeSession('ws_closed');
+      }, detachGraceMs);
+      detachTimer.unref?.();
+    };
+
+    return {
+      callId: () => callId,
+      isEnded: () => sessionEnded,
+      attach,
+      onMessage,
+      onSocketClose,
+    };
+  };
+
+  const handleConnection = (socket: WebSocket): void => {
+    let bound: RelaySession | null = null;
+    socket.on('message', (data: RawData, isBinary: boolean) => {
+      if (!bound) {
+        if (isBinary) return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawDataToBuffer(data).toString('utf8')) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (parsed.type !== 'init' || typeof parsed.call_id !== 'string' || parsed.call_id.length === 0) return;
+        const endedReason = endedCalls.get(parsed.call_id);
+        if (endedReason !== undefined) {
+          // A finished call must not be resurrected by a late init (e.g. after the grace expired).
+          sendWsJson(socket, { type: 'ended', end_reason: endedReason });
+          socket.close(1000, 'ended');
+          return;
+        }
+        const existing = sessions.get(parsed.call_id);
+        if (existing && !existing.isEnded()) {
+          bound = existing;
+          existing.attach(socket);
+          return;
+        }
+        bound = createSession(socket);
+        sessions.set(parsed.call_id, bound);
+      }
+      bound.onMessage(data, isBinary, socket);
+    });
+    socket.on('close', (code: number) => {
+      if (bound) {
+        bound.onSocketClose(socket, code);
+      }
     });
   };
 

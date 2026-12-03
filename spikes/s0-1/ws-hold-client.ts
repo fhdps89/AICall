@@ -1,7 +1,7 @@
 // NOTE: This script is an EL-executed client probe, NOT server code.
 // setInterval/setTimeout are permitted here for the 15-minute WebSocket hold measurement.
 
-import WebSocket from 'ws';
+import { RollingSocket } from '../s0-3/rolling-socket.js';
 
 function writeLine(event: string, data: Record<string, unknown> = {}): void {
   process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), event, ...data })}\n`);
@@ -43,65 +43,69 @@ function main(): void {
     }
   };
 
-  const ws = new WebSocket(wsUrl!, {
-    headers: {
-      'X-Internal-Secret': internalSecret!,
-    },
-  });
+  const rolloverSec = Number(process.env.SPIKE_ROLLOVER_SEC ?? 240);
+  let missedPings = 0; // pings that found no ready socket
+  let echoesReceived = 0;
 
-  ws.on('open', () => {
-    writeLine('ws_open', {
-      hold_minutes: holdMinutes,
-      ping_interval_sec: pingIntervalSec,
+  const finish = (code: number, reason: string): void => {
+    cleanupTimers();
+    writeLine('ws_closed', {
+      elapsed_ms: Date.now() - startedAtMs,
+      close_code: code,
+      close_reason: reason,
+      completed_normally: completedNormally,
+      pings_sent: seq,
+      echoes_received: echoesReceived,
+      missed_pings: missedPings,
+      client_socket_rollovers: rolling.rollovers,
+      client_socket_reconnects: rolling.reconnects,
+      attach_attempts_failed: rolling.attachAttemptsFailed,
+      unexpected_socket_closes: rolling.unexpectedCloses,
+      socket_closes: rolling.closes,
     });
+    process.exit(completedNormally ? 0 : 1);
+  };
 
+  const startTimers = (): void => {
+    if (pingTimer) return;
     pingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        seq += 1;
-        ws.send(JSON.stringify({ seq, client_ts_iso: new Date().toISOString() }));
+      seq += 1;
+      if (!rolling.send(JSON.stringify({ seq, client_ts_iso: new Date().toISOString() }))) {
+        missedPings += 1;
       }
     }, pingIntervalMs);
 
     stopTimer = setTimeout(() => {
       completedNormally = true;
       cleanupTimers();
-      writeLine('ws_hold_target_reached', {
-        elapsed_ms: Date.now() - startedAtMs,
-        pings_sent: seq,
-      });
-      ws.close(1000, 'hold_complete');
+      writeLine('ws_hold_target_reached', { elapsed_ms: Date.now() - startedAtMs, pings_sent: seq });
+      rolling.stop('hold_complete');
     }, holdDurationMs);
-  });
+  };
 
-  ws.on('message', (data) => {
-    const text = typeof data === 'string' ? data : data.toString('utf8');
-    writeLine('ws_message', {
-      elapsed_ms: Date.now() - startedAtMs,
-      message: text,
-    });
+  const rolling = new RollingSocket({
+    url: wsUrl!,
+    headers: { 'X-Internal-Secret': internalSecret! },
+    rolloverMs: Math.max(1, rolloverSec) * 1000,
+    isReady: (m) => m.type === 'connected',
+    onSocketOpen: (_ws, info) => {
+      writeLine('ws_open', {
+        socket_index: info.index,
+        reason: info.reason,
+        elapsed_ms: Date.now() - startedAtMs,
+        hold_minutes: holdMinutes,
+        ping_interval_sec: pingIntervalSec,
+      });
+    },
+    onReady: () => startTimers(),
+    onMessage: (m, from) => {
+      if (m.type === 'echo') echoesReceived += 1;
+      writeLine('ws_message', { elapsed_ms: Date.now() - startedAtMs, socket_index: from, message: JSON.stringify(m) });
+    },
+    onLog: (event, data) => writeLine(`ws_${event}`, { elapsed_ms: Date.now() - startedAtMs, ...data }),
+    onFinalClose: ({ code, reason }) => finish(code, reason),
   });
-
-  ws.on('close', (code, reasonBuf) => {
-    cleanupTimers();
-    const elapsedMs = Date.now() - startedAtMs;
-    const reason = reasonBuf.toString('utf8');
-    writeLine('ws_closed', {
-      elapsed_ms: elapsedMs,
-      close_code: code,
-      close_reason: reason,
-      completed_normally: completedNormally,
-      pings_sent: seq,
-    });
-    process.exit(completedNormally ? 0 : 1);
-  });
-
-  ws.on('error', (err) => {
-    writeLine('ws_error', {
-      elapsed_ms: Date.now() - startedAtMs,
-      error_name: err.name,
-      error_message: err.message,
-    });
-  });
+  rolling.start();
 }
 
 main();
