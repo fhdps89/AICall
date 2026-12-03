@@ -51,7 +51,7 @@ describe('AIS app markers and SDK major', () => {
 
   it('locks @google/genai at exactly 2.24.0 (the version the v2.10.0 tree resolved)', () => {
     const lock = readJson('package-lock.json') as { packages: Record<string, { version: string }> };
-    expect(lock.packages['node_modules/@google/genai'].version).toBe('2.24.0');
+    expect(lock.packages['node_modules/@google/genai']?.version).toBe('2.24.0');
     const installed = readJson('node_modules/@google/genai/package.json') as { version: string };
     expect(installed.version).toBe('2.24.0');
   });
