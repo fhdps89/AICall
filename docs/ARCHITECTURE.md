@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S3-2 반영)
+# 원콜 V2 아키텍처 (S3-3 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -199,3 +199,29 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **실수 API**(`server/api/mistakes.ts` → `modules/review/mistakeApi.ts`): API-16 `GET /api/mistakes?status=`, API-17 `PATCH /api/mistakes/:id`(`natural_phrase`·`reason_ko`만, 쓰기 1), API-18 `POST /api/mistakes/:id/dismiss`(쓰기 1, 다시 제외 409), API-19 `GET /api/mistakes/export`(`onecall.mistakes.v1`), API-20 `GET /api/asked-phrases`. 경로는 세션 uid 아래라 남의 것은 404. GET은 쓰기 0.
 - **클라이언트**: `/mistakes`(`Mistakes.tsx`: 상태별 보기·고치기·제외·내보내기), `/asked-phrases`(`AskedPhrases.tsx`), `/calls/:id`(`CallDetail.tsx`: 정상 통화 여부·받아쓰기·녹음 재생). `api()`가 `PATCH`를 보낸다.
 - **시험**: `tests/server/review/{commit,graduation,parrot,askedPhrases,identity}.test.ts`, `tests/server/api/mistakes.test.ts`, 에뮬레이터 `tests/emu/reviewCommit.emu.test.ts`(`npm run test:emu`, 동시 커밋 5회 → 전환·진도·실수 1회). 시험 전사는 합성 문장만 쓰고 골든셋 원문은 쓰지 않는다.
+
+## 13. 지표: 원천 문서 기반 계산 (S3-3)
+
+- **산출 위치**: 지표는 `server/modules/metrics/`에서만 계산한다. 읽기 전용이고 소유 필드가 없다(§2의 `metrics`). 지표용 이벤트 컬렉션이나 집계 문서는 만들지 않고, 요청마다 원천 문서를 읽어 계산한 뒤 버린다.
+  - `period.ts`: `?from=&to=`(KST 날짜, 기본 `to`=오늘, `from`=`to`-6일, 최대 92일) 해석과 날짜 계산.
+  - `sources.ts`: 원천 문서 읽기. `accounts`(kind == 'real') → 계정마다 `accounts/{uid}/calls`(`started_at` ≥ 읽기 시작)·`accounts/{uid}/mistakes` → `lecture_jobs`·`usage_daily`(`date` ≥ from). 모두 컬렉션 하나 + 필드 하나 조건이고 컬렉션 그룹 질의는 없다. test 계정은 계정 단계에서 빠지고, 통화 문서의 `account_kind`와 `usage_daily.account_kind`도 `real`인지 다시 본다.
+  - `compute.ts`: 순수 함수로 행 10개를 만든다. 분모가 0이면 `value: null`.
+  - `metrics.ts`: `getMetrics`(읽기 → 계산)와 관리자 판정 `isMetricsAdmin`.
+- **API**: API-21 `GET /api/metrics?from=&to=` → `MetricsResponse`(`server/api/metrics.ts`). 세션 뒤에 마운트하고, 세션 이메일이 `ONCALL_V2_METRICS_ADMIN_EMAILS`(쉼표 구분, 소문자 비교)에 없으면 원천을 읽기 전에 403(`NOT_INVITED`: §3.3 닫힌 코드에 「권한 없음」 전용 코드가 없어 허용 명단 밖을 뜻하는 코드를 쓴다). 이 환경변수는 선택이고 기동 fail-closed 목록에 없다(없으면 전원 403). GET이라 `MeteredDb`가 쓰기를 막는다(쓰기 0).
+- **날짜 규칙**: 통화는 `started_at`의 KST 날짜에 귀속한다(자정을 넘긴 통화도 시작한 날, `usage_daily`와 같은 규칙). 가입일은 `Account.created_at`의 KST 날짜.
+
+| 행(`metric`) | 분자 / 분모 |
+| :--- | :--- |
+| `correction_rate_stage1` | 서버가 졸업시킨 수 / 기간 안 정상 통화의 `retrieval_results` 중 `not_elicited`가 아니고 그 사용자의 실수 문서로 확인되는 항목(물어본 표현·모르는 id 제외, 통화당 실수 하나 한 번). 분자는 `Mistake.recent_events`의 `retrieval_stage1_pass`(그 `call_id`, `to=graduated`)만 센다. LLM 원시 `outcome='self_correct'`는 앵무새·stage≠1·증거 없음으로 서버가 막아도 `retrieval_results`에 남으므로 분자로 쓰지 않는다(S3-2 커밋 경로는 바꾸지 않았다) |
+| `same_mistake_recurrence_rate` | `to`까지 지난 7일 동안 `due_call`·`graduated`였던 실수 중 그 창 안 정상 통화에서 그 상태로 재발(`review_repeat`)한 수 / 그 실수 수. 창 동안의 상태는 `recent_events`(최근 20건)로 되짚는다 |
+| `d1_retention`·`d7_retention` | 가입일이 기간 안인 real 계정 중 가입 다음 날(D1) / 다음 날부터 7일 안(D7)에 통화를 건 수 / 관찰 창이 시작된(가입 다음 날 ≤ 오늘) 코호트 수. 가입 당일 통화는 재방문이 아니다. 「통화를 건」은 `created`·`connecting`·`failed`가 아닌 통화 |
+| `access_rate` | `last_seen_date == to`인 활성 real 계정 / 가입일 ≤ `to`인 활성 real 계정. `last_seen_date`는 마지막 접속일 하나라 `to`가 오늘일 때 정확하다 |
+| `avg_call_sec_qualified`·`avg_call_sec_unqualified` | 복기가 끝난 통화(`qualified`가 정해짐)의 `duration_sec` 합 / 통화 수를 정상·비정상으로 나눠 |
+| `daily_cost_per_user_usd` | 통화 원가(`cost_usd`, 복기 전이면 `live_cost_usd`; Live+STT+복기) + 강의(`LectureJob.cost_usd`) + 코치(`UsageDaily.coach_cost_usd`) / 활성 real 계정의 기간 안 사용자·일 수(가입 당일 포함) |
+| `weekly_calls_per_active_user` | `to`까지 지난 7일 정상 통화 수 / 그 7일에 통화를 건 real 사용자 수 |
+| `cost_per_qualified_minute_usd` | 기간 통화 원가 + 강의 원가 / 기간 정상 통화 분 |
+
+- 정상 통화 = `qualified=true`(3분 이상 + 정상 종료). 비정상·3분 미만 통화는 교정률·재발률의 분자·분모에서 빠진다. 열람률은 S5-1이라 없다.
+- **알려진 한계**: 교정률 분모는 LLM이 「유도했다」고 낸 항목이라, `live_fallback` 전사나 VERBATIM 증거가 없어 서버가 판정하지 않은 시도도 분모에 남는다(보수적으로 낮게 나온다). 실수 이력은 최근 20건만 남으므로 오래된 실수의 창 시작 상태는 이력이 잘린 만큼 부정확할 수 있다. 읽기 수는 real 계정 수에 비례한다(계정마다 통화·실수 질의 2회).
+- **클라이언트**: `/metrics`(`Metrics.tsx`): 기간 선택, 행별 값·분자/분모, 분모 0은 「—」.
+- **시험**: `tests/server/metrics/metrics.test.ts`(고정 데이터 기대값, test 계정 0건 반영, 서버가 앵무새로 막은 self_correct는 분자 0, 쓰기 0·직계 컬렉션 질의만, 미설정·미일치 403, 자정 걸친 통화·가입 당일 통화·분모 0).

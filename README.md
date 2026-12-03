@@ -152,3 +152,10 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 새 화면: `/mistakes`(실수 목록·고치기·제외·내보내기), `/asked-phrases`(물어본 표현), `/calls/:id`(통화 상세·녹음).
 - `npm test`는 모의 LLM만 씁니다. Firestore 에뮬레이터 동시성 시험은 `npm run test:emu`(Java 11+ 필요, `firebase-tools@15`를 `npx`로 받습니다, 프로젝트 `demo-onecall-emu`).
 
+## S3-3 지표
+
+`GET /api/metrics?from=&to=`(KST 날짜, 기본은 오늘까지 7일)가 원천 문서만 읽어 지표 10행을 돌려줍니다. 화면은 `/metrics`입니다. 산식은 `docs/ARCHITECTURE.md` §13에 있습니다.
+
+- 선택: `ONCALL_V2_METRICS_ADMIN_EMAILS` — 지표를 볼 수 있는 Google 계정 이메일(쉼표 구분). 없거나 목록에 없는 이메일이면 `403`입니다. 기동 검사에는 들어가지 않습니다.
+- real 계정 기록만 셉니다. test 계정 통화·실수·비용은 반영되지 않습니다. 분모가 0인 지표는 `value: null`(화면은 「—」)입니다.
+- 아침 강의 열람률은 S5-1에서 더합니다.
