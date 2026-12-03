@@ -48,13 +48,9 @@ describe('consent text (§1.6)', () => {
     expect(RECORDING_CONSENT_TEXT).toContain('동의를 철회하거나 계정 삭제를 요청'); // 철회·삭제 방법
   });
 
-  it('keeps the unconfirmed CONSENT_VERSION visibly pending until 찬식님 confirms it', () => {
-    expect(CONSENT_VERSION.length).toBeGreaterThan(0);
-    if (CONSENT_VERSION_CONFIRMED) {
-      expect(CONSENT_VERSION).not.toMatch(/^PENDING/);
-    } else {
-      expect(CONSENT_VERSION).toMatch(/^PENDING-CONFIRMATION-/);
-    }
+  it('uses the recorded consent version 2026-12-02', () => {
+    expect(CONSENT_VERSION).toBe('2026-12-02');
+    expect(CONSENT_VERSION_CONFIRMED).toBe(true);
   });
 });
 

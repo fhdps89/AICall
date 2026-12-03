@@ -110,5 +110,5 @@ npm start
    curl -X POST http://localhost:8081/internal/test-accounts -H "X-Internal-Secret: $ONCALL_V2_INTERNAL_SECRET" -H "Content-Type: application/json" -d '{"email":"테스트용 구글 계정"}'
    ```
    비밀이 틀리면(본문이 깨진 JSON이어도) `404`다. test 계정에는 전용 테스트 구글 계정만 쓴다. 초대 명단에 있는 이메일로는 만들 수 없고(`409`), 반대로 test 계정이 있는 이메일은 초대할 수 없다(`409`). 초대받지 않은 계정은 가입(`POST /api/account`)에서 `403 NOT_INVITED`가 된다.
-5. 아직 확정·실행되지 않은 것: `aicall-v2` Authentication의 Google 로그인 사용 설정과 초대할 이메일 등록(찬식님·EL 조치), `CONSENT_VERSION` 값 확정(현재 `PENDING-CONFIRMATION-consent-v1` 자리 표시 값, `shared/consent.ts`, `server/config/consent.ts`가 다시 내보냄).
+5. 아직 확정·실행되지 않은 것: `aicall-v2` Authentication의 Google 로그인 사용 설정과 초대할 이메일 등록(찬식님·EL 조치), `CONSENT_VERSION`은 `2026-12-02`(`shared/consent.ts`, `server/config/consent.ts`가 다시 내보냄).
 

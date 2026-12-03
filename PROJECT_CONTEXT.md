@@ -40,12 +40,12 @@
 - 하루 상한: 통화 10분, 강의 생성 2회, TTS 성공분 1,200초 + 실패 합성 600초 분리 집계, real 전체 일 원가 $25 초과 시 경보만 발송.
 - 강의: 04:00 생성, 07:00 웹 푸시(미발송 07:15 텔레그램 경보, 지연 분 12:00까지 발송).
 - 코치: 제안 → 사용자 승인 → 서버 적용. 활성 목록당 `add_topic` 최대 3개.
-- 찬식님 확인 대기 항목은 설계서 v1.8 쪽으로 진행(2026-12-03 EL 선택, 찬식님 지시): §3.6 #21 SHA-256 필수·대체 검증 없음(S0-2 적용), 고아 파일 경보 기록, upload_failed 없음, #1 #2 #14 #25 설계서 쪽. **동의 문구 판 `CONSENT_VERSION`**은 아래 「막힌 것」 참고.
+- 찬식님 확인 대기 항목은 설계서 v1.8 쪽으로 진행(2026-12-03 EL 선택, 찬식님 지시): §3.6 #21 SHA-256 필수·대체 검증 없음(S0-2 적용), 고아 파일 경보 기록, upload_failed 없음, #1 #2 #14 #25 설계서 쪽, CONSENT_VERSION='2026-12-02'.
 - 앵무새 차단: 직전 AI 3턴 + `system_nudge` 전체 대상 Containment `>= 0.8` 차단(`server/domain/parrot.ts`, S3-2 재사용).
 - 인증: uid는 세션에서만, 상태를 바꾸는 요청은 CSRF 헤더 필수, `kind=test`는 `real` 상한 11에 안 들어간다(ADR-005).
 
 ## 막힌 것·확인 대기
-- **`CONSENT_VERSION` 값 미확정**: 업무지시서 S1-3은 값을 `[제안]`(찬식님 확인 대기)으로만 쓰고 구체 값을 주지 않았다. 코드(`server/config/consent.ts`)는 확정처럼 보이지 않게 `PENDING-CONFIRMATION-consent-v1`과 `CONSENT_VERSION_CONFIRMED=false`를 둔다. 이전 판의 이 파일에는 「EL 선택, 찬식님 지시」로 `CONSENT_VERSION='2026-12-02'`가 적혀 있었으나, 업무지시서(정본)는 여전히 「찬식님 확인 대기」라서 이 PR은 정본을 따랐다. 그 값으로 확정하려면 `consent.ts` 두 줄만 바꾼다. 운영 반영 전에 EL이 값을 정해 달라. 동의 문구 원문은 승인본(2026-12-02 22:47 KST)과 같다(테스트가 업무지시서 §1.6과 대조).
+- **`CONSENT_VERSION`**: `2026-12-02`. 2026-12-02 23:54 KST 찬식님 「계속 진행」 뒤 2026-12-03 01:11 KST에 정한 값이다. S1-3 초안이 자리 표시 값 `PENDING-CONFIRMATION-consent-v1`로 바꿨던 것을 이 값으로 되돌렸다. 동의 문구 원문은 승인본(2026-12-02 22:47 KST)과 같다.
 - **찬식님·EL 조치(이 PR에서 하지 않음)**: Firebase `aicall-v2` Authentication에서 Google 로그인 사용 설정, 초대할 이메일을 내부 API(`/internal/beta-invites`)로 등록, 테스트용 Google 계정 이메일 지정(업무지시서 §3.6 #18), `ONCALL_V2_ALLOWED_ORIGINS` 값 정하기(기본 `https://aicall.ai.studio`), 클라이언트 `VITE_FIREBASE_*` 4개 값 주입, 실제 화면의 동의 문구가 승인본과 같은지 확인.
 - AIS 앱 서버 진입점: 루트 `server.ts` + `npm start`(`tsx server.ts`)를 넣었다. 게시 컨테이너에서 실제로 이 스크립트를 쓰는지는 S0-1 실측으로 확인한다.
 - 드라이브 `sha256Checksum` 제공 여부·`about.get` 권한·OAuth 동의 화면 게시 상태 `[미확인]` (S0-2 실측 필요).

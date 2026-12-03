@@ -32,5 +32,5 @@
 ## 2026-12-03 KST (S1-3)
 - 2026-12-03 S1-3: 초대 Google 로그인·세션 쿠키(14일 `HttpOnly·Secure·SameSite=Lax`)·CSRF 이중 제출·Origin 허용 목록, 가입(계정+Progress 2+Plan 2, 쓰기 5건)·초대 명단·`real` 상한 11·녹음 동의·철회·목록 전환, `GET /api/home`·`POST /api/home/seen`, 내부 API(`/internal/test-accounts`·`/internal/beta-invites`), 클라이언트 4화면, `ADR-005`를 추가했다(Draft PR). 인증은 어댑터(`AuthAdapter`)로 분리해 테스트는 모의 인증만 쓴다.
 - 2026-12-03 S1-3(리뷰 반영): CSRF 강화(모든 쓰기 `/api` 요청에 Origin 허용 목록, `Origin` 없음·`null` 거부, 쿠키 이름 `__Host-onecall_session`·`__Host-csrf_token`, 중복 CSRF 쿠키 거부), `/internal`은 비밀 검사 뒤에 JSON 파싱, `POST /api/home/seen` 트랜잭션화(`InMemoryDb`에 낙관적 트랜잭션 재시도 추가), test 계정↔초대 상호 409, 요청 로그 `path`를 `baseUrl`+라우트 템플릿으로, `POST /api/session`의 `auth_time` 5분 검사, 클라이언트(`t_home_ready_ms` 측정 기준, 온보딩 동의 재시도, Firebase SDK 지연 로딩), 동의·쿠키 이름 상수를 `shared/`로 이동. ADR-005의 동시 가입 상한 보호는 `[미확인]`.
-- 2026-12-03 S1-3: `CONSENT_VERSION` 값은 업무지시서에 없어 자리 표시 값 `PENDING-CONFIRMATION-consent-v1`(`CONSENT_VERSION_CONFIRMED=false`)로 두었다(찬식님 확인 대기). `aicall-v2` Google 로그인 사용 설정과 초대 이메일 등록은 하지 않았다. 게시 진입점·루트 `index.html`·`start`/`dev`는 그대로다.
+- 2026-12-03 S1-3: `CONSENT_VERSION`은 이미 정한 값 `2026-12-02`를 쓴다. 초안의 자리 표시 값 `PENDING-CONFIRMATION-consent-v1`은 되돌렸다. `aicall-v2` Google 로그인 사용 설정과 초대 이메일 등록은 하지 않았다. 게시 진입점·루트 `index.html`·`start`/`dev`는 그대로다.
 
