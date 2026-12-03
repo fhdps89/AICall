@@ -80,3 +80,14 @@ S1-1부터 매 PR이 통과해야 한다. 각 가드는 합성 위반 문자열�
 7. `.gitignore`에 `.env*`, `spikes/golden/`, `*.mp3`, `*.pcm`이 있고, `git ls-files`에 `spikes/golden/` 경로 0건.
 
 **가드 6의 검사 범위**: `server/`, `client/`, `shared/`(있으면), `spikes/`, `prompts/`, `.github/`의 모든 파일과 저장소 루트 바로 아래의 모든 파일(`index.html`, `metadata.json`, `eslint.config.js`, `tsconfig*.json`, `package.json`, `firestore.rules`, `server.ts`, vite 설정 등)을 본다. 명시적 예외는 `tests/`, `docs/`, 모든 `*.md`, `spikes/golden/`(골든 음성 자료), `package-lock.json`(생성 파일)이다. 같은 목록이 테스트 파일 머리 주석에도 있다. 설계 문서는 이 단어를 금지 문구로 적고 있고, 테스트는 가드가 위반을 잡는지 증명하려고 금지어를 합성해서 써야 하기 때문이다. 정본의 「전체 저장소 0건」을 코드·설정·프롬프트·워크플로 전부로 해석한 것이다.
+
+## 6. S1-2 데이터 계층
+
+- **타입·스키마**: `shared/types/`가 §3.1·§3.4 타입, `server/lib/schema/`가 엔티티별 Zod `strict()` 검증이다. 쓰기는 `createValidated`·`setValidated`·`updateValidated`(트랜잭션용 `tx*`)만 쓰고, 검증 실패는 쓰기 0건으로 `SchemaValidationError`를 던진다.
+- **소유**: `OwnedPatch<T, K>`가 타입 수준, `assertOwnedKeys`가 실행 시점에 남의 필드 쓰기를 막는다. 소유표는 업무지시서 §2.4가 정본이다.
+- **계측**: `RequestMeter` + `MeteredDb`가 요청별 `fs_reads`·`fs_writes`를 세고, `GET`/`HEAD`에서 쓰기를 시도하면 내부 DB에 닿기 전에 `WriteOnGetError`로 실패한다. `meterMiddleware`는 응답 뒤 로그 한 줄을 남기고, `createApp({ version, requestMeter })`로 붙일 때만 동작한다(없으면 `/api/health` 그대로).
+- **키**: `usage_daily/${uid}_${date}`, `ops_alerts/${date}_${code}`(test는 `${date}_TEST_${code}`, 생성 전용), `push_subs/sha256(endpoint)`, `lecture_jobs/${uid}_${date}`, `lectures/${date}`(날짜는 하이픈 그대로). ULID는 `newUlid(clock)`.
+- **인덱스**: `firestore.indexes.json`에 `mistakes(status, origin, created_at)`, `calls(status, started_at)`. 컬렉션 그룹 질의는 쓰지 않는다.
+- **규칙**: `firestore.rules`는 전면 거부 그대로(클라이언트 직접 읽기·쓰기 없음). `npm run test:rules`가 에뮬레이터로 검증한다.
+- **과 데이터**: `curricula/{us_travel,opic}.json`(`index` 0부터). 원본에 제목만 있어 `goal_en`은 빈 문자열, `key_phrases_en`은 빈 배열이며 내용을 지어내지 않았다. `incompleteLessonIndexes()`가 미완성 과를 알려 준다. `opic.json`은 초안, 찬식님 확인 전이다.
+- **상태 머신**: `server/domain/stateMachines.ts`의 SM-1/2/3 전이표와 `assertTransition()`(`409 INVALID_TRANSITION`). 조건이 있는 전이는 호출 쪽이 문맥을 넘겨야 한다.
