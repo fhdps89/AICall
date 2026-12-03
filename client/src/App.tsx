@@ -4,11 +4,12 @@ import { AskedPhrases } from './pages/AskedPhrases';
 import { CallDetail } from './pages/CallDetail';
 import { Home } from './pages/Home';
 import { Login } from './pages/Login';
+import { Metrics } from './pages/Metrics';
 import { Mistakes } from './pages/Mistakes';
 import { Onboarding } from './pages/Onboarding';
 import { Settings } from './pages/Settings';
 
-// 클라이언트 경로(§3.3): /, /onboarding, /settings, /call(S2-2), /login(로그인 화면), /mistakes·/asked-phrases·/calls/:id(S3-2). /lecture/:date, /coach는 이후 단계.
+// 클라이언트 경로(§3.3): /, /onboarding, /settings, /call(S2-2), /login(로그인 화면), /mistakes·/asked-phrases·/calls/:id(S3-2), /metrics(S3-3, 관리자). /lecture/:date, /coach는 이후 단계.
 export function App() {
   const path = usePath();
   const callMatch = /^\/calls\/([0-9A-HJKMNP-TV-Z]{26})$/.exec(path);
@@ -30,6 +31,8 @@ export function App() {
       return <Mistakes />;
     case '/asked-phrases':
       return <AskedPhrases />;
+    case '/metrics':
+      return <Metrics />;
     default:
       return (
         <main>

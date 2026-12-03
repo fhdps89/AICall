@@ -8,7 +8,7 @@ import { GeminiStt } from '../adapters/stt/geminiTranscribe.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { AppDeps } from '../api/deps.js';
 import { parseAllowedOrigins } from '../config/session.js';
-import type { EnvMap } from '../config/env.js';
+import { parseMetricsAdminEmails, type EnvMap } from '../config/env.js';
 import type { LogOptions } from '../logger.js';
 import { AudioBufferStore } from '../modules/call/audioBuffer.js';
 import { DriveAuthGuard } from '../modules/media/authGuard.js';
@@ -60,6 +60,8 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     clock,
     internalSecret,
     allowedOrigins: parseAllowedOrigins(env),
+    // 지표 열람 허용 이메일(S3-3, 선택). 없으면 빈 목록이고 GET /api/metrics는 403이다.
+    metricsAdminEmails: parseMetricsAdminEmails(env),
     // 드라이브 어댑터를 만들 때는 네트워크를 쓰지 않는다(첫 호출 때 토큰을 받는다). 비밀 3개의 존재는 새 서버 기동(server/index.ts)이 검사한다.
     drive: drive ?? createGoogleDriveStore(env, clock),
     driveGuard: new DriveAuthGuard(),

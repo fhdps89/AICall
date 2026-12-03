@@ -42,6 +42,15 @@ export const REQUIRED_SECRETS_VAPID = [
 
 export const OPTIONAL_SECRETS_ADMIN = ['ONCALL_V2_METRICS_ADMIN_EMAILS'] as const;
 
+/**
+ * `ONCALL_V2_METRICS_ADMIN_EMAILS`(선택, 쉼표 구분)를 소문자 이메일 목록으로 푼다(S3-3, API-21).
+ * 기동 fail-closed 목록에 넣지 않는다: 없거나 비었으면 빈 목록이고, 그러면 `GET /api/metrics`는 전원 403이다.
+ */
+export function parseMetricsAdminEmails(env: EnvMap): string[] {
+  const raw = env.ONCALL_V2_METRICS_ADMIN_EMAILS ?? '';
+  return [...new Set(raw.split(',').map((item) => item.trim().toLowerCase()).filter((item) => item.length > 0))];
+}
+
 // [미확인] S0-1에서 서비스 계정 키 발급이 막힐 때만 대체안으로 확정
 export const ALTERNATIVE_SECRET_SERVER_UID = 'SERVER_UID'; // TODO(S0-1): confirm
 

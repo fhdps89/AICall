@@ -117,6 +117,8 @@ export interface TestEnvOptions {
   mediaRunBudgetMs?: number;
   /** 종료 처리 조절값(인코더 선택·마감 대기·동기 예산). */
   endTuning?: NonNullable<AppDeps['endTuning']>;
+  /** `GET /api/metrics` 열람 허용 이메일(S3-3). 없으면 미설정(전원 403). */
+  metricsAdminEmails?: readonly string[];
 }
 
 export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
@@ -153,6 +155,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     stt,
     reviewLlm: llm,
     ...(options.endTuning ? { endTuning: options.endTuning } : {}),
+    ...(options.metricsAdminEmails ? { metricsAdminEmails: options.metricsAdminEmails } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
     call: {
       llm,

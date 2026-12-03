@@ -19,6 +19,11 @@ export interface AppDeps {
   internalSecret: string;
   /** POST /api/session의 Origin 허용 목록(소문자 비교 없이 정확히 일치). */
   allowedOrigins: readonly string[];
+  /**
+   * `GET /api/metrics` 열람 허용 이메일(소문자, `ONCALL_V2_METRICS_ADMIN_EMAILS`, S3-3). 선택값이라 기동을 막지 않는다.
+   * 없거나 비었으면 전원 403.
+   */
+  metricsAdminEmails?: readonly string[];
   /** 드라이브 어댑터(S1-4). 운영은 Google Drive, 테스트는 모의. 업로드·삭제·재생 프록시는 이 객체만 거친다. */
   drive: DriveStore;
   /** 드라이브 인증 거부 상태. 켜지면 업로드·재생 프록시가 `DRIVE_AUTH_FAILED`로 막히고 `media/run`의 쿼터 확인 성공 때 풀린다. */

@@ -62,3 +62,8 @@
 ## 2026-12-04 KST (S3-2)
 - 2026-12-04 S3-2: 복기 판정·졸업 검증·원자 커밋. `modules/review/{reviewLlm,identity,graduation,askedPhrases,commit,mistakeApi,paths}.ts`, `modules/plan/read.ts`(Plan 읽기 전용 함수), `GeminiLlm.generateJson`, `MockLlm` 대본형 `generateJson`. 복기 LLM 결과는 `review_llm.json`에 캐시, `review_cost_usd`는 복기 LLM 원가만(`cost_usd`=Live+STT+복기). `prompts/review.md`는 초안 프롬프트로 구현했고 골든셋 10건 육안 승인은 V2 실통화 뒤로 미뤘다.
 - 2026-12-04 S3-2: 실수 API(API-16~20, `server/api/mistakes.ts`)와 화면 `/mistakes`·`/asked-phrases`·`/calls/:id`, `ADR-003`. 에뮬레이터 동시성 시험 `npm run test:emu`(`vitest.emu.config.ts`, `tests/emu/`)를 새로 만들었다.
+
+## 2026-12-04 KST (S3-3)
+- 2026-12-04 S3-3: 원천 문서 기반 지표 API-21 `GET /api/metrics?from=&to=`(`server/api/metrics.ts`)와 계산 모듈 `server/modules/metrics/{period,sources,compute,metrics}.ts`(읽기 전용, 소유 필드 없음), 화면 `/metrics`(`client/src/pages/Metrics.tsx`), 시험 `tests/server/metrics/metrics.test.ts`. 행 10개(1차 교정률, 같은 실수 재발률, D1·D7, 접속률, 평균 통화 시간 정상·비정상, 1인 일 평균 비용, 주간 통화 수, 분당 원가). real 계정만, KST 날짜, 통화는 시작한 날 귀속, 분모 0이면 `null`. 열람률은 S5-1.
+- 2026-12-04 S3-3: 1차 교정률 분자는 서버 졸업(`Mistake.recent_events`의 `retrieval_stage1_pass`, 그 통화 `call_id`)만 센다. LLM 원시 `retrieval_results.outcome='self_correct'`는 앵무새 차단·stage≠1·증거 없음으로 서버가 막아도 남기 때문이다. S3-2 커밋 경로는 바꾸지 않았고, 「LLM은 self_correct인데 서버가 앵무새로 막은 통화는 분자 0」을 시험으로 남겼다.
+- 2026-12-04 S3-3: 선택 환경변수 `ONCALL_V2_METRICS_ADMIN_EMAILS`를 `parseMetricsAdminEmails`(`server/config/env.ts`)로 읽어 `AppDeps.metricsAdminEmails`에 넣는다. 없거나 이메일이 다르면 403(`NOT_INVITED`). 기동 fail-closed 목록에는 넣지 않았다. 시험 하네스 `createTestEnv`에 `metricsAdminEmails` 선택값을 더했다. `PROJECT_CONTEXT.md`의 S3-2 상태를 PR #106 머지(`a1ed873`)로 고쳤다.
