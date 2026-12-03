@@ -15,7 +15,7 @@
 3. 새 AI Studio 앱 생성(V2 저장소 `fhdps89/AICall-V2`에만 연결) 및 AIS Secrets에 아래 비밀 입력:
    - `FIREBASE_SERVICE_ACCOUNT_JSON` (발급 막힐 경우 대체안 `SERVER_UID` 확인)
    - `ONCALL_V2_INTERNAL_SECRET` (32바이트 이상 무작위 문자열)
-   - `ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY` (V2 전용 키, 현행 앱 키 사용 금지. 실제 주입 비밀 이름 확인 대상)
+   - `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`, 그다음 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY` (V2 전용 키, 현행 앱 키 사용 금지. 운영자는 우선 이름을 쓴다)
 4. AIS 앱 서버 진입점 규칙(`npm start` vs `dist/` 등) 확인(`[미확인]`).
 
 > **서버 타이머·시각 허용 예외**:

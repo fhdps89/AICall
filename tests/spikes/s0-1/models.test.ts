@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES,
   GEMINI_API_KEY_FALLBACK_ENV_NAME,
   GEMINI_API_KEY_PREFERRED_ENV_NAME,
   resolveGeminiApiKey,
@@ -7,6 +8,7 @@ import {
 
 const PREFERRED = 'FAKE_ONCALL_V2_GEMINI_API_KEY_MODELS_TEST';
 const FALLBACK = 'FAKE_GEMINI_API_KEY_MODELS_TEST';
+const AIS_API_KEY = 'FAKE_AIS_API_KEY_MODELS_TEST';
 
 describe('resolveGeminiApiKey', () => {
   it('prefers ONCALL_V2_GEMINI_API_KEY when both names are set', () => {
@@ -14,6 +16,8 @@ describe('resolveGeminiApiKey', () => {
       resolveGeminiApiKey({
         [GEMINI_API_KEY_PREFERRED_ENV_NAME]: PREFERRED,
         [GEMINI_API_KEY_FALLBACK_ENV_NAME]: FALLBACK,
+        API_KEY: AIS_API_KEY,
+        GOOGLE_API_KEY: 'FAKE_GOOGLE_API_KEY_MODELS_TEST',
       }),
     ).toEqual({ envName: GEMINI_API_KEY_PREFERRED_ENV_NAME, apiKey: PREFERRED });
   });
@@ -35,5 +39,34 @@ describe('resolveGeminiApiKey', () => {
         [GEMINI_API_KEY_FALLBACK_ENV_NAME]: '\t',
       }),
     ).toBeNull();
+  });
+
+  it('falls back to AIS convention names after the preferred and GEMINI_API_KEY names', () => {
+    expect(
+      resolveGeminiApiKey({
+        [GEMINI_API_KEY_FALLBACK_ENV_NAME]: '  ',
+        API_KEY: ` ${AIS_API_KEY} `,
+        GOOGLE_API_KEY: 'FAKE_GOOGLE_API_KEY_MODELS_TEST',
+      }),
+    ).toEqual({ envName: 'API_KEY', apiKey: AIS_API_KEY });
+    expect(
+      resolveGeminiApiKey({
+        GOOGLE_API_KEY: 'FAKE_GOOGLE_API_KEY_MODELS_TEST',
+        GOOGLE_GENAI_API_KEY: 'FAKE_GOOGLE_GENAI_API_KEY_MODELS_TEST',
+      }),
+    ).toEqual({ envName: 'GOOGLE_API_KEY', apiKey: 'FAKE_GOOGLE_API_KEY_MODELS_TEST' });
+    expect(
+      resolveGeminiApiKey({
+        GOOGLE_GENAI_API_KEY: 'FAKE_GOOGLE_GENAI_API_KEY_MODELS_TEST',
+      }),
+    ).toEqual({
+      envName: 'GOOGLE_GENAI_API_KEY',
+      apiKey: 'FAKE_GOOGLE_GENAI_API_KEY_MODELS_TEST',
+    });
+    expect(GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES).toEqual([
+      'API_KEY',
+      'GOOGLE_API_KEY',
+      'GOOGLE_GENAI_API_KEY',
+    ]);
   });
 });

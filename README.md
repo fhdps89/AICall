@@ -36,7 +36,7 @@ npm start
    ```
 2. 필요한 비밀 이름(값은 실행 환경 또는 AIS Secrets에 주입, 저장소 기록 금지):
    - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
-   - 모델·Live 스파이크용: `ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY`(예약 이름은 게시 서버에 안 들어갈 수 있음)
+   - 모델·Live 스파이크용: `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`(예약 이름은 게시 서버에 안 들어갈 수 있음), 그다음 AIS 관례 이름 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY`
    - 클라이언트 SDK 쓰기 확인용(`client-sdk-write.ts`): `FIREBASE_WEB_CONFIG_JSON` (또는 `FIREBASE_WEB_API_KEY`, `FIREBASE_PROJECT_ID`, `FIREBASE_APP_ID`)
    - WS 유지 측정용(`ws-hold-client.ts`): `SPIKE_WS_URL`, `ONCALL_V2_INTERNAL_SECRET`
 3. 스파이크 서버 실행:
@@ -56,7 +56,7 @@ npm start
 ## S0-3 통화·복기 스파이크 실행법
 
 1. 필요한 비밀 이름(값은 실행 환경 또는 AIS Secrets에 주입, 저장소 기록 금지):
-   - V2 Gemini 키: `ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY` (하나라도 설정되면 `/internal/spike/live` WS 중계 및 `/internal/spike/live/report` 활성화, 둘 다 없으면 미등록)
+   - V2 Gemini 키: `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`, 그다음 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY` (하나라도 설정되면 `/internal/spike/live` WS 중계 및 `/internal/spike/live/report` 활성화, 모두 없으면 미등록)
    - 내부 인증 비밀: `ONCALL_V2_INTERNAL_SECRET`
 2. 15분 Live 통화 중계 및 스트리밍 클라이언트:
    - 스파이크 서버(`npm run spike:s0-1`) 기동 후 `spikes/s0-3/stream-client.ts`로 16kHz 16-bit mono PCM을 20ms 프레임으로 전송하고, `GET /internal/spike/live/report`로 `goAway` 재개·`promptTokenCount`·텍스트 턴 주입 결과를 확인합니다.

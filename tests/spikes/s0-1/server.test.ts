@@ -8,6 +8,7 @@ import { FixedClock } from '../../../server/adapters/clock.js';
 import { MockDriveStore } from '../../../server/adapters/mock/mockDriveStore.js';
 import { createSpikeLogger } from '../../../spikes/s0-1/logger.js';
 import {
+  GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES,
   GEMINI_API_KEY_FALLBACK_ENV_NAME,
   GEMINI_API_KEY_PREFERRED_ENV_NAME,
   SPIKE_MODEL_IDS,
@@ -24,7 +25,14 @@ const FAKE_INTERNAL_SECRET = 'FAKE_INTERNAL_SECRET_S0_1_TEST_VALUE_32B';
 const FAKE_SERVICE_ACCOUNT = 'FAKE_SERVICE_ACCOUNT_JSON_S0_1_TEST';
 const FAKE_GEMINI_KEY = 'FAKE_GEMINI_API_KEY_S0_1_TEST';
 const FAKE_PREFERRED_GEMINI_KEY = 'FAKE_ONCALL_V2_GEMINI_API_KEY_TEST';
-const FAKE_SECRETS = [FAKE_INTERNAL_SECRET, FAKE_SERVICE_ACCOUNT, FAKE_GEMINI_KEY, FAKE_PREFERRED_GEMINI_KEY];
+const FAKE_AIS_API_KEY = 'FAKE_AIS_API_KEY_S0_1_TEST';
+const FAKE_SECRETS = [
+  FAKE_INTERNAL_SECRET,
+  FAKE_SERVICE_ACCOUNT,
+  FAKE_GEMINI_KEY,
+  FAKE_PREFERRED_GEMINI_KEY,
+  FAKE_AIS_API_KEY,
+];
 
 const SAMPLE_MOUNTINFO = [
   '22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
@@ -311,7 +319,15 @@ describe('spikes/s0-1/server', () => {
       ONCALL_V2_INTERNAL_SECRET: true,
       [GEMINI_API_KEY_PREFERRED_ENV_NAME]: false,
       [GEMINI_API_KEY_FALLBACK_ENV_NAME]: false,
+      API_KEY: false,
+      GOOGLE_API_KEY: false,
+      GOOGLE_GENAI_API_KEY: false,
     });
+    expect(GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES).toEqual([
+      'API_KEY',
+      'GOOGLE_API_KEY',
+      'GOOGLE_GENAI_API_KEY',
+    ]);
 
     const outputRes = await fetch(`${srv.baseUrl}/internal/spike/encode/output?enc=lamejs`, {
       headers: { 'X-Internal-Secret': FAKE_INTERNAL_SECRET },
@@ -634,6 +650,7 @@ describe('spikes/s0-1/server', () => {
         ONCALL_V2_INTERNAL_SECRET: FAKE_INTERNAL_SECRET,
         [GEMINI_API_KEY_FALLBACK_ENV_NAME]: FAKE_GEMINI_KEY,
         [GEMINI_API_KEY_PREFERRED_ENV_NAME]: FAKE_PREFERRED_GEMINI_KEY,
+        API_KEY: FAKE_AIS_API_KEY,
       },
       probeModels: probeSpy,
     });
@@ -651,6 +668,41 @@ describe('spikes/s0-1/server', () => {
     const json = JSON.parse(text) as { key_present: boolean; key_env_name: string };
     expect(json.key_present).toBe(true);
     expect(json.key_env_name).toBe(GEMINI_API_KEY_PREFERRED_ENV_NAME);
+    expectNoLeakedSecrets([...srv.logLines, ...srv.capturedBodies]);
+  });
+
+  it('falls back to API_KEY when preferred and GEMINI_API_KEY are missing and does not leak the value', async () => {
+    const probeSpy = vi.fn(async (_apiKey: string) => ({
+      results: [
+        { model_id: SPIKE_MODEL_IDS.live, ok: true, latency_ms: 45, error_class: null },
+        { model_id: SPIKE_MODEL_IDS.transcribe, ok: true, latency_ms: 35, error_class: null },
+        { model_id: SPIKE_MODEL_IDS.flash, ok: true, latency_ms: 25, error_class: null },
+        { model_id: SPIKE_MODEL_IDS.ttsFlex, ok: true, latency_ms: 55, error_class: null },
+      ],
+      tts_speech_rate: { chars: 109, duration_sec: 7.2, chars_per_sec: 15.14 },
+    }));
+    const srv = await startTestServer({
+      env: {
+        FIREBASE_SERVICE_ACCOUNT_JSON: FAKE_SERVICE_ACCOUNT,
+        ONCALL_V2_INTERNAL_SECRET: FAKE_INTERNAL_SECRET,
+        API_KEY: FAKE_AIS_API_KEY,
+      },
+      probeModels: probeSpy,
+    });
+    servers.push(srv);
+
+    const res = await fetch(`${srv.baseUrl}/internal/spike/models`, {
+      method: 'POST',
+      headers: { 'X-Internal-Secret': FAKE_INTERNAL_SECRET },
+    });
+    const text = await res.text();
+    srv.capturedBodies.push(text);
+    expect(res.status).toBe(200);
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect(probeSpy).toHaveBeenCalledWith(FAKE_AIS_API_KEY);
+    const json = JSON.parse(text) as { key_present: boolean; key_env_name: string };
+    expect(json.key_present).toBe(true);
+    expect(json.key_env_name).toBe('API_KEY');
     expectNoLeakedSecrets([...srv.logLines, ...srv.capturedBodies]);
   });
 

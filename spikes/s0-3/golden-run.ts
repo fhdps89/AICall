@@ -710,7 +710,8 @@ export async function runGoldenMain(): Promise<void> {
     return;
   }
 
-  const apiKey = resolvedKey.apiKey;
+  // AIS server-side pattern (literals kept for the Republish scanner).
+  const apiKey = resolvedKey.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
   const ai = new GoogleGenAI({ apiKey });
   const goldenDir = path.resolve(process.cwd(), 'spikes/golden');
   const promptPath = path.resolve(process.cwd(), 'prompts/review_draft.md');

@@ -3,9 +3,23 @@ import type { EnvMap } from '../../server/config/env.js';
 // Preferred custom AIS secret first: reserved GEMINI_API_KEY may not reach a published AIS server.
 export const GEMINI_API_KEY_PREFERRED_ENV_NAME = 'ONCALL_V2_GEMINI_API_KEY';
 export const GEMINI_API_KEY_FALLBACK_ENV_NAME = 'GEMINI_API_KEY';
+/**
+ * Extra names AI Studio / Cloud Run inject for the Gemini key, after the preferred
+ * custom name and GEMINI_API_KEY. Official Build docs
+ * (https://aistudio.google.com/docs/aistudio-build-mode): "Your GEMINI_API_KEY is
+ * set up for you" on the server. Classic AIS apps and the last successful v2.10.0
+ * republish (`backup/v2.10.0-pre-v2-20261203` server.ts GEMINI_KEY_NAMES) also
+ * list API_KEY, GOOGLE_API_KEY, and GOOGLE_GENAI_API_KEY.
+ */
+export const GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES = [
+  'API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_API_KEY',
+] as const;
 export const GEMINI_API_KEY_ENV_NAMES = [
   GEMINI_API_KEY_PREFERRED_ENV_NAME,
   GEMINI_API_KEY_FALLBACK_ENV_NAME,
+  ...GEMINI_API_KEY_AIS_CONVENTION_ENV_NAMES,
 ] as const;
 
 /** Fallback secret name. Prefer resolveGeminiApiKey() for lookups. */
@@ -20,6 +34,7 @@ export function resolveGeminiApiKey(env: EnvMap): { envName: string; apiKey: str
   }
   return null;
 }
+
 
 export const SPIKE_MODEL_IDS = {
   live: 'gemini-3.8-live', // TODO(S0-1): confirm
