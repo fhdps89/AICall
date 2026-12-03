@@ -28,6 +28,9 @@ npx tsx spikes/s0-3/stream-client.ts
 - 실행 중 `SPIKE_INJECT_TEXT_AT_SEC`(기본 60초) 경과 시 `{"type":"inject_text","kind":"nudge","text":"..."}`를 1회 전송해 세션 중 텍스트 턴 주입 가능 여부를 확인한다.
 - 서버는 `goAway` 수신 시 현재 턴 완료(`turnComplete`)를 기다린 뒤 `resumeHandle`로 재연결하고 시각·소요 ms·첫 턴 `promptTokenCount` 수신 여부를 메모리에 기록한다.
 
+- 호스팅 계층이 연결당 약 300초에 WS를 끊어도 통화가 이어지도록, 클라이언트는 `SPIKE_ROLLOVER_SEC`(기본 240초)마다 새 소켓을 먼저 붙인 뒤 옛 소켓을 닫고(`rolling-socket.ts`), 1006 등으로 먼저 끊기면 같은 `call_id`로 재연결한다. 서버는 같은 `call_id`의 새 소켓을 기존 Live 세션에 붙인다. 리포트의 `client_socket_reconnects`(클라이언트 소켓 재접속)와 `go_away_count`·`resumes`(Gemini 재개)는 별개 값이다.
+- 로컬 재현: `spikes/s0-3/measure-local-server.ts`(포트 18080)와 `cut-proxy.ts`(`PROXY_PORT=18081 CUT_AFTER_SEC=300`)를 띄우고 클라이언트를 프록시 포트로 연결한다.
+
 ### 2-2. 결과 리포트 조회 (읽기 전용, 쓰기 0)
 ```bash
 curl -sS "https://<HOST>/internal/spike/live/report" \

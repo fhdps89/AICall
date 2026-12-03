@@ -38,7 +38,14 @@ export interface LiveRelayDeps {
   clock: Clock;
   logger: SpikeLogger;
   internalSecret: string;
+  /**
+   * How long a session whose only client socket vanished (e.g. proxy cut, close 1006) waits for
+   * the client to re-attach with the same call_id before the Live session is torn down.
+   */
+  detachGraceMs?: number;
 }
+
+export const DEFAULT_DETACH_GRACE_MS = 30_000;
 
 export interface LiveRelayResumeRecord {
   attempt: number;
@@ -71,6 +78,8 @@ export interface LiveRelayEvent {
     | 'audio_queue_overflow'
     | 'text_injection'
     | 'live_error'
+    | 'client_socket_attached'
+    | 'client_socket_detached'
     | 'session_ended';
   meta?: Record<string, unknown>;
 }
@@ -81,6 +90,8 @@ export interface LiveRelayReport {
   first_turn_prompt_token_count: number | null;
   first_turn_prompt_token_received: boolean;
   go_away_count: number;
+  /** Client<->server socket re-attaches for the same call_id. Distinct from Gemini goAway resumes. */
+  client_socket_reconnects: number;
   ai_audio_chunks: number;
   user_audio_frames: number;
   resumes: LiveRelayResumeRecord[];
@@ -142,6 +153,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     first_turn_prompt_token_count: null,
     first_turn_prompt_token_received: false,
     go_away_count: 0,
+    client_socket_reconnects: 0,
     ai_audio_chunks: 0,
     user_audio_frames: 0,
     resumes: [],
@@ -157,7 +169,23 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
     });
   };
 
-  const handleConnection = (ws: WebSocket): void => {
+  interface RelaySession {
+    callId: () => string;
+    isEnded: () => boolean;
+    attach: (next: WebSocket) => void;
+    onMessage: (from: WebSocket, data: RawData, isBinary: boolean) => void;
+    onSocketClose: (from: WebSocket) => void;
+  }
+
+  const sessions = new Map<string, RelaySession>();
+  const detachGraceMs = deps.detachGraceMs ?? DEFAULT_DETACH_GRACE_MS;
+
+  const createSession = (initialWs: WebSocket): RelaySession => {
+    // `ws` is the socket outbound messages go to. A proxy-forced reconnect swaps it for the new
+    // socket; the Gemini Live session, resume handle and counters below survive the swap.
+    let ws = initialWs;
+    const sockets = new Set<WebSocket>([initialWs]);
+    let detachTimer: ReturnType<typeof setTimeout> | null = null;
     let initialized = false;
     let sessionEnded = false;
     let callId = '';
@@ -418,6 +446,13 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
         return;
       }
       sessionEnded = true;
+      if (detachTimer) {
+        clearTimeout(detachTimer);
+        detachTimer = null;
+      }
+      if (callId) {
+        sessions.delete(callId);
+      }
       state.status = 'ended';
       pendingAudioQueue.length = 0;
       const conn = currentConn;
@@ -434,7 +469,7 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       deps.logger.info('spike_live_ended', { call_id: callId, end_reason: endReason });
     };
 
-    ws.on('message', (data: RawData, isBinary: boolean) => {
+    const onMessage = (from: WebSocket, data: RawData, isBinary: boolean): void => {
       if (sessionEnded) {
         return;
       }
@@ -551,16 +586,99 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       if (msgType === 'end' && initialized) {
         const endReason = typeof parsed.end_reason === 'string' ? parsed.end_reason : 'user_hangup';
         void closeSession(endReason).then(() => {
-          sendWsJson(ws, { type: 'ended', end_reason: endReason });
-          if (ws.readyState === ws.OPEN) {
-            ws.close(1000, endReason);
+          for (const sock of sockets) {
+            sendWsJson(sock, { type: 'ended', end_reason: endReason });
+            if (sock.readyState === sock.OPEN) {
+              sock.close(1000, endReason);
+            }
           }
         });
       }
-    });
+      void from;
+    };
 
-    ws.on('close', () => {
-      void closeSession('ws_closed');
+    const attach = (next: WebSocket): void => {
+      if (sessionEnded) return;
+      if (detachTimer) {
+        clearTimeout(detachTimer);
+        detachTimer = null;
+      }
+      sockets.add(next);
+      ws = next;
+      state.client_socket_reconnects += 1;
+      pushEvent('client_socket_attached', {
+        attach_count: state.client_socket_reconnects,
+        open_sockets: sockets.size,
+      });
+      deps.logger.info('spike_live_client_socket_attached', {
+        call_id: callId,
+        attach_count: state.client_socket_reconnects,
+      });
+      sendWsJson(next, { type: 'ready', reattached: true });
+      // Frames queued while no socket/Live connection was ready are flushed once Live is up.
+      flushPendingAudioQueue();
+    };
+
+    const onSocketClose = (from: WebSocket): void => {
+      sockets.delete(from);
+      if (sessionEnded) return;
+      if (from !== ws) {
+        // Superseded socket (client moved to a newer one). Never ends the session.
+        pushEvent('client_socket_detached', { superseded: true, open_sockets: sockets.size });
+        return;
+      }
+      const fallback = [...sockets].find((s) => s.readyState === s.OPEN);
+      if (fallback) {
+        ws = fallback;
+        pushEvent('client_socket_detached', { superseded: false, open_sockets: sockets.size });
+        return;
+      }
+      pushEvent('client_socket_detached', { superseded: false, open_sockets: 0 });
+      // Unexpected loss (proxy cut, 1006) with no replacement yet: hold the Live session for
+      // detachGraceMs so the client can re-attach with the same call_id.
+      detachTimer = setTimeout(() => {
+        detachTimer = null;
+        void closeSession('ws_closed');
+      }, detachGraceMs);
+      detachTimer.unref?.();
+    };
+
+    return {
+      callId: () => callId,
+      isEnded: () => sessionEnded,
+      attach,
+      onMessage,
+      onSocketClose,
+    };
+  };
+
+  const handleConnection = (socket: WebSocket): void => {
+    let bound: RelaySession | null = null;
+    socket.on('message', (data: RawData, isBinary: boolean) => {
+      if (!bound) {
+        if (isBinary) return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawDataToBuffer(data).toString('utf8')) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (parsed.type !== 'init' || typeof parsed.call_id !== 'string') return;
+        const existing = sessions.get(parsed.call_id);
+        if (existing && !existing.isEnded()) {
+          bound = existing;
+          existing.attach(socket);
+          return;
+        }
+        bound = createSession(socket);
+        sessions.set(parsed.call_id, bound);
+      }
+      bound.onMessage(socket, data, isBinary);
+    });
+    socket.on('close', () => {
+      if (bound) {
+        bound.onSocketClose(socket);
+      }
     });
   };
 

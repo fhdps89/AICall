@@ -1,0 +1,229 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import { FixedClock } from '../../../server/adapters/clock.js';
+import { createSpikeLogger } from '../../../spikes/s0-1/logger.js';
+import {
+  attachLiveRelay,
+  LIVE_RELAY_WS_PATH,
+  type LiveRelayConnectOptions,
+} from '../../../spikes/s0-3/relay.js';
+
+const SECRET = 'FAKE_INTERNAL_SECRET_S0_3_HANDOVER_TEST_32B';
+
+interface Client {
+  ws: WebSocket;
+  msgs: Record<string, unknown>[];
+  next: (type: string) => Promise<Record<string, unknown>>;
+  closed: Promise<number>;
+}
+
+function connect(url: string): Promise<Client> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers: { 'X-Internal-Secret': SECRET } });
+    const msgs: Record<string, unknown>[] = [];
+    ws.on('message', (d) => msgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    const closed = new Promise<number>((res) => ws.on('close', (code) => res(code)));
+    ws.on('error', reject);
+    ws.on('open', () =>
+      resolve({
+        ws,
+        msgs,
+        closed,
+        next: async (type) => {
+          for (let i = 0; i < 2000; i += 1) {
+            const idx = msgs.findIndex((m) => m.type === type);
+            if (idx >= 0) return msgs.splice(idx, 1)[0]!;
+            await new Promise<void>((r) => setTimeout(r, 2));
+          }
+          throw new Error(`timeout waiting for ${type}`);
+        },
+      }),
+    );
+  });
+}
+
+async function waitUntil(pred: () => boolean): Promise<void> {
+  for (let i = 0; i < 2000; i += 1) {
+    if (pred()) return;
+    await new Promise<void>((r) => setTimeout(r, 2));
+  }
+  throw new Error('waitUntil timeout');
+}
+
+function frame(seq: number): Buffer {
+  const b = Buffer.alloc(4 + 640, 0x11);
+  b.writeUInt32BE(seq, 0);
+  return b;
+}
+
+describe('spikes/s0-3/relay client socket handover', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  async function setup(detachGraceMs = 60_000) {
+    const clock = new FixedClock('2026-12-03T06:00:00.000Z');
+    const logger = createSpikeLogger(clock, () => {});
+    const app = express();
+    const server = http.createServer(app);
+    const connectCalls: LiveRelayConnectOptions[] = [];
+    const audio: number[] = [];
+    let liveClosed = 0;
+    const { wss, controller } = attachLiveRelay(
+      { app, server },
+      {
+        connectLive: async (opts) => {
+          connectCalls.push(opts);
+          return {
+            sendAudio: (_pcm, seq) => audio.push(seq),
+            injectText: async () => {},
+            close: () => {
+              liveClosed += 1;
+            },
+          };
+        },
+        clock,
+        logger,
+        internalSecret: SECRET,
+        detachGraceMs,
+      },
+    );
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(async () => {
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+    });
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}${LIVE_RELAY_WS_PATH}`;
+    return { url, controller, connectCalls, audio, liveClosed: () => liveClosed };
+  }
+
+  it('keeps the same Live session when a second socket attaches with the same call_id, and old socket close does not end it', async () => {
+    const { url, controller, connectCalls, audio, liveClosed } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover' }));
+    expect(await a.next('ready')).toEqual({ type: 'ready' });
+    a.ws.send(frame(1));
+    await waitUntil(() => audio.length === 1);
+
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover' }));
+    expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
+    expect(connectCalls).toHaveLength(1); // no second Gemini Live connection
+
+    // old socket closes after the new one is attached
+    a.ws.close(1000, 'rollover');
+    await a.closed;
+    expect(controller.getReport().status).toBe('active');
+    expect(liveClosed()).toBe(0);
+
+    b.ws.send(frame(2));
+    await waitUntil(() => audio.length === 2);
+    expect(audio).toEqual([1, 2]);
+
+    // AI audio notifications now go to the new socket
+    connectCalls[0]!.onAudio(new Uint8Array([1]));
+    expect(await b.next('audio')).toEqual({ type: 'audio', seq: 1 });
+
+    const report = controller.getReport();
+    expect(report.client_socket_reconnects).toBe(1);
+    expect(report.go_away_count).toBe(0);
+    expect(report.resumes).toHaveLength(0);
+    expect(report.events.filter((e) => e.type === 'client_socket_attached')).toHaveLength(1);
+
+    b.ws.close();
+    await b.closed;
+  });
+
+  it('accepts frames from the old socket during the overlap', async () => {
+    const { url, audio } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-overlap' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-overlap' }));
+    await b.next('ready');
+    a.ws.send(frame(7));
+    b.ws.send(frame(8));
+    await waitUntil(() => audio.length === 2);
+    expect([...audio].sort()).toEqual([7, 8]);
+    a.ws.close();
+    b.ws.close();
+    await Promise.all([a.closed, b.closed]);
+  });
+
+  it('ends the session on explicit end from a re-attached socket and closes both sockets', async () => {
+    const { url, controller, liveClosed } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-end' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-end' }));
+    await b.next('ready');
+    b.ws.send(JSON.stringify({ type: 'end', end_reason: 'user_hangup' }));
+    expect((await b.next('ended')).end_reason).toBe('user_hangup');
+    expect(await a.closed).toBe(1000);
+    expect(await b.closed).toBe(1000);
+    expect(controller.getReport().status).toBe('ended');
+    expect(liveClosed()).toBe(1);
+  });
+
+  it('survives an unexpected loss of the only socket until the client re-attaches within the grace period', async () => {
+    const { url, controller, connectCalls, liveClosed } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut' }));
+    await a.next('ready');
+    a.ws.terminate();
+    await a.closed;
+    await new Promise<void>((r) => setTimeout(r, 30));
+    expect(controller.getReport().status).toBe('active');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut' }));
+    expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
+    expect(connectCalls).toHaveLength(1);
+    expect(liveClosed()).toBe(0);
+    expect(controller.getReport().client_socket_reconnects).toBe(1);
+    b.ws.close();
+    await b.closed;
+  });
+
+  it('tears the session down when no socket re-attaches within the grace period', async () => {
+    const { url, controller, liveClosed } = await setup(40);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-orphan' }));
+    await a.next('ready');
+    a.ws.terminate();
+    await a.closed;
+    await waitUntil(() => controller.getReport().status === 'ended');
+    expect(liveClosed()).toBe(1);
+    const ended = controller.getReport().events.find((e) => e.type === 'session_ended');
+    expect(ended?.meta?.end_reason).toBe('ws_closed');
+  });
+
+  it('keeps goAway resume counting separate from client socket reconnects', async () => {
+    const { url, controller, connectCalls } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
+    await b.next('ready');
+    a.ws.close();
+    await a.closed;
+    connectCalls[0]!.onResumeHandle?.('H1');
+    connectCalls[0]!.onGoAway({ timeLeft: '2s' });
+    await b.next('resuming');
+    await b.next('resumed');
+    expect(connectCalls[1]?.resumeHandle).toBe('H1');
+    const r = controller.getReport();
+    expect(r.go_away_count).toBe(1);
+    expect(r.client_socket_reconnects).toBe(1);
+    expect(r.resumes).toHaveLength(1);
+    b.ws.close();
+    await b.closed;
+  });
+});

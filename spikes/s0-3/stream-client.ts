@@ -3,7 +3,7 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import WebSocket from 'ws';
+import { RollingSocket } from './rolling-socket.js';
 
 const SAMPLE_RATE_HZ = 16_000;
 const BYTES_PER_SAMPLE = 2; // 16-bit mono
@@ -72,100 +72,110 @@ async function main(): Promise<void> {
     }
   };
 
-  const ws = new WebSocket(wsUrl!, {
-    headers: {
-      'X-Internal-Secret': internalSecret!,
-    },
-  });
+  const rolloverSec = Number(process.env.SPIKE_ROLLOVER_SEC ?? 240);
+  let gapFrames = 0; // frames that could not be sent because no socket was ready
+  let goAwayResumes = 0; // Gemini-side resume signals, counted separately from socket rollovers
+  let endedReceived = false;
+  const pendingFrames: Buffer[] = [];
 
-  ws.on('open', () => {
-    writeLine('stream_ws_open', {
-      call_id: callId,
-      duration_minutes: durationMinutes,
-      pcm_bytes: pcmBuffer.length,
-    });
-    ws.send(JSON.stringify({ type: 'init', call_id: callId }));
-  });
-
-  ws.on('message', (data) => {
-    const text = typeof data === 'string' ? data : data.toString('utf8');
-    let parsed: { type?: string } = {};
-    try {
-      parsed = JSON.parse(text) as { type?: string };
-    } catch {
-      return;
+  const sendFrame = (frame: Buffer): void => {
+    if (!rolling.send(frame)) {
+      if (pendingFrames.length < 500) pendingFrames.push(frame);
+      else gapFrames += 1;
     }
+  };
 
-    if (parsed.type === 'ready' && !frameTimer) {
-      writeLine('stream_live_ready', { elapsed_ms: Date.now() - startedAtMs });
-
-      frameTimer = setInterval(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        if (offset + PCM_FRAME_BYTES > pcmBuffer.length) {
-          offset = 0; // Loop source PCM cleanly to sustain full 15-minute run
-        }
-        const slice = pcmBuffer.subarray(offset, offset + PCM_FRAME_BYTES);
-        offset += PCM_FRAME_BYTES;
-        seq += 1;
-        ws.send(buildAudioFrame(seq, slice));
-
-        const elapsedSec = (Date.now() - startedAtMs) / 1000;
-        if (!injectedTextSent && injectAtSec > 0 && elapsedSec >= injectAtSec) {
-          injectedTextSent = true;
-          ws.send(
-            JSON.stringify({
-              type: 'inject_text',
-              kind: 'nudge',
-              text: injectTextPrompt,
-            }),
-          );
-          writeLine('stream_inject_text_sent', { elapsed_ms: Date.now() - startedAtMs });
-        }
-      }, FRAME_DURATION_MS);
-
-      stopTimer = setTimeout(() => {
-        completedNormally = true;
-        cleanupTimers();
-        writeLine('stream_target_duration_reached', {
-          elapsed_ms: Date.now() - startedAtMs,
-          frames_sent: seq,
-        });
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }));
-        }
-      }, targetDurationMs);
-      return;
+  const flushPending = (): void => {
+    while (pendingFrames.length > 0 && rolling.isReady()) {
+      rolling.send(pendingFrames.shift()!);
     }
+  };
 
-    if (parsed.type === 'resuming' || parsed.type === 'resumed' || parsed.type === 'inject_text_result' || parsed.type === 'ended') {
-      writeLine('stream_control_event', {
+  const startStreaming = (): void => {
+    if (frameTimer) return;
+    frameTimer = setInterval(() => {
+      if (offset + PCM_FRAME_BYTES > pcmBuffer.length) {
+        offset = 0; // Loop source PCM cleanly to sustain full 15-minute run
+      }
+      const slice = pcmBuffer.subarray(offset, offset + PCM_FRAME_BYTES);
+      offset += PCM_FRAME_BYTES;
+      seq += 1;
+      flushPending();
+      sendFrame(buildAudioFrame(seq, slice));
+
+      const elapsedSec = (Date.now() - startedAtMs) / 1000;
+      if (!injectedTextSent && injectAtSec > 0 && elapsedSec >= injectAtSec) {
+        injectedTextSent = true;
+        rolling.send(JSON.stringify({ type: 'inject_text', kind: 'nudge', text: injectTextPrompt }));
+        writeLine('stream_inject_text_sent', { elapsed_ms: Date.now() - startedAtMs });
+      }
+    }, FRAME_DURATION_MS);
+
+    stopTimer = setTimeout(() => {
+      completedNormally = true;
+      cleanupTimers();
+      writeLine('stream_target_duration_reached', {
         elapsed_ms: Date.now() - startedAtMs,
-        event_type: parsed.type,
+        frames_sent: seq,
       });
-    }
-  });
+      rolling.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }));
+    }, targetDurationMs);
+  };
 
-  ws.on('close', (code, reasonBuf) => {
+  const finish = (code: number, reason: string): void => {
     cleanupTimers();
     writeLine('stream_ws_closed', {
       elapsed_ms: Date.now() - startedAtMs,
       close_code: code,
-      close_reason: reasonBuf.toString('utf8'),
+      close_reason: reason,
       completed_normally: completedNormally,
+      ended_received: endedReceived,
       frames_sent: seq,
+      gap_frames_dropped: gapFrames,
+      client_socket_rollovers: rolling.rollovers,
+      client_socket_reconnects: rolling.reconnects,
+      unexpected_socket_closes: rolling.unexpectedCloses,
+      gemini_resume_events_seen: goAwayResumes,
+      socket_closes: rolling.closes,
     });
-    process.exit(completedNormally ? 0 : 1);
-  });
+    process.exit(completedNormally && endedReceived ? 0 : 1);
+  };
 
-  ws.on('error', (err) => {
-    writeLine('stream_ws_error', {
-      elapsed_ms: Date.now() - startedAtMs,
-      error_name: err.name,
-      error_message: err.message,
-    });
+  const rolling = new RollingSocket({
+    url: wsUrl!,
+    headers: { 'X-Internal-Secret': internalSecret! },
+    rolloverMs: Math.max(1, rolloverSec) * 1000,
+    isReady: (m) => m.type === 'ready',
+    onSocketOpen: (ws, info) => {
+      writeLine('stream_ws_open', {
+        call_id: callId,
+        reason: info.reason,
+        socket_index: info.index,
+        elapsed_ms: Date.now() - startedAtMs,
+        duration_minutes: durationMinutes,
+        pcm_bytes: pcmBuffer.length,
+      });
+      ws.send(JSON.stringify({ type: 'init', call_id: callId }));
+    },
+    onReady: (info) => {
+      writeLine('stream_live_ready', { elapsed_ms: Date.now() - startedAtMs, socket_index: info.index, reason: info.reason });
+      startStreaming();
+      flushPending();
+    },
+    onMessage: (m) => {
+      if (m.type === 'resuming' || m.type === 'resumed') goAwayResumes += m.type === 'resumed' ? 1 : 0;
+      if (m.type === 'ended') {
+        endedReceived = true;
+        rolling.stop('ended');
+      }
+      if (m.type === 'resuming' || m.type === 'resumed' || m.type === 'inject_text_result' || m.type === 'ended') {
+        writeLine('stream_control_event', { elapsed_ms: Date.now() - startedAtMs, event_type: m.type });
+      }
+    },
+    onLog: (event, data) => writeLine(`stream_${event}`, { elapsed_ms: Date.now() - startedAtMs, ...data }),
+    onFinalClose: ({ code, reason }) => finish(code, reason),
   });
+  rolling.start();
 }
 
 void main();
