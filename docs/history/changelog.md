@@ -15,3 +15,4 @@
 - `server/lib/requestTimeout.ts`(`REQUEST_WAIT_DEADLINE_MS=3000`, `GoogleDriveStore DEFAULT_BUDGET_MS=3000`)는 S0 만들 파일 목록 밖이지만 정본 Part1(121·133·239줄) 구조에 있는 공용 요청 대기 유틸이라 S0-2 재시도에 필요해 `boundedSleep.ts`를 대체하여 앞당겨 만들었다.
 - 2026-12-03 AIS 게시 진입점: 루트 `server.ts`·`npm start`(`tsx server.ts`), 공개 시험 안내 `index.html`, Gemini 키는 `ONCALL_V2_GEMINI_API_KEY`를 먼저 읽고 `GEMINI_API_KEY`로 넘어간다. 코드 작성은 Engineering Lead(Grok Bot).
 - 2026-12-03 `fhdps89/AICall` `main`이 V2 코드(`03cfbf8`)를 담는다(t738s3659). 구 앱 백업 브랜치 `backup/v2.10.0-pre-v2-20261203`, 태그 `v2.10.0-final`(`b167296`). AIS 재연결이 되지 않아 이 저장소로 Pull한다. `metadata.json`만 구 트리에서 유지하고, `firebase-applet-config.json`은 넣지 않았다.
+- 2026-12-03 AIS Republish 「legacy Gemini API configuration」 대응(t742s3689): `ONCALL_V2_GEMINI_API_KEY` 우선은 유지하고, AIS 관례 이름(`GEMINI_API_KEY`, `API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`)을 뒤에 읽는다. `new GoogleGenAI` 옆에 `process.env.GEMINI_API_KEY`·`process.env.API_KEY` 리터럴을 둔다. 「Update app」은 누르지 않는다.

@@ -21,7 +21,7 @@ import {
 } from '../../server/config/env.js';
 import { requestWait } from '../../server/lib/requestTimeout.js';
 import { createSpikeLogger, type SpikeLogger } from './logger.js';
-import { resolveGeminiApiKey, SPIKE_MODEL_IDS, TTS_SAMPLE_ENGLISH_TEXT } from './models.js';
+import { GEMINI_API_KEY_ENV_NAMES, resolveGeminiApiKey, SPIKE_MODEL_IDS, TTS_SAMPLE_ENGLISH_TEXT } from './models.js';
 import type { DriveSpikeDeps, SyntheticFileInfo } from '../s0-2/routes.js';
 import { mapGeminiServerMessage } from '../s0-3/gemini-live-map.js';
 import type { ConnectLiveFn, LiveRelayDeps } from '../s0-3/relay.js';
@@ -154,9 +154,17 @@ function classifyModelError(err: unknown): string {
   return 'MODEL_CALL_ERROR';
 }
 
+function createServerGoogleGenAI(apiKey: string): GoogleGenAI {
+  // AIS Republish looks for the official server-side pattern
+  // `new GoogleGenAI({ apiKey: process.env.API_KEY })` (or GEMINI_API_KEY).
+  // Prefer the already-resolved key so ONCALL_V2_GEMINI_API_KEY stays first.
+  const key = apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
+  return new GoogleGenAI({ apiKey: key });
+}
+
 function createModelProber(clock: Clock) {
   return async (apiKey: string): Promise<ModelProbeResponse> => {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = createServerGoogleGenAI(apiKey);
     const results: ModelProbeItem[] = [];
     let ttsSpeechRate: TtsSpeechRateSummary | null = null;
 
@@ -379,7 +387,7 @@ function buildOptionalDriveSpikeDeps(
 }
 
 function buildGeminiConnectLive(apiKey: string): ConnectLiveFn {
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = createServerGoogleGenAI(apiKey);
   return async (opts) => {
     let currentSession: Session | null = null;
     const session = await ai.live.connect({
@@ -434,7 +442,7 @@ function buildOptionalLiveRelayDeps(
 ): LiveRelayDeps | undefined {
   const resolvedKey = resolveGeminiApiKey(process.env);
   if (!resolvedKey) {
-    logger.info('spike_live_relay_disabled', { missing_secrets: ['ONCALL_V2_GEMINI_API_KEY', 'GEMINI_API_KEY'] });
+    logger.info('spike_live_relay_disabled', { missing_secrets: [...GEMINI_API_KEY_ENV_NAMES] });
     return undefined;
   }
   const apiKey = resolvedKey.apiKey;

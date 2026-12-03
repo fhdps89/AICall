@@ -8,8 +8,8 @@
 
 ## 1. 사전 준비 (찬식님 / EL)
 
-1. V2 전용 Gemini API 키(`ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY`)를 AIS Secrets 또는 실행 환경에 설정한다(현행 앱 키 사용 금지).
-2. 스파이크 서버(`npm run spike:s0-1`)는 `ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY`가 설정된 경우에만 `/internal/spike/live` WS 중계와 `/internal/spike/live/report` 조회 경로를 등록한다. 키가 없으면 등록하지 않으며(404), `golden-run.ts`는 빠진 비밀 이름만 로그하고 종료한다.
+1. V2 전용 Gemini API 키(`ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY`, 그다음 AIS 관례 `API_KEY` 등)를 AIS Secrets 또는 실행 환경에 설정한다(현행 앱 키 사용 금지).
+2. 스파이크 서버(`npm run spike:s0-1`)는 `ONCALL_V2_GEMINI_API_KEY`(우선) 또는 `GEMINI_API_KEY`(그다음 AIS 관례 이름)가 설정된 경우에만 `/internal/spike/live` WS 중계와 `/internal/spike/live/report` 조회 경로를 등록한다. 키가 없으면 등록하지 않으며(404), `golden-run.ts`는 빠진 비밀 이름만 로그하고 종료한다.
 3. 골든셋 10건(16kHz 16-bit mono PCM 또는 WAV/MP3)을 작업 공간 `spikes/golden/`에 배치한다.
 
 ---

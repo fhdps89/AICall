@@ -151,11 +151,17 @@ describe('AIS entry (npm start / server.ts)', () => {
       ONCALL_V2_INTERNAL_SECRET: process.env.ONCALL_V2_INTERNAL_SECRET,
       ONCALL_V2_GEMINI_API_KEY: process.env.ONCALL_V2_GEMINI_API_KEY,
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      API_KEY: process.env.API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+      GOOGLE_GENAI_API_KEY: process.env.GOOGLE_GENAI_API_KEY,
     };
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON = FAKE_SERVICE_ACCOUNT_JSON;
     process.env.ONCALL_V2_INTERNAL_SECRET = FAKE_INTERNAL;
     delete process.env.ONCALL_V2_GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.GOOGLE_GENAI_API_KEY;
     try {
       const { server } = await startSpikeServer({
         ...createAisStartOptions(REPO_ROOT),
