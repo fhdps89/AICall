@@ -5,6 +5,8 @@ import type { Express } from 'express';
 import { FixedClock } from '../../server/adapters/clock.js';
 import { MockAuth } from '../../server/adapters/mock/mockAuth.js';
 import { MockDriveStore } from '../../server/adapters/mock/mockDriveStore.js';
+import { MockLiveEngine, type MockLiveEngineOptions } from '../../server/adapters/mock/mockLiveEngine.js';
+import { MockLlm } from '../../server/adapters/mock/mockLlm.js';
 import { raiseOpsAlert } from '../../server/internal/opsAlerts.js';
 import { DriveAuthGuard } from '../../server/modules/media/authGuard.js';
 import type { MediaDeps } from '../../server/modules/media/types.js';
@@ -18,7 +20,7 @@ import type { Account } from '../../shared/types/entities.js';
 
 /**
  * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
- * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다). live, llm, stt, tts, push는 도입 단계에서 하나씩 더한다.
+ * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의). stt, tts, push는 도입 단계에서 하나씩 더한다.
  */
 export interface AuthedRequest {
   baseUrl: string;
@@ -51,6 +53,12 @@ export interface TestEnv {
   auth: MockAuth;
   /** 앱이 쓰는 모의 드라이브(S1-4). 파일·폴더를 메모리에 두고 `calls`에 호출을 남긴다. */
   drive: MockDriveStore;
+  /** 모의 Live 엔진(S2-1). 통화 한 건당 엔진 하나이므로 이 인스턴스는 한 통화용이고, 더 필요하면 `liveFactory()`로 만든다. */
+  live: MockLiveEngine;
+  /** 같은 시계를 쓰는 새 모의 Live 엔진. */
+  liveFactory(options?: Omit<MockLiveEngineOptions, 'clock'>): MockLiveEngine;
+  /** 모의 Llm(S2-1). `countTokens`는 글자 수 기반 결정론적 값, 시험이 `setCountTokens`로 바꾼다. */
+  llm: MockLlm;
   /** 앱이 쓰는 드라이브 인증 차단 상태. */
   driveGuard: DriveAuthGuard;
   /** 미디어 모듈 함수에 바로 넘기는 의존성(같은 db·drive·clock·guard, 경보는 `raiseOpsAlert`로 이 db에 쓴다). */
@@ -94,6 +102,10 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
   const db = new MeteredDb(store, meter);
   const drive = options.drive ?? new MockDriveStore();
   const driveGuard = new DriveAuthGuard();
+  const liveFactory = (liveOptions: Omit<MockLiveEngineOptions, 'clock'> = {}): MockLiveEngine =>
+    new MockLiveEngine({ clock, ...liveOptions });
+  const live = liveFactory();
+  const llm = new MockLlm();
   const app = createApp({
     version: 'test',
     requestMeter: { clock, sink },
@@ -221,6 +233,9 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     app,
     auth,
     drive,
+    live,
+    liveFactory,
+    llm,
     driveGuard,
     mediaDeps,
     logs,

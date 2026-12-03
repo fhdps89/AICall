@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S1-4 반영)
+# 원콜 V2 아키텍처 (S2-1 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -131,3 +131,17 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **내부 비밀 실패 경보**: `X-Internal-Secret` 실패가 분당 10회(1분 슬라이딩 창, 프로세스 메모리)를 넘으면 `ops_alerts`에 `INTERNAL_AUTH_FAILED`(날짜당 1건). 응답은 항상 같은 404이고 값은 기록하지 않는다(`authFailures.ts`).
 - **데이터 계층 추가**: `Db.list(collectionPath, filter?)`(직계 문서, 필드 하나의 `==`/`<=`/`>=`, `MeteredDb`는 문서 수만큼 읽기로 센다).
 - **어댑터·하네스**: 운영은 `createGoogleDriveStore`(`requestWait`으로 백오프), 테스트는 `MockDriveStore`(삭제 실패·휴지통·쿼터 주입 보조 메서드 추가)를 `createTestEnv`가 등록한다. 네트워크·실제 드라이브는 쓰지 않는다.
+
+## 9. 어댑터 경계·지시서·수신 검증 (S2-1)
+
+결정 이유는 `ADR-001`.
+
+- **어댑터 경계**: 외부 서비스는 `server/adapters/`의 인터페이스 뒤에 둔다. 도메인·모듈은 인터페이스와 역할만 안다. 모델 이름과 단가표는 `adapters/models.ts`(`MODEL_IDS`, `modelIdForRole`, `PRICING_RATES`)에만 있다(정적 가드 5가 `server/domain`·`server/modules`의 `gemini-` 리터럴을 막는다).
+- **LiveEngine**(`adapters/liveEngine.ts`, §3.4): `start(session, instruction)` → `onEvent` → `end(reason)`. 통화 한 건당 엔진 하나. 이벤트는 `audio`·`live_transcript`·`usage`·`turn_complete`·`resumed`·`error`(`engine_error`·`instruction_missing`·`reconnect_exhausted`).
+- **정책 코어**(`adapters/live/liveCore.ts`, `LiveEngineCore`): 운영(`live/geminiLive.ts`, `@google/genai` Live)과 모의(`mock/mockLiveEngine.ts`)가 같은 코어를 쓰고 소켓(`LiveTransport`)만 다르다. 정책: 소켓당 `init(setup)` 1회, 지시서는 setup 시스템 지시로만 전달, `goAway`는 턴 경계에서 `resume_handle`로 재개, 재연결 시도 연속 5회 실패 시 `reconnect_exhausted`, 성공하면 카운트 초기화, 재개 중 사용자 오디오 최대 100프레임 보관. 컨텍스트 압축 12,000/6,000. 시험은 실제 Gemini를 호출하지 않는다.
+- **Llm**(`adapters/llm.ts`, `llm/gemini.ts`, `mock/mockLlm.ts`): S2-1은 `countTokens({role:'live'})`만 구현한다(나머지는 선언만, `not implemented in S2-1`). `instruction_tokens`는 이 값이다. 오프라인 토큰 추정은 쓰지 않는다.
+- **InstructionBuilder**(`modules/call/instructionBuilder.ts`): 입력은 활성 목록의 현재 과(`lessonPace`, 영어 제목과 데이터에 있을 때만 `goal_en`·`key_phrases_en`), 「다시 말해 보기」 목표 최대 3개, 고정 규칙(`prompts/coach_instruction_en.md`)뿐이다. 본문은 맨 앞 English-only 블록으로 시작하고 한국어·장면 선택 문구가 없다. 한국어 제목이거나 영어 제목이 없으면 `InstructionBuildError`로 멈춘다. 해시는 본문 SHA-256이라 같은 입력이면 같다. `validateInstruction`이 세 위반(블록 없음·한글 혼입·장면 선택)을 판정하고 스냅샷 시험이 쓴다. 킥오프 문구는 과 제목으로 만든다.
+- **수신 검증**(`domain/instructionReceipt.ts`): 첫 턴·재연결 첫 턴 `usage.promptTokenCount`가 `instruction_tokens`의 0.9배 미만일 때만 실패(정확히 0.9배는 통과). 값이 안 오는 경우(`[미확인]`)는 `RECEIPT_CHECK_MODE`(기본 `pass_when_missing`)가 정한다. 첫 연결 첫 턴 실패는 재시도 없이 `instruction_missing`(통화 `failed`, 상한 차감 없음, `INSTRUCTION_MISSING`), 재연결 첫 턴은 1회 재시도 뒤 실패하면 `instruction_missing`(`ended_interrupted`).
+- **Live 원가**(`domain/liveCost.ts`): 턴 스냅샷 누적기와 측정 원가식. 단가는 인자로 받는다. 한 통화의 트래커가 재연결을 넘어 합계를 잇고 실패한 통화도 집계한다.
+- **하네스**: `createTestEnv`가 `live`(모의 Live 엔진, `liveFactory()`로 추가 생성)와 `llm`(모의 Llm)을 등록한다. 둘 다 네트워크를 쓰지 않는다.
+- **EL 확인**: `spikes/s2-1/instruction-question.ts`(지시서에만 답이 있는 질문 1문항, 결과 한 줄)와 S0-3의 첫 턴 `promptTokenCount` 수신 여부. 이 저장소의 시험은 둘 다 실행하지 않는다.
