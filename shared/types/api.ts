@@ -180,3 +180,8 @@ export interface AskedPhraseView {
 export interface AskedPhrasesResponse {
   asked_phrases: AskedPhraseView[];
 }
+
+// API-24 POST /api/lectures/:date/regenerate (S4-1)
+export interface LectureRegenerateResponse {
+  status: 'ready' | 'generating' | 'failed';
+}

@@ -65,3 +65,14 @@ describe('startup guard: the server refuses to start with no mp3 encoder at all'
     expect(run({ ffmpeg: true, lamejs: true }).messages).toEqual([]);
   });
 });
+
+describe('S4-1 lecture audio uses the same encoder chain', () => {
+  it('without ffmpeg the lecture mp3 still comes out 44.1kHz mono 192k (lamejs)', async () => {
+    const { buildLectureAudio } = await import('../../../server/modules/lecture/lengthFit.js');
+    const pcm = new Int16Array(24_000 * 2);
+    for (let i = 0; i < pcm.length; i += 1) pcm[i] = Math.round(5000 * Math.sin((2 * Math.PI * 300 * i) / 24_000));
+    const audio = await buildLectureAudio([{ pcm, durationSec: 2 }], 0, { ffmpegPath: null });
+    expect(audio.encoder).toBe('lamejs');
+    expect(probeMp3(audio.mp3)).toMatchObject({ codec: 'mp3', sampleRate: 44_100, channels: 1, bitRate: 192_000 });
+  });
+});

@@ -24,3 +24,54 @@ export const RETRIEVAL_NUDGE_OFFSETS_SEC = [120, 270, 420] as const;
 export const RETRIEVAL_TARGETS_MAX = 3;
 /** 클라이언트에 남은 상한(`remaining_sec`)을 알리는 간격(초). */
 export const CALL_REMAINING_NOTICE_SEC = 30;
+
+// --- 강의·TTS·잡(S4-1). 값은 업무지시서 Part3 §6.3 상수표. [제안치]·[추정]은 설계서 표기 그대로다. ---
+
+/** 강의 잡을 만드는 실행 시각(KST). 이보다 이른 실행은 잡을 만들지 않는다. 재료 스냅샷 기준 시각도 이 시각이다. */
+export const LECTURE_JOB_CREATE_KST = '04:00';
+/** 완성 강의 길이 창(초). 6분~6분10초(확정). */
+export const LECTURE_MIN_SEC = 360;
+export const LECTURE_MAX_SEC = 370;
+/** 대본 목표 길이(초, [추정]). */
+export const LECTURE_TARGET_SEC = 365;
+/** 실측이 이 값 미만이면 무음으로 채우지 않고 대본을 보정해 다시 합성한다. */
+export const LECTURE_RESYNTH_BELOW_SEC = 352;
+/** 360초 미만일 때 마무리 뒤에 붙이는 무음 상한(초). */
+export const LECTURE_PAD_MAX_SEC = 8;
+/** 조각 사이 무음(ms, 고정). */
+export const LECTURE_SEGMENT_GAP_MS = 300;
+/** 강의 1편 재료(실수) 상한([제안치]). 남는 것은 다음 날. */
+export const LECTURE_ITEMS_MAX = 4;
+/** 퀴즈 문항 상한. */
+export const LECTURE_QUIZ_MAX = 3;
+/** TTS 조각 글자 수 상한([제안치]). */
+export const TTS_SEGMENT_MAX_CHARS = 600;
+/** Flex 등급 1회 시도 시간(ms). 넘으면 일반 등급으로 즉시 바꾼다(레버 5). */
+export const TTS_FLEX_TIMEOUT_MS = 20_000;
+/** 조각 하나의 전체 타임아웃(ms, [제안치]). Flex 시도 시간을 포함한다. */
+export const TTS_SEGMENT_TIMEOUT_MS = 90_000;
+/** 조각 길이가 대본 기반 예상의 이 비율 미만이면 무음·누락 실패([제안치]). */
+export const TTS_MIN_DURATION_RATIO = 0.5;
+/**
+ * 대본 기반 예상 길이에 쓰는 낭독 속도(글자/초, [추정]). S0-1 결과표에 값이 아직 없어,
+ * 현행 앱 2026-11-22 샘플(5,472자 → 549초, 무음 포함)에서 잡은 값이다. 실측되면 이 값만 바꾼다.
+ */
+export const TTS_CHARS_PER_SEC = 10;
+/** 단계 시도 상한(최초 포함, 길이 실패 포함). */
+export const LECTURE_STAGE_ATTEMPTS_MAX = 3;
+/** 업로드·검증 시도 상한과 자동 잡의 업로드 재시도 마감(KST). */
+export const LECTURE_UPLOAD_ATTEMPTS_MAX = 15;
+export const LECTURE_UPLOAD_DEADLINE_KST = '06:30';
+/** 실패한 단계·업로드의 다음 시도까지(박스 폴러 10분 틱). */
+export const LECTURE_RETRY_DELAY_MS = 10 * 60 * 1000;
+/** 리스 길이와 하트비트 간격(초, [제안치]). */
+export const LECTURE_LEASE_SEC = 150;
+export const LECTURE_HEARTBEAT_SEC = 60;
+/** `lectures/run`·재생성 동기 실행의 시간 예산(ms, [제안치]). */
+export const LECTURE_RUN_BUDGET_MS = 240_000;
+/** 강의 생성 성공 하루 상한(자동 1 + 수동 1). real 확정, test [제안치]. */
+export const DAILY_LECTURE_SUCCESS_LIMIT = { real: 2, test: 5 } as const;
+/** TTS 성공분 하루 상한(초). real 1,200초 확정, test 3,000초 [제안치]. */
+export const DAILY_TTS_SUCCESS_SEC_LIMIT = { real: 1200, test: 3000 } as const;
+/** 실패·폐기·재합성 합성 하루 상한(초, TG 4512 2-3). test도 600초([제안치]). */
+export const DAILY_TTS_FAILED_SEC_LIMIT = { real: 600, test: 600 } as const;

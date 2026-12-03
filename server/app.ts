@@ -7,6 +7,7 @@ import { createErrorHandler } from './api/errors.js';
 import { createHealthRouter } from './api/health.js';
 import { createHomeRouter } from './api/home.js';
 import { createMetricsRouter } from './api/metrics.js';
+import { createLecturesRouter } from './api/lectures.js';
 import { createMistakesRouter } from './api/mistakes.js';
 import { requireAllowedOrigin } from './api/middleware/origin.js';
 import { createAuthChain } from './api/middleware/chain.js';
@@ -72,6 +73,7 @@ export function createApp({ version, requestMeter, deps, callService }: CreateAp
       createHomeRouter(deps),
       createCallsRouter(deps, callService ?? createCallService(deps)),
       createMistakesRouter(deps),
+      createLecturesRouter(deps),
       createMetricsRouter(deps),
     );
     app.use('/internal', logBaseUrl, createInternalRouter(deps));

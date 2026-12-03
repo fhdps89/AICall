@@ -6,6 +6,7 @@ import { log } from '../logger.js';
 import { INTERNAL_AUTH_FAILURE_LIMIT, InternalAuthFailureTracker } from './authFailures.js';
 import { betaInvitesHandler } from './betaInvites.js';
 import { mediaRunHandler } from './jobs/mediaRun.js';
+import { lecturesRunHandler } from './jobs/lecturesRun.js';
 import { reviewsRunHandler } from './jobs/reviewsRun.js';
 import { raiseOpsAlert } from './opsAlerts.js';
 import { testAccountsHandler } from './testAccounts.js';
@@ -58,6 +59,7 @@ export function createInternalRouter(deps: AppDeps): Router {
   router.post('/jobs/media/run', wrap(mediaRunHandler(deps)));
   // API-42: S2-2는 고착 통화 정리만 한다(복기는 S3-1).
   router.post('/jobs/reviews/run', wrap(reviewsRunHandler(deps)));
+  router.post('/jobs/lectures/run', wrap(lecturesRunHandler(deps)));
   // 비밀이 맞아도 없는 경로는 같은 형식의 404.
   router.use((_req, _res, next) => next(notFound()));
   return router;

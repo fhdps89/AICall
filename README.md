@@ -159,3 +159,12 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 선택: `ONCALL_V2_METRICS_ADMIN_EMAILS` — 지표를 볼 수 있는 Google 계정 이메일(쉼표 구분). 없거나 목록에 없는 이메일이면 `403`입니다. 기동 검사에는 들어가지 않습니다.
 - real 계정 기록만 셉니다. test 계정 통화·실수·비용은 반영되지 않습니다. 분모가 0인 지표는 `value: null`(화면은 「—」)입니다.
 - 아침 강의 열람률은 S5-1에서 더합니다.
+
+## S4-1 강의 엔진
+
+아침 강의 잡이 `script → quiz → tts → ready`로 돕니다(`docs/ARCHITECTURE.md` §14). 프롬프트 `prompts/lecture_script.md`·`prompts/lecture_quiz.md`는 초안이고 육안 승인은 V2 실통화 뒤에 합니다.
+
+- 새 API: `POST /internal/jobs/lectures/run` `{}`(`X-Internal-Secret`, 04:00 KST 이후 그날 잡 생성 + 240초 안 실행 → `{remaining, processed}`), `POST /api/lectures/:date/regenerate` `{confirm:true}`(오늘만, 240초 안 끝나면 `200 {status:'ready'}`, 아니면 `202`).
+- 로컬 mp3는 업로드 전까지 `/tmp/onecall-lecture/`에 둡니다. mp3 인코딩은 통화 녹음과 같은 ffmpeg → lamejs 순서이고, 둘 다 없으면 서버가 기동하지 않습니다.
+- `npm test`는 모의 TTS·모의 LLM만 씁니다(네트워크 없음). ffprobe가 있어야 44.1kHz·192k 확인 시험이 돕니다.
+- 박스 폴러(S4-2)가 아직 없어서 `lectures/run`을 부르는 루틴은 없습니다. 웹 푸시·강의 페이지·재생은 S4-2·S4-3입니다.

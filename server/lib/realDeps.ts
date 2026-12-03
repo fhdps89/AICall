@@ -5,6 +5,7 @@ import { createGeminiLiveEngine } from '../adapters/live/geminiLive.js';
 import { GeminiLlm } from '../adapters/llm/gemini.js';
 import { modelIdForRole } from '../adapters/models.js';
 import { GeminiStt } from '../adapters/stt/geminiTranscribe.js';
+import { GeminiTts } from '../adapters/tts/geminiTts.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { AppDeps } from '../api/deps.js';
 import { parseAllowedOrigins } from '../config/session.js';
@@ -70,6 +71,11 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     stt: { transcribeVerbatim: (audio) => new GeminiStt(getAi()).transcribeVerbatim(audio) },
     // 복기 LLM(S3-2). 클라이언트는 첫 복기 때 만든다.
     reviewLlm: { generateJson: (req) => new GeminiLlm(getAi()).generateJson(req) },
+    // S4-1 강의 엔진: 대본·퀴즈는 텍스트 모델(역할 lecture_script·lecture_quiz), 음성은 Gemini TTS(Flex 20초 → 일반).
+    lecture: {
+      llm: { generateJson: (req) => new GeminiLlm(getAi()).generateJson(req) },
+      tts: { synthesize: (req, opts) => new GeminiTts(getAi()).synthesize(req, opts) },
+    },
     call: {
       llm: { countTokens: (req) => new GeminiLlm(getAi()).countTokens(req) },
       createLiveEngine: () => createGeminiLiveEngine({ ai: getAi(), clock }),
