@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -11,18 +13,33 @@ function readJson(rel: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8')) as Record<string, unknown>;
 }
 
-function listTsFiles(dir: string): string[] {
+const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', 'tests', 'docs', 'coverage']);
+const CODE_EXT = new Set(['.ts', '.js', '.mjs', '.cjs', '.html']);
+
+function listCodeFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...listTsFiles(full));
-    } else if (entry.name.endsWith('.ts')) {
+      if (!SKIP_DIRS.has(entry.name)) {
+        out.push(...listCodeFiles(full));
+      }
+    } else if (CODE_EXT.has(path.extname(entry.name))) {
       out.push(full);
     }
   }
   return out;
 }
+
+function sha256(file: string): string {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+// sha256 of the two files in tag v2.10.0-final (b167296) under .aistudio/artifacts/brain/<AIS_APP_ID>/
+const AISTUDIO_HASHES: Record<string, string> = {
+  'implementation_plan.md': 'e0c5aa5bf66209dec7a45e9cec69196ddc78481159911b2440515575a129c934',
+  'implementation_plan.md.metadata.json': '805703f277b45937040181757f2c2190efd7b4818a638174888d25643cd0facb',
+};
 
 describe('AIS app markers and SDK major', () => {
   it('declares @google/genai ^2.24.0 and installs a 2.x SDK (same major as the v2.10.0 tree that published cleanly)', () => {
@@ -32,6 +49,19 @@ describe('AIS app markers and SDK major', () => {
     expect(String(installed.version).split('.')[0]).toBe('2');
   });
 
+  it('locks @google/genai at exactly 2.24.0 (the version the v2.10.0 tree resolved)', () => {
+    const lock = readJson('package-lock.json') as { packages: Record<string, { version: string }> };
+    expect(lock.packages['node_modules/@google/genai'].version).toBe('2.24.0');
+    const installed = readJson('node_modules/@google/genai/package.json') as { version: string };
+    expect(installed.version).toBe('2.24.0');
+  });
+
+  it('constructs the 2.x client with an apiKey and exposes the calls V2 uses (no network)', () => {
+    const ai = new GoogleGenAI({ apiKey: 'FAKE_KEY_FOR_SHAPE_TEST' });
+    expect(typeof ai.models.generateContent).toBe('function');
+    expect(typeof ai.live.connect).toBe('function');
+  });
+
   it('keeps metadata.json with the server-side Gemini capability', () => {
     const meta = readJson('metadata.json') as { capabilities: string[] };
     expect(meta.capabilities).toEqual(['MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API']);
@@ -39,17 +69,17 @@ describe('AIS app markers and SDK major', () => {
 
   it('keeps the .aistudio artifacts directory for this AIS app id', () => {
     const dir = path.join(ROOT, '.aistudio', 'artifacts', 'brain', AIS_APP_ID);
-    expect(fs.existsSync(path.join(dir, 'implementation_plan.md'))).toBe(true);
-    expect(fs.existsSync(path.join(dir, 'implementation_plan.md.metadata.json'))).toBe(true);
+    for (const [name, expected] of Object.entries(AISTUDIO_HASHES)) {
+      const file = path.join(dir, name);
+      expect(fs.existsSync(file), name).toBe(true);
+      expect(sha256(file), name).toBe(expected);
+    }
   });
 
   it('does not read process.env.FIREBASE_PROJECT_ID or other FIREBASE_* project variables (only FIREBASE_SERVICE_ACCOUNT_JSON is allowed)', () => {
-    const files = [
-      path.join(ROOT, 'server.ts'),
-      ...listTsFiles(path.join(ROOT, 'server')),
-      ...listTsFiles(path.join(ROOT, 'spikes')),
-    ];
+    const files = listCodeFiles(ROOT);
     expect(files.length).toBeGreaterThan(5);
+    expect(files.some((f) => f.endsWith(`${path.sep}server.ts`) && path.dirname(f) === ROOT)).toBe(true);
     for (const file of files) {
       const text = fs.readFileSync(file, 'utf8');
       const hits = [...text.matchAll(/process\.env\.(FIREBASE_[A-Z0-9_]+)/g)].map((m) => m[1]);
