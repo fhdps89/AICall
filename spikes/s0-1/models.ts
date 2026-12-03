@@ -35,24 +35,6 @@ export function resolveGeminiApiKey(env: EnvMap): { envName: string; apiKey: str
   return null;
 }
 
-/**
- * Literal process.env.GEMINI_API_KEY / process.env.API_KEY reads so the AIS
- * Republish scanner can see the recommended server-side pattern (templates use
- * `new GoogleGenAI({ apiKey: process.env.API_KEY })`). Prefer
- * resolveGeminiApiKey() for lookups; this is a last-resort read of process.env.
- */
-export function aisInjectedGeminiApiKeyFromProcessEnv(): string | undefined {
-  const fromGemini = process.env.GEMINI_API_KEY;
-  const fromApiKey = process.env.API_KEY;
-  const fromGoogle = process.env.GOOGLE_API_KEY;
-  const fromGenai = process.env.GOOGLE_GENAI_API_KEY;
-  for (const raw of [fromGemini, fromApiKey, fromGoogle, fromGenai]) {
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      return raw.trim();
-    }
-  }
-  return undefined;
-}
 
 export const SPIKE_MODEL_IDS = {
   live: 'gemini-3.8-live', // TODO(S0-1): confirm
