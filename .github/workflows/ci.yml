@@ -1,0 +1,60 @@
+name: CI
+
+# version.txt 자동 커밋(version 잡)은 S1 묶음이 main에 머지된 뒤 EL이 실제 동작을 확인한다.
+# 이 워크플로에는 저장소 비밀값을 쓰지 않는다(기본 GITHUB_TOKEN만 permissions로 사용).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run build:client
+      - run: npm run smoke
+
+  version:
+    # main push에서만 방금 머지된 커밋(머지 커밋)의 해시 7자리를 version.txt에 기록한다. version 커밋의 부모가 바로 이 커밋이다.
+    # verify가 PR과 push 양쪽에서 돌고, 이 잡은 push에서 verify가 통과해야만 실행된다. [skip ci] 커밋은 GitHub가 다시 실행하지 않는다.
+    # main이 브랜치 보호 상태면 이 push에는 우회 권한(bypass)이 필요하다. S1 묶음 머지 뒤에 확인한다.
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: version-txt
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Write merged commit hash to version.txt
+        run: git rev-parse --short=7 HEAD > version.txt
+      - name: Commit version.txt if changed
+        run: |
+          if git diff --quiet -- version.txt; then
+            echo "version.txt unchanged"
+            exit 0
+          fi
+          VERSION=$(cat version.txt)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.txt
+          git commit -m "chore: version.txt ${VERSION} [skip ci]"
+          git push origin HEAD:main

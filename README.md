@@ -34,6 +34,7 @@ npm start
    npm run lint
    npm run build
    ```
+   `npm run build`는 서버(`tsc -p tsconfig.build.json`)만 빌드합니다. 클라이언트 도구(Vite, React)가 없어도 됩니다.
 2. 필요한 비밀 이름(값은 실행 환경 또는 AIS Secrets에 주입, 저장소 기록 금지):
    - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
    - 모델·Live 스파이크용: `ONCALL_V2_GEMINI_API_KEY`(우선), 없으면 `GEMINI_API_KEY`(예약 이름은 게시 서버에 안 들어갈 수 있음), 그다음 AIS 관례 이름 `API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY`
@@ -65,3 +66,22 @@ npm start
 3. 골든셋 VERBATIM 복기 CSV 생성:
    - `spikes/golden/`에만 골든셋 오디오와 선택적 `<call_id>.turns.json` sidecar를 두고(커밋 금지, 완료 후 삭제) `npx tsx spikes/s0-3/golden-run.ts`를 실행합니다.
 4. 세부 절차와 EL 결과표 양식은 [spikes/s0-3/README.md](spikes/s0-3/README.md)를 따릅니다.
+
+## S1-1 골격 실행·검증
+
+게시 진입점은 위 「AIS 게시 진입점」 그대로 루트 `server.ts`와 `npm start`입니다. 아래 새 서버 골격은 아직 게시 진입점이 아닙니다.
+
+1. 검증 명령(타입 검사, 테스트, 서버·클라이언트 빌드, 빌드 결과 import 기동 스모크):
+   ```bash
+   npm run typecheck && npm test && npm run build && npm run build:client && npm run smoke
+   ```
+   `npm run lint`도 같이 돌립니다. 정적 아키텍처 가드 7종은 `tests/server/architecture.test.ts`(`npm test`에 포함)입니다.
+2. 새 서버 로컬 실행(기본 포트 8081, `PORT`로 바꿈. 게시 진입점의 8080과 겹치지 않게 함):
+   ```bash
+   npm run serve:v2
+   ```
+   기동 전에 필수 비밀 이름(`FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`)이 환경에 있어야 하며, 없으면 이름만 로그에 남기고 종료합니다.
+3. 상태 확인: `GET /api/health` → `{ "ok": true, "status": "ok", "version": "<version.txt 값, 없으면 unknown>" }`
+4. 클라이언트(Vite + React 빈 앱)는 `npm run build:client`(`vite build --config client/vite.config.ts`)가 `dist/client/`에 만듭니다. `npm run build`에는 포함되지 않습니다. react, react-dom은 Vite가 번들하므로 devDependencies에 둡니다. 루트 `index.html`(시험 안내 페이지)과는 별개입니다.
+5. CI(`.github/workflows/ci.yml`): PR과 `main` push에서 `typecheck`·`lint`·`test`·`build`·`build:client`·`smoke`를 돌리고(ffmpeg 설치 포함), `main` push에서 `verify`가 통과하면 방금 머지된 커밋(머지 커밋)의 해시 7자리를 `version.txt`에 써서 `[skip ci]`로 자동 커밋합니다(`version` 잡은 `needs: verify`, 동시 실행은 `concurrency: version-txt`로 직렬화). `main`이 브랜치 보호 상태면 이 push에는 우회 권한이 필요하며, 이 자동 커밋은 S1 묶음 머지 뒤에 확인합니다.
+6. 구조와 원칙은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 저장소·Firebase 분리 결정은 [ADR-006](docs/adr/ADR-006-새-저장소-및-별도-Firebase-프로젝트-운영.md)를 봅니다.
