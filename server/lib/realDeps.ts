@@ -4,11 +4,13 @@ import { createGoogleDriveStore } from '../adapters/drive/createDriveStore.js';
 import { createGeminiLiveEngine } from '../adapters/live/geminiLive.js';
 import { GeminiLlm } from '../adapters/llm/gemini.js';
 import { modelIdForRole } from '../adapters/models.js';
+import { GeminiStt } from '../adapters/stt/geminiTranscribe.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { AppDeps } from '../api/deps.js';
 import { parseAllowedOrigins } from '../config/session.js';
 import type { EnvMap } from '../config/env.js';
 import type { LogOptions } from '../logger.js';
+import { AudioBufferStore } from '../modules/call/audioBuffer.js';
 import { DriveAuthGuard } from '../modules/media/authGuard.js';
 import { createAdminDb, initAdminFirestore, type Db } from './firestore.js';
 import { createServerGoogleGenAI } from './genai.js';
@@ -61,6 +63,9 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     // 드라이브 어댑터를 만들 때는 네트워크를 쓰지 않는다(첫 호출 때 토큰을 받는다). 비밀 3개의 존재는 새 서버 기동(server/index.ts)이 검사한다.
     drive: drive ?? createGoogleDriveStore(env, clock),
     driveGuard: new DriveAuthGuard(),
+    // 서버 PCM 임시 버퍼(/tmp/onecall-pcm)와 VERBATIM STT(S3-1). STT 클라이언트도 첫 사용 때 만든다.
+    audio: new AudioBufferStore(),
+    stt: { transcribeVerbatim: (audio) => new GeminiStt(getAi()).transcribeVerbatim(audio) },
     call: {
       llm: { countTokens: (req) => new GeminiLlm(getAi()).countTokens(req) },
       createLiveEngine: () => createGeminiLiveEngine({ ai: getAi(), clock }),

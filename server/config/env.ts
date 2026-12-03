@@ -77,3 +77,18 @@ export function assertRequiredSecretsOrExit(
     exit(1);
   }
 }
+
+/**
+ * 녹음 인코더(S3-1): ffmpeg(libmp3lame)와 lamejs 가운데 하나는 있어야 한다. 둘 다 없으면 기동을 거부한다.
+ * 어느 쪽이 쓰였는지는 로그 값(`encoder`)으로만 남기고, 경로는 쓰지 않는다.
+ */
+export function assertEncoderAvailableOrExit(
+  availability: { ffmpeg: boolean; lamejs: boolean },
+  exit: (code: number) => void,
+  log: (message: string) => void,
+): void {
+  if (!availability.ffmpeg && !availability.lamejs) {
+    log('No MP3 encoder available: install ffmpeg (libmp3lame) or lamejs');
+    exit(1);
+  }
+}

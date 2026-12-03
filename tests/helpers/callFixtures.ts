@@ -199,3 +199,12 @@ export async function startLiveCall(env: TestEnv, account: Account, channel: Rec
 export function injectedTexts(call: LiveCall): string[] {
   return call.engine.sockets.flatMap((socket) => socket.texts);
 }
+
+/** 조건이 참이 될 때까지 기다린다(끊긴 통화의 녹음 업로드처럼 기다리지 않고 도는 작업용). */
+export async function waitUntil(condition: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error('waitUntil timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}

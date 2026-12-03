@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S2-2 반영)
+# 원콜 V2 아키텍처 (S3-1 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -159,3 +159,17 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **고착 정리**(`POST /internal/jobs/reviews/run`, `internal/jobs/reviewsRun.ts`): 마지막 하트비트에서 2분을 넘긴 `live` → `ended_interrupted(server_restart)`, 60초를 넘게 머문 `created`·`connecting` → `failed`(정확히 2분·60초는 아직 아니다). live 고착 통화의 `duration_sec`은 `started_at`~마지막 하트비트다. live 진입 시각은 문서에 따로 없어서, 통화 중 종료(live 진입 기준)보다 준비 시간만큼 길게 잡힐 수 있다. 보상 사유라 같은 초를 보상분에도 더하므로 남은 상한에는 영향이 없다. 복기는 S3-1에서 이 작업에 더한다.
 - **클라이언트 오디오**(`client/src/call/`): `downsample.ts`(선형 보간 16kHz Int16 + 업링크 프레임 인코딩), `echoGate.ts`(AI 발화·음소거 중 마이크 미전송, `turn_complete` 뒤 재생 큐 잔여 + 50ms에 재개방), `jitterScheduler.ts`(적응형 리드 버퍼), `audioCapture.ts`·`audioPlayback.ts`, 화면 `CallScreen.tsx`. 통화 중 WebSpeech는 쓰지 않고 무음 차단 스위치는 자리만 두고 기본 OFF. 구 앱의 `GeminiLiveProvider` 직접 연결 경로는 가져오지 않았다. 끼어들기(`interrupted`) 이벤트는 `ClientWsEvent`에 없어 에코 게이트의 `onInterrupted`는 아직 호출되지 않는다(S2-2 범위 밖).
 - **시험**: `tests/server/call/{wsProxy,nudgeSchedule,dailyLimit,retrievalTargets,endMapping,earlyDrop}.test.ts`, `tests/server/internal/reviewsRunStuck.test.ts`, `tests/server/api/calls.test.ts`, `tests/client/call/{downsampler,echoGate,jitterScheduler}.test.ts`. 실제 Gemini를 부르지 않는다. 44.1kHz·48kHz 기기 15분 통화(수용 8)는 EL·찬식님 실통화로 기록한다.
+
+## 11. 통화 종료 처리: 병합·녹음·STT·복기 (S3-1)
+
+- **종료 처리 순서**(`EndProcessor.processEnded`, 통화마다 한 번에 하나만 돈다): ① 처리 시점 확인(`ended`는 바로, `ended_interrupted`는 종료 10분 뒤, 재시도 상태의 다음 시각 전이면 건너뜀) → ② 마감 대기(도착 중인 IndexedDB 조각 마지막 하나를 최대 3초) → ③ 병합(서버 버퍼 + 조각, seq 중복 제거·정렬) → ④ 녹음 만들기·올리기(사용자 16kHz와 AI 24kHz를 44.1kHz 모노 한 트랙으로 섞어 192k CBR mp3, 드라이브 업로드·sha256 검증; 서버 버퍼가 없고 조각만 있으면 `user_only`) → ⑤ VERBATIM STT(합친 사용자 PCM만, 한 번; 결과는 버퍼 폴더 `review.json`에 캐시) → ⑥ 복기 커밋(트랜잭션: 상태가 `ended`·`ended_interrupted`인지 확인 → `reviewed`·`qualified`·`user_turns` 쓰기 + 전사 문서 생성, 멱등) → ⑦ 녹음이 `verified`이고 복기가 커밋됐을 때만 버퍼 삭제. 업로드가 실패해도 ⑤⑥은 진행한다.
+- **누가 부르나**: 정상 종료는 API-12(`POST /api/calls/:id/end`, 동기 120초 예산; 넘으면 `{review:'pending'}`으로 답하고 이후는 `reviews/run`). 끊긴 통화는 소켓이 닫히는 즉시 `recordInterrupted`가 녹음만 올리고, 복기는 `reviews/run`이 10분 뒤에 한다(`qualified=false`). 서버 재시작으로 고착된 `live` 통화도 같은 경로다. `reviews/run`은 남은 건수와 처리 건수를 돌려준다.
+- **상태 전이는 한 번**: `reviewed` 커밋은 트랜잭션에서 상태를 다시 읽어 이미 `reviewed`이면 아무것도 쓰지 않는다. `/end`와 `reviews/run`이 동시에 와도 STT 호출·전사 문서·전이는 한 번이다(프로세스 안 잠금 + 트랜잭션).
+- **자료가 없을 때**: 서버 버퍼도 조각도 없으면 녹음 문서를 만들지 않고 `reviewed(qualified=false)`와 빈 전사(`source=live_fallback`)로 닫는다. STT가 실패하면 Live 전사로 `live_fallback` 전사를 만들고 `STT_FAILED` 경보를 올린다(실수 판정은 S3-2 몫이며 여기서는 하지 않는다).
+- **녹음 재시도**(`modules/media/recording.ts`): 실패하면 `upload_pending`, `upload_attempts`+1, `next_retry_at`=+10분. `media/run`이 이어서 올리고 15회 또는 생성 24시간 뒤에 `upload_failed`+`DRIVE_UPLOAD_FAILED`. `expires_at`은 업로드 성공 시각 + 14일이다. 30MB가 넘으면 문서를 만들지 않는다.
+- **복기 커밋 재시도**: 실패할 때마다 버퍼 폴더 `state.json`에 시도 횟수와 다음 시각을 쓰고(+10·+20·+30분), 4번째 실패에 `REVIEW_COMMIT_FAILED` 경보를 올린다. 새 Firestore 필드는 없다.
+- **저장 위치**: 서버 버퍼 `/tmp/onecall-pcm/{call_id}/`(`user.pcm`·`ai.pcm`과 인덱스, `live.jsonl`, `meta.json`, `chunks/`, `recording.mp3`·`recording.json`, `state.json`, `review.json`). `*.mp3`·`*.pcm`·`*.wav`는 `.gitignore`에 있다. 전사 본문은 로그에 쓰지 않는다(로거가 `text` 등 키를 버린다).
+- **인코더 가용성**: `server/index.ts`가 기동 때 ffmpeg(libmp3lame)와 lamejs를 확인하고 둘 다 없으면 종료 코드 1로 끝낸다. `FFMPEG_PATH`로 경로를 지정할 수 있다.
+- **API**: API-13 청크(`express.raw`, 본문 1MB 이하, 읽기만), API-14 상세(읽기 전용, 남의 통화는 404, 드라이브 ID·해시는 내보내지 않음), API-15 녹음(검증됨·만료 전만, `Range` 지원, `Cache-Control: private, no-store`, 쓰기 0). 모두 세션 uid 경로 아래에서만 읽는다.
+- **클라이언트**(`client/src/call/chunkBackup.ts`·`chunkBackupIdb.ts`): 보낸 프레임을 `call_id+seq`로 IndexedDB에 저장 → 통화 뒤 연속 seq를 1MB 이하 묶음으로 API-13에 올림 → API-12 호출 → API-14로 `reviewed`와 녹음 `verified`를 확인한 뒤에만 삭제.
+- **시험**: `tests/server/call/{endCall,chunks,callDetail,recordingProxy,audioBuffer}.test.ts`, `tests/server/internal/{reviewsRun,recordingExpiry}.test.ts`, `tests/server/modules/media/recording.test.ts`, `tests/server/lib/{mixTracks,encodeMp3}.test.ts`, `tests/client/call/chunkBackup.test.ts`. mp3 형식 확인은 `ffprobe`가 필요하다.

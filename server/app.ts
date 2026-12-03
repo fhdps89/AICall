@@ -1,6 +1,7 @@
 import express, { type Express } from 'express';
 import { createAccountRouter } from './api/account.js';
 import { createCallsRouter } from './api/calls.js';
+import { endProcessorFor } from './api/endProcessor.js';
 import type { AppDeps } from './api/deps.js';
 import { createErrorHandler } from './api/errors.js';
 import { createHealthRouter } from './api/health.js';
@@ -39,6 +40,9 @@ export function createCallService(deps: AppDeps): CallService | undefined {
     llm: deps.call.llm,
     createLiveEngine: deps.call.createLiveEngine,
     engineName: deps.call.engineName,
+    ...(deps.audio ? { audio: deps.audio } : {}),
+    // 끊긴 통화는 닫히는 즉시 녹음을 올린다(S3-1). 처리기는 필요할 때 만든다.
+    onEnded: (info) => endProcessorFor(deps)?.onCallEnded(info),
     ...(deps.sink ? { sink: deps.sink } : {}),
   });
 }

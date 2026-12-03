@@ -3,6 +3,9 @@ import type { Clock } from '../adapters/clock.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { Llm } from '../adapters/llm.js';
 import type { LiveEngine } from '../adapters/liveEngine.js';
+import type { Stt } from '../adapters/stt.js';
+import type { EncodeOptions } from '../lib/audio/encodeMp3.js';
+import type { AudioBufferStore } from '../modules/call/audioBuffer.js';
 import type { Db } from '../lib/firestore.js';
 import type { DriveAuthGuard } from '../modules/media/authGuard.js';
 import type { LogOptions } from '../logger.js';
@@ -31,6 +34,15 @@ export interface AppDeps {
    * `createLiveEngine`은 통화 한 건당 새 엔진을 만든다(운영 Gemini Live, 시험 모의).
    */
   call?: CallEngineDeps;
+  /**
+   * 서버 PCM 임시 버퍼(S3-1). 없으면 통화 오디오를 기록하지 않고 API-12·13이 503이다.
+   * 운영은 `/tmp/onecall-pcm`, 시험은 임시 폴더.
+   */
+  audio?: AudioBufferStore;
+  /** VERBATIM STT(S3-1). 운영 Gemini 전사, 시험 모의. */
+  stt?: Stt;
+  /** 종료 처리 시험용 조절값: 인코더 선택, 마감 대기, 동기 처리 예산(ms). */
+  endTuning?: { encode?: EncodeOptions; graceWait?: (ms: number) => Promise<void>; syncBudgetMs?: number };
   /** 오류 로그를 가로채는 테스트용 출력. */
   sink?: LogOptions['sink'];
 }
