@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S3-1 반영)
+# 원콜 V2 아키텍처 (S3-2 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -165,11 +165,37 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **종료 처리 순서**(`EndProcessor.processEnded`, 통화마다 한 번에 하나만 돈다): ① 처리 시점 확인(`ended`는 바로, `ended_interrupted`는 종료 10분 뒤, 재시도 상태의 다음 시각 전이면 건너뜀) → ② 마감 대기(도착 중인 IndexedDB 조각 마지막 하나를 최대 3초) → ③ 병합(서버 버퍼 + 조각, seq 중복 제거·정렬) → ④ 녹음 만들기·올리기(사용자 16kHz와 AI 24kHz를 44.1kHz 모노 한 트랙으로 섞어 192k CBR mp3, 드라이브 업로드·sha256 검증; 서버 버퍼가 없고 조각만 있으면 `user_only`) → ⑤ VERBATIM STT(합친 사용자 PCM만, 한 번; 결과는 버퍼 폴더 `review.json`에 캐시) → ⑥ 복기 커밋(트랜잭션: 상태가 `ended`·`ended_interrupted`인지 확인 → `reviewed`·`qualified`·`user_turns` 쓰기 + 전사 문서 생성, 멱등) → ⑦ 녹음이 `verified`이고 복기가 커밋됐을 때만 버퍼 삭제. 업로드가 실패해도 ⑤⑥은 진행한다.
 - **누가 부르나**: 정상 종료는 API-12(`POST /api/calls/:id/end`, 동기 120초 예산; 넘으면 `{review:'pending'}`으로 답하고 이후는 `reviews/run`). 끊긴 통화는 소켓이 닫히는 즉시 `recordInterrupted`가 녹음만 올리고, 복기는 `reviews/run`이 10분 뒤에 한다(`qualified=false`). 서버 재시작으로 고착된 `live` 통화도 같은 경로다. `reviews/run`은 남은 건수와 처리 건수를 돌려준다.
 - **상태 전이는 한 번**: `reviewed` 커밋은 트랜잭션에서 상태를 다시 읽어 이미 `reviewed`이면 아무것도 쓰지 않는다. `/end`와 `reviews/run`이 동시에 와도 STT 호출·전사 문서·전이는 한 번이다(프로세스 안 잠금 + 트랜잭션).
-- **자료가 없을 때**: 서버 버퍼도 조각도 없으면 녹음 문서를 만들지 않고 `reviewed(qualified=false)`와 빈 전사(`source=live_fallback`)로 닫는다. STT가 실패하면 Live 전사로 `live_fallback` 전사를 만들고 `STT_FAILED` 경보를 올린다(실수 판정은 S3-2 몫이며 여기서는 하지 않는다).
+- **자료가 없을 때**: 서버 버퍼도 조각도 없으면 녹음 문서를 만들지 않고 `reviewed(qualified=false)`와 빈 전사(`source=live_fallback`)로 닫는다. STT가 실패하면 Live 전사로 `live_fallback` 전사를 만들고 `STT_FAILED` 경보를 올린다(S3-2부터 이 전사로는 실수 탐지·졸업을 하지 않는다, §12).
 - **녹음 재시도**(`modules/media/recording.ts`): 실패하면 `upload_pending`, `upload_attempts`+1, `next_retry_at`=+10분. `media/run`이 이어서 올리고 15회 또는 생성 24시간 뒤에 `upload_failed`+`DRIVE_UPLOAD_FAILED`. `expires_at`은 업로드 성공 시각 + 14일이다. 30MB가 넘으면 문서를 만들지 않는다.
 - **복기 커밋 재시도**: 실패할 때마다 버퍼 폴더 `state.json`에 시도 횟수와 다음 시각을 쓰고(+10·+20·+30분), 4번째 실패에 `REVIEW_COMMIT_FAILED` 경보를 올린다. 새 Firestore 필드는 없다.
-- **저장 위치**: 서버 버퍼 `/tmp/onecall-pcm/{call_id}/`(`user.pcm`·`ai.pcm`과 인덱스, `live.jsonl`, `meta.json`, `chunks/`, `recording.mp3`·`recording.json`, `state.json`, `review.json`). `*.mp3`·`*.pcm`·`*.wav`는 `.gitignore`에 있다. 전사 본문은 로그에 쓰지 않는다(로거가 `text` 등 키를 버린다).
+- **저장 위치**: 서버 버퍼 `/tmp/onecall-pcm/{call_id}/`(`user.pcm`·`ai.pcm`과 인덱스, `live.jsonl`, `meta.json`, `chunks/`, `recording.mp3`·`recording.json`, `state.json`, `review.json`, S3-2부터 `review_llm.json`). `*.mp3`·`*.pcm`·`*.wav`는 `.gitignore`에 있다. 전사 본문은 로그에 쓰지 않는다(로거가 `text` 등 키를 버린다).
 - **인코더 가용성**: `server/index.ts`가 기동 때 ffmpeg(libmp3lame)와 lamejs를 확인하고 둘 다 없으면 종료 코드 1로 끝낸다. `FFMPEG_PATH`로 경로를 지정할 수 있다.
 - **API**: API-13 청크(`express.raw`, 본문 1MB 이하, 읽기만), API-14 상세(읽기 전용, 남의 통화는 404, 드라이브 ID·해시는 내보내지 않음), API-15 녹음(검증됨·만료 전만, `Range` 지원, `Cache-Control: private, no-store`, 쓰기 0). 모두 세션 uid 경로 아래에서만 읽는다.
 - **클라이언트**(`client/src/call/chunkBackup.ts`·`chunkBackupIdb.ts`): 보낸 프레임을 `call_id+seq`로 IndexedDB에 저장 → 통화 뒤 연속 seq를 1MB 이하 묶음으로 API-13에 올림 → API-12 호출 → API-14로 `reviewed`와 녹음 `verified`를 확인한 뒤에만 삭제.
 - **시험**: `tests/server/call/{endCall,chunks,callDetail,recordingProxy,audioBuffer}.test.ts`, `tests/server/internal/{reviewsRun,recordingExpiry}.test.ts`, `tests/server/modules/media/recording.test.ts`, `tests/server/lib/{mixTracks,encodeMp3}.test.ts`, `tests/client/call/chunkBackup.test.ts`. mp3 형식 확인은 `ffprobe`가 필요하다.
+
+## 12. 복기·숙달: 판정·실수 상태 머신·원자 커밋 (S3-2)
+
+- **흐름**(`EndProcessor.processLocked`): ⑤ VERBATIM STT(캐시 `review.json`) → ⑤-2 복기 LLM 분석(`modules/review/reviewRunner.ts`의 `analyzeReview`, 캐시 `review_llm.json`) → ⑥ 원자 커밋(`modules/review/commit.ts`). `live_fallback`이거나 사용자 발화가 0턴이면 LLM을 부르지 않는다. `live_fallback`이면 `STT_FAILED`(하루·계정 종류당 1건).
+- **복기 LLM**(`reviewLlm.ts`): `prompts/review.md`(S0-3 초안 기반, 맨 앞 HTML 주석은 지우고 보냄) + 입력 JSON(전사 턴, 기존 실수, 「다시 말해 보기」 대상). 출력 `{items, repeated, retrieval_results}` Zod strict, 형식 오류는 1회 재호출, 그래도 틀리면 복기 재시도(+10·+20·+30분). 운영 어댑터는 `GeminiLlm.generateJson`(역할 → `models.ts` 텍스트 모델, 단가 `textInPer1M`·`textOutPer1M`). **골든셋 10건 육안 승인은 V2 실통화 뒤**.
+- **동일성**(`identity.ts`): 재발 지목은 알려진 ID + 사용자 VERBATIM 발화 속 증거만. 증거 대조는 낱말 경계 부분 일치(대소문자·문장부호 무시).
+- **졸업**(`graduation.ts`, 순수 함수): `qualified` + 1단계 `self_correct` + 증거 + 앵무새 창(증거 직전 AI 3턴 + 모든 `system_nudge`) Containment `< 0.8` + `verbatim_stt`. 대상(`retrieval_targets`)에만 적용.
+- **신규 실수·물어본 표현**(`askedPhrases.ts`): 실수 최대 5개(중요도 순), 물어본 표현 최대 5개(ULID). 증거 없음·「다시 말해 보기」 응답 구간의 `blocked`·기존 실수와 같은 원문은 버린다.
+- **실수 상태 머신(SM-2)** 전이 주체:
+
+| 전이 | 계기 | 트리거 |
+| :--- | :--- | :--- |
+| `(없음) → due_lecture` | 복기 신규(최대 5개) | `review_new` |
+| `due_call → graduated` | 정상 통화 1단계 스스로 맞힘 + 검증 통과 | `retrieval_stage1_pass` |
+| `due_call → due_call`(`unaided_retry=true`) | 정상 통화 2단계 뒤 맞힘(또는 앵무새 차단), 직전 `false` | `retrieval_stage2_hint` |
+| `due_call → due_lecture` | 정상 통화 실패, 또는 `unaided_retry=true`에서 다시 2단계·실패 | `retrieval_fail` |
+| `graduated → due_lecture` | 정상 통화 재발 | `review_repeat` |
+| 상태 유지 + `origin: interrupted → normal_call` | 정상 통화 재발 | `review_promote` |
+| `due_lecture`·`due_call`·`graduated → dismissed` | 사용자 제외(API-18) | `user_dismiss` |
+| `due_lecture → due_call` | 강의 `ready` 커밋(LectureModule, S4) | `lecture_ready` |
+
+  `recent_events`는 최근 20건만 둔다. 통화 중에는 `Mistake.status`를 바꾸지 않는다(대상 배정은 `retrieval_targets`만).
+- **원자 커밋**(`commit.ts`): 트랜잭션 하나에서 읽기(통화 → 대상·재발 실수 → 정상 통화면 `Progress`·`Plan`)를 모두 끝낸 뒤 쓰기(통화 복기 필드·`Transcript`·`Mistake`·`AskedPhrase`·`Progress`). 이미 `reviewed`면 쓰기 0. `Plan`은 PlanModule의 `modules/plan/read.ts`(`txReadPlan`)를 주입받아 읽기만 한다. 원가: `review_cost_usd`=복기 LLM, `cost_usd`=Live+STT+복기.
+- **실수 API**(`server/api/mistakes.ts` → `modules/review/mistakeApi.ts`): API-16 `GET /api/mistakes?status=`, API-17 `PATCH /api/mistakes/:id`(`natural_phrase`·`reason_ko`만, 쓰기 1), API-18 `POST /api/mistakes/:id/dismiss`(쓰기 1, 다시 제외 409), API-19 `GET /api/mistakes/export`(`onecall.mistakes.v1`), API-20 `GET /api/asked-phrases`. 경로는 세션 uid 아래라 남의 것은 404. GET은 쓰기 0.
+- **클라이언트**: `/mistakes`(`Mistakes.tsx`: 상태별 보기·고치기·제외·내보내기), `/asked-phrases`(`AskedPhrases.tsx`), `/calls/:id`(`CallDetail.tsx`: 정상 통화 여부·받아쓰기·녹음 재생). `api()`가 `PATCH`를 보낸다.
+- **시험**: `tests/server/review/{commit,graduation,parrot,askedPhrases,identity}.test.ts`, `tests/server/api/mistakes.test.ts`, 에뮬레이터 `tests/emu/reviewCommit.emu.test.ts`(`npm run test:emu`, 동시 커밋 5회 → 전환·진도·실수 1회). 시험 전사는 합성 문장만 쓰고 골든셋 원문은 쓰지 않는다.

@@ -144,3 +144,11 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 새 API: `POST /api/calls/:id/end`, `POST /api/calls/:id/chunks`, `GET /api/calls/:id`, `GET /api/calls/:id/recording`. 내부 작업 `reviews/run`·`media/run`이 지연된 복기·녹음 재시도·14일 만료를 맡습니다.
 - 시험은 모의 드라이브·모의 STT·모의 Live만 쓰며 실제 Gemini·드라이브를 부르지 않습니다(`npm test`).
 
+## S3-2 복기·숙달 로컬 시험
+
+통화 복기가 실수 판정·졸업 검증·진도를 한 트랜잭션으로 씁니다(`docs/ARCHITECTURE.md` §12, `docs/adr/ADR-003-…`). 복기 프롬프트 `prompts/review.md`는 초안 프롬프트로 구현했고, 골든셋 10건 육안 승인은 V2 실통화 뒤에 합니다.
+
+- 새 API: `GET /api/mistakes?status=`, `PATCH /api/mistakes/:id`(`natural_phrase`·`reason_ko`), `POST /api/mistakes/:id/dismiss`, `GET /api/mistakes/export`, `GET /api/asked-phrases`.
+- 새 화면: `/mistakes`(실수 목록·고치기·제외·내보내기), `/asked-phrases`(물어본 표현), `/calls/:id`(통화 상세·녹음).
+- `npm test`는 모의 LLM만 씁니다. Firestore 에뮬레이터 동시성 시험은 `npm run test:emu`(Java 11+ 필요, `firebase-tools@15`를 `npx`로 받습니다, 프로젝트 `demo-onecall-emu`).
+

@@ -17,10 +17,14 @@ import type { DriveAuthGuard } from '../media/authGuard.js';
 import { ensureRecording, type RecordingFile, type RecordingSource, type RecordingTarget } from '../media/recording.js';
 import type { MediaDeps } from '../media/types.js';
 import { recordingDocPath } from '../media/paths.js';
+import type { Llm } from '../../adapters/llm.js';
+import { txReadPlan, type PlanTxReader } from '../plan/read.js';
+import { commitReview, type ReviewAnalysis } from '../review/commit.js';
 import {
+  analyzeReview,
   buildFallbackTranscript,
   buildVerbatimTranscript,
-  commitReview,
+  shouldAnalyze,
   type TranscriptBuild,
 } from '../review/reviewRunner.js';
 import type { AudioBufferStore, CallAudioBuffer } from './audioBuffer.js';
@@ -58,14 +62,24 @@ export interface EndProcessorDeps {
   /** 동기 처리 예산(ms). 기본 120초. */
   syncBudgetMs?: number;
   sink?: LogOptions['sink'];
+  /** 복기 LLM(S3-2, `role='review'`). 없으면 실수 탐지를 하지 않는다(로그에 `skipped`). 운영은 항상 준다. */
+  reviewLlm?: Pick<Llm, 'generateJson'>;
+  /** Plan 읽기(PlanModule 함수, 쓰기 없음). 기본 `txReadPlan`. */
+  readPlan?: PlanTxReader;
 }
 
 export type ProcessResult = 'reviewed' | 'pending' | 'not_due' | 'busy';
 
 interface CachedReview {
   build: TranscriptBuild;
+  /** VERBATIM STT 원가. */
   cost_usd: number;
   hasMaterial: boolean;
+}
+
+/** 복기 LLM 결과 캐시(재시도 때 LLM을 다시 부르지 않는다). 분석하지 않았으면 `analysis: null`. */
+interface CachedAnalysis {
+  analysis: ReviewAnalysis | null;
 }
 
 const CALL_END_STATUSES: readonly CallStatus[] = ['ended', 'ended_interrupted'];
@@ -300,21 +314,74 @@ export class EndProcessor {
     }
     if (this.pastDeadline(deadlineAt)) return 'pending';
 
+    // ⑤-2 복기 LLM 분석(S3-2). 이미 한 결과가 있으면 다시 부르지 않는다. `live_fallback`·사용자 발화 0턴은 부르지 않는다.
+    let cachedAnalysis = await buffer.readAux<CachedAnalysis>('review_llm.json');
+    if (cachedAnalysis === null) {
+      let analysis: ReviewAnalysis | null = null;
+      if (shouldAnalyze(review.build)) {
+        if (this.deps.reviewLlm) {
+          try {
+            analysis = await analyzeReview({ db, clock, llm: this.deps.reviewLlm, uid, retrievalTargets: call.retrieval_targets, build: review.build });
+          } catch (error) {
+            log({ stage: 'review_llm', status: 'error', call_id: callId, account_kind: call.account_kind, extra: { error_name: error instanceof Error ? error.name : 'unknown' } }, this.logOptions);
+            await this.recordCommitFailure(buffer, call, error);
+            return 'pending';
+          }
+        } else {
+          log({ stage: 'review_llm', status: 'skipped', call_id: callId, account_kind: call.account_kind }, this.logOptions);
+        }
+      }
+      cachedAnalysis = { analysis };
+      await buffer.writeAux('review_llm.json', cachedAnalysis);
+    }
+    if (review.build.source === 'live_fallback') {
+      // VERBATIM 전사가 없으면 실수 탐지·졸업을 하지 않는다. 경보는 하루·계정 종류당 한 건으로 모인다.
+      await raiseOpsAlert(db, clock, 'STT_FAILED', call.account_kind, 'review on live_fallback transcript').catch(() => undefined);
+    }
+    if (this.pastDeadline(deadlineAt)) return 'pending';
+
     // ⑥ 복기 원자 커밋
+    let commit;
     try {
-      await commitReview(db, clock, uid, callId, { transcript: review.build, hasMaterial: review.hasMaterial, reviewCostUsd: review.cost_usd });
+      commit = await commitReview({ db, clock, readPlan: this.deps.readPlan ?? txReadPlan }, uid, callId, {
+        transcript: review.build,
+        hasMaterial: review.hasMaterial,
+        sttCostUsd: review.cost_usd,
+        analysis: cachedAnalysis.analysis,
+      });
     } catch (error) {
       await this.recordCommitFailure(buffer, call, error);
       return 'pending';
     }
+    const reviewCost = cachedAnalysis.analysis?.cost_usd ?? 0;
     log(
       {
         stage: 'review_commit',
         status: 'ok',
         call_id: callId,
         account_kind: call.account_kind,
-        cost_usd: review.cost_usd,
-        extra: { source: review.build.source, user_turns: review.build.userTurns, turns: review.build.turns.length },
+        cost_usd: review.cost_usd + reviewCost,
+        extra: {
+          source: review.build.source,
+          user_turns: review.build.userTurns,
+          turns: review.build.turns.length,
+          ...(commit.committed
+            ? {
+                qualified: commit.qualified,
+                new_mistakes: commit.new_mistakes,
+                asked_phrases: commit.asked_phrases,
+                graduated: commit.graduated,
+                retry_unaided: commit.retry_unaided,
+                back_to_lecture: commit.back_to_lecture,
+                not_elicited: commit.not_elicited,
+                repeats: commit.repeats,
+                promoted: commit.promoted,
+                rejected_repeats: commit.rejected_repeats,
+                dropped_over_cap: commit.dropped.over_cap,
+                dropped_no_evidence: commit.dropped.evidence_not_found,
+              }
+            : { committed: false }),
+        },
       },
       this.logOptions,
     );

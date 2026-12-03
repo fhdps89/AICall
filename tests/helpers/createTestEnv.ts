@@ -36,6 +36,8 @@ export interface AuthedRequest {
   baseUrl: string;
   get(path: string, init?: RequestInit): Promise<Response>;
   post(path: string, body?: unknown, init?: RequestInit): Promise<Response>;
+  /** PATCH(S3-2 실수 수정). 쓰기 요청이라 Origin·CSRF 헤더가 POST와 같게 붙는다. */
+  patch(path: string, body?: unknown, init?: RequestInit): Promise<Response>;
   close(): Promise<void>;
 }
 
@@ -149,6 +151,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     driveGuard,
     audio,
     stt,
+    reviewLlm: llm,
     ...(options.endTuning ? { endTuning: options.endTuning } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
     call: {
@@ -239,6 +242,18 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
         return fetch(`${baseUrl}${path}`, {
           ...init,
           method: 'POST',
+          headers: requestHeaders,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+      },
+      patch: (path, body, init) => {
+        const requestHeaders = headers(init?.headers, true);
+        if (body !== undefined) {
+          requestHeaders.set('Content-Type', 'application/json');
+        }
+        return fetch(`${baseUrl}${path}`, {
+          ...init,
+          method: 'PATCH',
           headers: requestHeaders,
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         });

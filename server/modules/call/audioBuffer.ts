@@ -70,6 +70,9 @@ function parseInt10(value: string | undefined): number | null {
 }
 
 /** 통화 하나의 버퍼 폴더. 쓰기는 직렬 대기열로 보낸다. */
+/** 버퍼 폴더에 남기는 처리 중간 결과: STT 전사(`review.json`, S3-1)와 복기 LLM 결과(`review_llm.json`, S3-2). */
+export type AuxName = 'review.json' | 'review_llm.json';
+
 export class CallAudioBuffer {
   private tail: Promise<void> = Promise.resolve();
   private pendingChunks = 0;
@@ -317,7 +320,7 @@ export class CallAudioBuffer {
   }
 
   /** STT 결과 같은 복기 중간 산출물(재시도에서 STT를 다시 부르지 않으려고 둔다). 폴더가 지워지면 함께 사라진다. */
-  async readAux<T>(name: 'review.json'): Promise<T | null> {
+  async readAux<T>(name: AuxName): Promise<T | null> {
     const text = await this.readText(name);
     if (text === '') return null;
     try {
@@ -327,7 +330,7 @@ export class CallAudioBuffer {
     }
   }
 
-  async writeAux(name: 'review.json', value: unknown): Promise<void> {
+  async writeAux(name: AuxName, value: unknown): Promise<void> {
     await this.flush();
     await this.ensureDir();
     await fs.writeFile(this.file(name), JSON.stringify(value));

@@ -41,6 +41,8 @@ export interface AppDeps {
   audio?: AudioBufferStore;
   /** VERBATIM STT(S3-1). 운영 Gemini 전사, 시험 모의. */
   stt?: Stt;
+  /** 복기 LLM(S3-2, `generateJson(role='review')`). 운영 Gemini 텍스트 모델, 시험 모의. 없으면 실수 탐지를 하지 않는다. */
+  reviewLlm?: Pick<Llm, 'generateJson'>;
   /** 종료 처리 시험용 조절값: 인코더 선택, 마감 대기, 동기 처리 예산(ms). */
   endTuning?: { encode?: EncodeOptions; graceWait?: (ms: number) => Promise<void>; syncBudgetMs?: number };
   /** 오류 로그를 가로채는 테스트용 출력. */

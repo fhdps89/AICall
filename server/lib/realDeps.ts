@@ -66,6 +66,8 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     // 서버 PCM 임시 버퍼(/tmp/onecall-pcm)와 VERBATIM STT(S3-1). STT 클라이언트도 첫 사용 때 만든다.
     audio: new AudioBufferStore(),
     stt: { transcribeVerbatim: (audio) => new GeminiStt(getAi()).transcribeVerbatim(audio) },
+    // 복기 LLM(S3-2). 클라이언트는 첫 복기 때 만든다.
+    reviewLlm: { generateJson: (req) => new GeminiLlm(getAi()).generateJson(req) },
     call: {
       llm: { countTokens: (req) => new GeminiLlm(getAi()).countTokens(req) },
       createLiveEngine: () => createGeminiLiveEngine({ ai: getAi(), clock }),
