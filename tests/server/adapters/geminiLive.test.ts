@@ -129,7 +129,7 @@ describe('reconnectBackoffMs', () => {
 });
 
 describe('GeminiLlm (countTokens only in S2-1)', () => {
-  it('counts tokens with the live role model and rejects unusable answers', async () => {
+  it('counts tokens with the countTokens-capable text model and rejects unusable answers', async () => {
     const calls: unknown[] = [];
     const llm = new GeminiLlm({
       models: {
@@ -140,7 +140,7 @@ describe('GeminiLlm (countTokens only in S2-1)', () => {
       },
     } as never);
     await expect(llm.countTokens({ role: 'live', text: 'hello' })).resolves.toBe(321);
-    expect(calls).toEqual([{ model: MODEL_IDS.live, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }]);
+    expect(calls).toEqual([{ model: MODEL_IDS.text, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }]);
 
     const broken = new GeminiLlm({ models: { countTokens: () => Promise.resolve({}) } } as never);
     await expect(broken.countTokens({ role: 'live', text: 'x' })).rejects.toThrow(/totalTokens/);

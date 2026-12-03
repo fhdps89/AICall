@@ -43,3 +43,4 @@
 - 2026-12-03 S2-1: `InstructionBuilder`(`modules/call/instructionBuilder.ts`, English-only 블록·한글/장면 선택 문구 검증기·SHA-256 해시·킥오프)와 고정 규칙 `prompts/coach_instruction_en.md`, 수신 판정 `domain/instructionReceipt.ts`(0.9배 미만만 실패, `RECEIPT_CHECK_MODE='pass_when_missing'` `[미확인]`), 원가 `domain/liveCost.ts`(구 앱 누적기·원가식 이식, 재연결 승계·실패 통화 집계), `ADR-001`, 테스트 4종(+geminiLive 가짜 SDK 시험), `spikes/s2-1/instruction-question.ts`(실호출 스크립트, 실행하지 않음).
 - 2026-12-03 S2-1: 유효 목록 조립(`effectiveLessons.ts`)은 이 단계에 만들지 않았다. `InstructionBuilder`는 호출자가 넘기는 활성 목록(기본 과 + 사용자 주제)을 `lessonPace`로 고른다. 실제 Gemini 호출은 하지 않았고 Gemini 4 Live 단가는 `[미확인]`(구 앱 값 사본)이다.
 
+- 2026-12-03 S2-1: 지시서 질문 실호출이 `models/gemini-4-live`의 countTokens 400으로 멈췄다. `COUNT_TOKENS_MODEL_ID`는 countTokens를 받는 `gemini-3.8-flash`로 두고, Live 통화 모델 `gemini-4-live`는 바꾸지 않았다. README에 S2-1 실행법을 추가했다.

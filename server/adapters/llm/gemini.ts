@@ -1,6 +1,6 @@
 import type { GoogleGenAI } from '@google/genai';
 import type { Llm } from '../llm.js';
-import { modelIdForRole } from '../models.js';
+import { COUNT_TOKENS_MODEL_ID } from '../models.js';
 
 /** 시험에서 가짜로 갈아 끼울 수 있게 SDK의 쓰는 부분만 좁힌 모양. */
 export type GeminiModelsClient = Pick<GoogleGenAI, 'models'>;
@@ -27,7 +27,7 @@ export class GeminiLlm implements Llm {
 
   async countTokens(req: { role: 'live'; text: string }): Promise<number> {
     const response = await this.ai.models.countTokens({
-      model: modelIdForRole(req.role),
+      model: COUNT_TOKENS_MODEL_ID,
       contents: [{ role: 'user', parts: [{ text: req.text }] }],
     });
     const total = response.totalTokens;

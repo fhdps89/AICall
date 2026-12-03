@@ -119,3 +119,16 @@ npm start
 - 선택: `ONCALL_V2_DRIVE_FOLDER_ID` — `system_state/drive`에 루트가 없을 때만 루트 `원콜V2`의 시작값으로 한 번 쓴다. 없으면 루트 폴더를 이름으로 찾거나 만든다.
 - 이미 정한 값: `DRIVE_VERIFY_SHA256_MODE='required'`, `ORPHAN_ALERT_CODE=null`(로그+감사만).
 
+## S2-1 어댑터·지시서
+
+Live 엔진 어댑터와 `InstructionBuilder`다. 게시 진입점(루트 `server.ts`, `index.html`, `npm start`)은 바꾸지 않는다. 자동 테스트는 모의·가짜 SDK만 쓴다(`npm test`).
+
+지시서 질문 실호출(수용 기준 7)은 한 번만 실행한다.
+
+```
+npx tsx spikes/s2-1/instruction-question.ts
+```
+
+키는 `ONCALL_V2_GEMINI_API_KEY`를 먼저 보고, 없으면 `GEMINI_API_KEY`를 쓴다. 결과는 한 줄이다.
+
+`gemini-4-live`는 Live 통화에만 쓰고, `countTokens`는 지원하지 않는다. 지시서 토큰 수는 `COUNT_TOKENS_MODEL_ID`(`gemini-3.8-flash`)의 countTokens로 센다. 오프라인 토큰 추정은 쓰지 않는다.
