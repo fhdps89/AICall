@@ -25,6 +25,7 @@ export function endProcessorFor(deps: AppDeps): EndProcessor | undefined {
       ...(deps.endTuning?.graceWait ? { graceWait: deps.endTuning.graceWait } : {}),
       ...(deps.endTuning?.syncBudgetMs !== undefined ? { syncBudgetMs: deps.endTuning.syncBudgetMs } : {}),
       ...(deps.sink ? { sink: deps.sink } : {}),
+      ...(deps.reviewLlm ? { reviewLlm: deps.reviewLlm } : {}),
     });
     processors.set(deps, processor);
   }

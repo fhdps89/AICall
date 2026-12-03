@@ -1,27 +1,24 @@
-import { Timestamp } from 'firebase-admin/firestore';
-import type { CallSession, Transcript, TranscriptTurn } from '../../../shared/types/entities.js';
+import type { Mistake, Transcript, TranscriptTurn } from '../../../shared/types/entities.js';
 import type { Clock } from '../../adapters/clock.js';
+import type { Llm } from '../../adapters/llm.js';
 import type { VerbatimResult } from '../../adapters/stt.js';
-import { assertTransition, InvalidTransitionError, isQualified } from '../../domain/stateMachines.js';
-import { assertOwnedKeys, txCreateValidated, txUpdateValidated, type Db, type OwnedPatch } from '../../lib/firestore.js';
-import { CallSessionSchema, TranscriptSchema } from '../../lib/schema/index.js';
+import type { Db } from '../../lib/firestore.js';
+import { MistakeSchema } from '../../lib/schema/index.js';
 import type { LiveEntry } from '../call/audioBuffer.js';
 import { userPosToCallMs, type UserTimeline } from '../call/materialMix.js';
-import { callDocPath, transcriptDocPath } from '../call/paths.js';
+import type { ReviewAnalysis } from './commit.js';
+import { selectKnownMistakes } from './identity.js';
+import { mistakesCollectionPath } from './paths.js';
+import { runReviewLlm, type KnownMistake } from './reviewLlm.js';
 
 /**
- * 복기 진입점(S3-1 최소 구현). 실수 판정(`S3-2`)은 아직 없다: 이 단계는 전사(사용자 VERBATIM + AI Live 출력 + 서버 주입 턴)를 만들고,
- * `qualified`를 판정하고, `ended`/`ended_interrupted` → `reviewed`로 실수 0건 커밋한다. `Progress`·`Mistake`·`Plan`은 쓰지 않는다.
- * 전사 본문은 로그에 쓰지 않는다.
+ * 복기 진입점. 순서: 전사 만들기(사용자 VERBATIM + AI Live 출력 + 서버 주입 턴, S3-1) → 복기 LLM 분석(`analyzeReview`, S3-2)
+ * → 원자 커밋(`commit.ts`: `qualified` 판정, 실수 탐지·재발·졸업, `AskedPhrase`, `Progress` 누적, `reviewed` 전환).
+ * `live_fallback` 전사나 사용자 발화가 없는 전사는 LLM을 부르지 않는다(실수 탐지·졸업 0건). 전사 본문은 로그에 쓰지 않는다.
  */
 
 /** 이 이상 사용자 단어 사이가 비면 다른 발화(턴)로 나눈다. 에코 게이트로 AI가 말하는 동안은 프레임이 오지 않아 턴 경계가 이 틈으로 드러난다. */
 export const USER_TURN_GAP_MS = 1500;
-
-type ReviewOwnedKeys = 'status' | 'qualified' | 'user_turns' | 'retrieval_missed' | 'retrieval_results' | 'review_cost_usd' | 'cost_usd';
-const REVIEW_OWNED_KEYS: readonly ReviewOwnedKeys[] = [
-  'status', 'qualified', 'user_turns', 'retrieval_missed', 'retrieval_results', 'review_cost_usd', 'cost_usd',
-];
 
 export interface TranscriptBuild {
   source: Transcript['source'];
@@ -110,7 +107,7 @@ export function buildVerbatimTranscript(args: {
   return { source: 'verbatim_stt', turns: sortAndNumber(drafts), userTurns };
 }
 
-/** STT를 못 썼을 때(실패·사용자 음성 없음): Live가 적은 사용자 말과 AI 말을 그대로 싣는다. 이 전사로는 실수 탐지·졸업을 하지 않는다(S3-2). */
+/** STT를 못 썼을 때(실패·사용자 음성 없음): Live가 적은 사용자 말과 AI 말을 그대로 싣는다. 이 전사로는 실수 탐지·졸업을 하지 않는다. */
 export function buildFallbackTranscript(live: readonly LiveEntry[]): TranscriptBuild {
   const drafts = nonUserDrafts(live);
   let userTurns = 0;
@@ -123,50 +120,47 @@ export function buildFallbackTranscript(live: readonly LiveEntry[]): TranscriptB
   return { source: 'live_fallback', turns: sortAndNumber(drafts), userTurns };
 }
 
-export interface ReviewCommitInput {
-  transcript: TranscriptBuild;
-  /** 녹음·사용자 음성·AI 음성 어느 것이든 있었는가. 없으면 `qualified=false`. */
-  hasMaterial: boolean;
-  reviewCostUsd: number;
+/** 사용자 실수 전체(본인 경로). 복기 LLM 입력과 동일성 판정에 쓴다. 트랜잭션 밖의 읽기다(커밋 때 손댈 문서는 다시 읽는다). */
+export async function listUserMistakes(db: Pick<Db, 'list'>, uid: string): Promise<Mistake[]> {
+  const rows = await db.list(mistakesCollectionPath(uid));
+  return rows.map((row) => MistakeSchema.parse(row.data) as Mistake);
 }
 
-export type ReviewCommitResult = { committed: true; qualified: boolean } | { committed: false };
+function toKnown(mistake: Mistake): KnownMistake {
+  return {
+    mistake_id: mistake.mistake_id,
+    user_phrase: mistake.user_phrase,
+    natural_phrase: mistake.natural_phrase,
+    category: mistake.category,
+    status: mistake.status,
+  };
+}
+
+/** 이 전사로 실수 탐지를 하는가: VERBATIM 전사이고 사용자 발화가 1턴 이상. */
+export function shouldAnalyze(build: TranscriptBuild): boolean {
+  return build.source === 'verbatim_stt' && build.userTurns > 0;
+}
 
 /**
- * 복기 원자 커밋. 트랜잭션 안에서 `status`가 `ended`/`ended_interrupted`인지 읽고 확인한 뒤 통화 복기 필드와 전사를 한 번에 쓴다.
- * 이미 `reviewed`면 아무것도 쓰지 않고 `committed:false`(`reviews/run`과 `/end`가 동시에 와도 전환은 한 번이다).
+ * 복기 LLM 분석. 입력은 전사 턴, 기존 실수(열린 실수 + 최근 졸업 + 제외한 실수), 이번 통화의 「다시 말해 보기」 대상.
+ * `shouldAnalyze`가 거짓이면 null(LLM 호출 0회). LLM 형식 오류가 두 번이면 던진다.
  */
-export async function commitReview(db: Db, clock: Clock, uid: string, callId: string, input: ReviewCommitInput): Promise<ReviewCommitResult> {
-  const path = callDocPath(uid, callId);
-  return db.runTransaction(async (tx) => {
-    const data = await tx.get(path);
-    if (data === null) {
-      throw new InvalidTransitionError('SM-1', null, 'reviewed');
-    }
-    const call = CallSessionSchema.parse(data) as CallSession;
-    if (call.status === 'reviewed') {
-      return { committed: false } as const;
-    }
-    assertTransition('SM-1', call.status, 'reviewed');
-    const qualified = input.hasMaterial && isQualified({ duration_sec: call.duration_sec, status: call.status });
-    const patch: OwnedPatch<CallSession, ReviewOwnedKeys> = {
-      status: 'reviewed',
-      qualified,
-      user_turns: input.transcript.userTurns,
-      retrieval_missed: false,
-      retrieval_results: [],
-      review_cost_usd: input.reviewCostUsd,
-      cost_usd: call.live_cost_usd + input.reviewCostUsd,
-    };
-    assertOwnedKeys(patch, REVIEW_OWNED_KEYS);
-    txUpdateValidated(tx, CallSessionSchema, path, patch);
-    const transcript: Transcript = {
-      call_id: callId,
-      source: input.transcript.source,
-      turns: input.transcript.turns,
-      created_at: Timestamp.fromDate(clock.now()),
-    };
-    txCreateValidated(tx, TranscriptSchema, transcriptDocPath(uid, callId), transcript);
-    return { committed: true, qualified } as const;
+export async function analyzeReview(args: {
+  db: Pick<Db, 'list'>;
+  clock: Clock;
+  llm: Pick<Llm, 'generateJson'>;
+  uid: string;
+  retrievalTargets: readonly string[];
+  build: TranscriptBuild;
+}): Promise<ReviewAnalysis | null> {
+  if (!shouldAnalyze(args.build)) return null;
+  const all = await listUserMistakes(args.db, args.uid);
+  const known = selectKnownMistakes(all, args.clock.now()).map(toKnown);
+  const byId = new Map(all.map((mistake) => [mistake.mistake_id, mistake]));
+  const targets = args.retrievalTargets.flatMap((id) => {
+    const mistake = byId.get(id);
+    return mistake ? [toKnown(mistake)] : [];
   });
+  const result = await runReviewLlm(args.llm, { turns: args.build.turns, knownMistakes: known, retrievalTargets: targets });
+  return { output: result.output, cost_usd: result.cost_usd, knownMistakes: known };
 }

@@ -125,3 +125,58 @@ export interface CallDetailResponse {
   transcript: CallDetailTranscript | null;
   recording: CallDetailRecording | null;
 }
+
+/** API-16 목록·API-17 응답의 실수 한 건. 내부 식별자(uid)와 상태 이력(`recent_events`)은 싣지 않는다. 시각은 ISO 8601. */
+export interface MistakeView {
+  mistake_id: string;
+  category: 'grammar' | 'blocked' | 'korean_fallback' | 'too_simple';
+  user_phrase: string;
+  natural_phrase: string;
+  reason_ko: string;
+  origin: 'normal_call' | 'interrupted';
+  status: 'due_lecture' | 'due_call' | 'graduated' | 'dismissed';
+  unaided_retry: boolean;
+  repeat_count: number;
+  source_call_id: string;
+  last_tested_at: string | null;
+  last_recurred_at: string | null;
+  graduated_at: string | null;
+  last_lecture_date: KstDate | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** API-16 응답. 최근에 만든 것부터. */
+export interface MistakesResponse {
+  mistakes: MistakeView[];
+}
+
+/** API-17 응답. */
+export interface MistakeResponse {
+  mistake: MistakeView;
+}
+
+/** API-19 표준 JSON 내보내기. 실수 전체(제외한 것 포함)와 상태 이력. */
+export interface MistakesExport {
+  format: 'onecall.mistakes.v1';
+  exported_at: string;
+  mistakes: Array<
+    MistakeView & {
+      recent_events: Array<{ at: string; call_id: string | null; from: MistakeView['status'] | null; to: MistakeView['status']; trigger: string }>;
+    }
+  >;
+}
+
+/** API-20 응답의 물어본 표현 한 건. */
+export interface AskedPhraseView {
+  id: string;
+  korean_text: string;
+  english_phrase: string;
+  call_id: string;
+  created_at: string;
+}
+
+/** API-20 응답. 최근 것부터. */
+export interface AskedPhrasesResponse {
+  asked_phrases: AskedPhraseView[];
+}

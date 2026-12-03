@@ -30,7 +30,7 @@ export function readCsrfToken(): string {
  * 2xx 외에는 ApiRequestError(상태, 코드, 한국어 메시지)를 던진다. 204는 undefined.
  * 이메일·토큰·쿠키 값은 어디에도 기록하지 않는다.
  */
-export async function api<T = undefined>(path: string, init: { method?: 'GET' | 'POST'; body?: unknown } = {}): Promise<T> {
+export async function api<T = undefined>(path: string, init: { method?: 'GET' | 'POST' | 'PATCH'; body?: unknown } = {}): Promise<T> {
   const method = init.method ?? 'GET';
   const headers: Record<string, string> = {};
   if (method !== 'GET') {

@@ -59,3 +59,6 @@
 - 2026-12-03 S3-1: 클라이언트 `chunkBackup.ts`(IndexedDB `call_id+seq`, 1MB 묶음, 서버 확인 뒤 삭제)와 `CallScreen` 최소 연결. 의존성 `@breezystack/lamejs` 추가(`lamejs` 1.2.1이 Node ESM에서 `MPEGMode is not defined`로 실패). `server/index.ts`는 인코더가 하나도 없으면 기동하지 않는다.
 - 2026-12-03 S3-1: `PROJECT_CONTEXT.md`의 S2-2 「아직 커밋·PR 전」 문구를 PR #104 머지(`3bd1391`)·AIS 게시 반영으로 고쳤다. `reviewsRunStuck.test.ts`의 「종료된 통화는 건드리지 않는다」 기대값을 S3-1 동작(복기됨, `qualified=false`)에 맞췄다.
 
+## 2026-12-04 KST (S3-2)
+- 2026-12-04 S3-2: 복기 판정·졸업 검증·원자 커밋. `modules/review/{reviewLlm,identity,graduation,askedPhrases,commit,mistakeApi,paths}.ts`, `modules/plan/read.ts`(Plan 읽기 전용 함수), `GeminiLlm.generateJson`, `MockLlm` 대본형 `generateJson`. 복기 LLM 결과는 `review_llm.json`에 캐시, `review_cost_usd`는 복기 LLM 원가만(`cost_usd`=Live+STT+복기). `prompts/review.md`는 초안 프롬프트로 구현했고 골든셋 10건 육안 승인은 V2 실통화 뒤로 미뤘다.
+- 2026-12-04 S3-2: 실수 API(API-16~20, `server/api/mistakes.ts`)와 화면 `/mistakes`·`/asked-phrases`·`/calls/:id`, `ADR-003`. 에뮬레이터 동시성 시험 `npm run test:emu`(`vitest.emu.config.ts`, `tests/emu/`)를 새로 만들었다.

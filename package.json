@@ -9,6 +9,7 @@
   "scripts": {
     "test": "vitest run",
     "test:rules": "npx --yes firebase-tools@15 emulators:exec --only firestore --project demo-onecall-rules \"vitest run --config vitest.rules.config.ts\"",
+    "test:emu": "npx --yes firebase-tools@15 emulators:exec --only firestore --project demo-onecall-emu \"vitest run --config vitest.emu.config.ts\"",
     "typecheck": "tsc --noEmit && tsc --noEmit -p client/tsconfig.json && tsc --noEmit -p client/tsconfig.node.json",
     "build": "tsc -p tsconfig.build.json",
     "build:client": "vite build --config client/vite.config.ts",

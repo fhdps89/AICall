@@ -146,10 +146,29 @@ describe('GeminiLlm (countTokens only in S2-1)', () => {
     await expect(broken.countTokens({ role: 'live', text: 'x' })).rejects.toThrow(/totalTokens/);
   });
 
-  it('other methods are not implemented yet', async () => {
+  it('chatWithTools is not implemented yet', async () => {
     const llm = new GeminiLlm({} as never);
-    await expect(llm.generateJson({ role: 'review', prompt: 'p', schema: {}, timeoutMs: 1 })).rejects.toThrow('not implemented in S2-1');
     await expect(llm.chatWithTools({ role: 'coach', messages: [], tools: [] })).rejects.toThrow('not implemented in S2-1');
+  });
+
+  it('generateJson (S3-2) asks the role model for JSON, prices text tokens, and rejects non-JSON', async () => {
+    const requests: Array<{ model: string; config?: { responseMimeType?: string } }> = [];
+    const ok = new GeminiLlm({
+      models: {
+        generateContent: async (req: { model: string; config?: { responseMimeType?: string } }) => {
+          requests.push(req);
+          return { text: '{"items":[]}', usageMetadata: { promptTokenCount: 1_000_000, candidatesTokenCount: 1_000_000 } };
+        },
+      },
+    } as never);
+    const result = await ok.generateJson<{ items: unknown[] }>({ role: 'review', prompt: 'p', schema: {}, timeoutMs: 1000 });
+    expect(result.data).toEqual({ items: [] });
+    expect(result.cost_usd).toBeCloseTo(PRICING_RATES.textInPer1M + PRICING_RATES.textOutPer1M);
+    expect(requests[0]?.model).toBe(modelIdForRole('review'));
+    expect(requests[0]?.config?.responseMimeType).toBe('application/json');
+
+    const bad = new GeminiLlm({ models: { generateContent: async () => ({ text: 'not json' }) } } as never);
+    await expect(bad.generateJson({ role: 'review', prompt: 'p', schema: {}, timeoutMs: 1000 })).rejects.toThrow(/not JSON/);
   });
 });
 

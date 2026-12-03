@@ -70,6 +70,8 @@ export function Home() {
         통화 시작
       </button>
       <p>
+        <a href="/mistakes" onClick={(event) => { event.preventDefault(); navigate('/mistakes'); }}>내 실수</a> ·{' '}
+        <a href="/asked-phrases" onClick={(event) => { event.preventDefault(); navigate('/asked-phrases'); }}>물어본 표현</a> ·{' '}
         <a href="/settings" onClick={(event) => { event.preventDefault(); navigate('/settings'); }}>설정</a>
       </p>
     </main>

@@ -6,6 +6,7 @@ import type { AppDeps } from './api/deps.js';
 import { createErrorHandler } from './api/errors.js';
 import { createHealthRouter } from './api/health.js';
 import { createHomeRouter } from './api/home.js';
+import { createMistakesRouter } from './api/mistakes.js';
 import { requireAllowedOrigin } from './api/middleware/origin.js';
 import { createAuthChain } from './api/middleware/chain.js';
 import { createSessionRouter } from './api/session.js';
@@ -69,6 +70,7 @@ export function createApp({ version, requestMeter, deps, callService }: CreateAp
       createAccountRouter(deps),
       createHomeRouter(deps),
       createCallsRouter(deps, callService ?? createCallService(deps)),
+      createMistakesRouter(deps),
     );
     app.use('/internal', logBaseUrl, createInternalRouter(deps));
     app.use(createErrorHandler(deps.clock, deps.sink));
