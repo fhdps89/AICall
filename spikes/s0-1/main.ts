@@ -162,9 +162,12 @@ function createServerGoogleGenAI(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({ apiKey: key });
 }
 
-function createModelProber(clock: Clock) {
+export function createModelProber(
+  clock: Clock,
+  createClient: (apiKey: string) => GoogleGenAI = createServerGoogleGenAI,
+) {
   return async (apiKey: string): Promise<ModelProbeResponse> => {
-    const ai = createServerGoogleGenAI(apiKey);
+    const ai = createClient(apiKey);
     const results: ModelProbeItem[] = [];
     let ttsSpeechRate: TtsSpeechRateSummary | null = null;
 
@@ -386,8 +389,11 @@ function buildOptionalDriveSpikeDeps(
   };
 }
 
-function buildGeminiConnectLive(apiKey: string): ConnectLiveFn {
-  const ai = createServerGoogleGenAI(apiKey);
+export function buildGeminiConnectLive(
+  apiKey: string,
+  createClient: (apiKey: string) => GoogleGenAI = createServerGoogleGenAI,
+): ConnectLiveFn {
+  const ai = createClient(apiKey);
   return async (opts) => {
     let currentSession: Session | null = null;
     const session = await ai.live.connect({
