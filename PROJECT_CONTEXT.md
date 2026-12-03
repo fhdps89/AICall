@@ -1,12 +1,13 @@
 # 원콜 V2 프로젝트 맥락
 
-정본 문서는 아래 두 개다. 이 파일은 현재 상태 요약이며, 어긋나면 설계서 v1.8과 업무지시서 v2.0을 따른다.
+정본 문서는 아래 두 개다. 이 파일은 현재 상태 요약이며, 어긋나면 설계서 v1.8과 업무지시서 v2.0을 따른다. 변경 이력은 `docs/history/changelog.md`, 구조는 `docs/ARCHITECTURE.md`, 결정 이유는 `docs/adr/`에 있다.
 - `docs/design/원콜_제로베이스_설계서_v1.8.md`: 설계서(v1.6 찬식님 승인, v1.7 Claude CLI 검토, v1.8 찬식님 결정 TG 4512 11건 반영).
 - 업무지시서 v2.0(`docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`, `..._Part2_§4_S0-1-S3-3.md`, `..._Part3_§4_S4-1-S7_§5-§6.md`): 코딩 모델용 최종 정본(`docs/design/원콜V2_업무지시서_v1.1.md`는 구버전 참고용).
 
 ## 현재 상태
-- S1-1 골격·CI(2026-12-03 KST, Draft PR, 브랜치 `el/s1-1-skeleton`): `server/index.ts`(기동 검사 fail-closed·`version.txt`·부팅 로그 버전, 기본 포트 8081, `npm run serve:v2`), `server/app.ts`, `GET /api/health`(`version.txt` 값, 없으면 `unknown`), `server/logger.ts`(7개 고정 필드·금지 키 제거·uid 해시 8자), `server/lib/kstDate.ts`(`kstDate`·`kstAt`), `client/` Vite+React 빈 앱, `server/smoke.ts`(`npm run smoke`), `.github/workflows/ci.yml`(PR 검증, main push 때 `version.txt` 자동 커밋은 S1 묶음 머지 뒤 확인), `tests/server/architecture.test.ts`(§1.4 정적 가드 7종). 게시 진입점(루트 `server.ts`, `npm start`/`dev` = `tsx server.ts`)과 루트 `index.html`은 바꾸지 않았고 새 서버는 스파이크와 연결하지 않았다. `npm run build`는 서버 `tsc`만, 클라이언트는 `npm run build:client`. 가드 6(전체 저장소 금지어)은 `tests/`·`docs/`·`*.md`를 검사에서 뺐다(설계 문서가 금지어를 금지 문구로 적음). 머지·재게시는 찬식님 지시(t771u)에 따라 검증 뒤 진행한다.
-- S1-2 데이터 계층(2026-12-03 KST, Draft PR, 브랜치 `el/s1-2-data-layer`, 선행 S1-1 머지됨): `shared/types/`(§3.1·§3.4), `server/lib/schema/`(엔티티별 Zod strict), `server/lib/firestore.ts`(`Db`·`OwnedPatch`·`RequestMeter`·`MeteredDb`: 요청별 `fs_reads`·`fs_writes` 로그, GET 쓰기 시 `WriteOnGetError`), `inMemoryDb.ts`, `ulid.ts`, `keys.ts`, `server/internal/opsAlerts.ts`(`raiseOpsAlert`, 생성 전용·이메일 제거), `server/domain/{lessonPace,planValidation,curricula,stateMachines}.ts`, `server/modules/{plan/defaults,review/progressDefaults}.ts`, `curricula/{us_travel,opic}.json`, `firestore.indexes.json`, `firebase.json`(에뮬레이터 8085), `tests/helpers/createTestEnv.ts`, 규칙 테스트 `npm run test:rules`(에뮬레이터·Java 필요, `npm test`에서는 제외). `firestore.rules`는 전면 거부 그대로이며 `aicall-v2`에 게시하지 않았다. 게시 진입점(루트 `server.ts`, `index.html`)은 바꾸지 않았다.
+- **S1-3 인증·온보딩**(2026-12-03 KST, Draft PR, 브랜치 `el/s1-3-auth-onboarding`, 선행 S1-1·S1-2 머지됨): Google 로그인 1종, 세션 쿠키 `__Host-onecall_session`(14일 `HttpOnly·Secure·SameSite=Lax`)·CSRF 이중 제출 쿠키 `__Host-csrf_token`·모든 쓰기 `/api` 요청의 Origin 허용 목록(`Origin` 없음·`null` 거부)·로그인 시 `auth_time` 5분 검사, 초대 명단(`beta_invites`, 이메일 소문자 비교), 가입(`POST /api/account`: 계정 + Progress 2 + Plan 2, 쓰기 5건, `real` 상한 11, 12번째는 `403 ACCOUNT_LIMIT`), 녹음 동의·철회(철회 시각 필드 없음)·목록 전환, `GET /api/home`(쓰기 0)·`POST /api/home/seen`(하루 첫 호출만 쓰기 1), 내부 API `POST /internal/test-accounts`(`kind=test`, 쓰기 5)·`/internal/beta-invites`(`X-Internal-Secret`, 실패는 404), 클라이언트 `Login·Onboarding·Home·Settings`, `ADR-005`(동시 가입 시 상한 11 보호는 `[미확인]`, `TODO(S1-3 emu)`). 인증은 `AuthAdapter`(Firebase Admin 구현 + 결정론적 모의)로 분리했다. `createApp`은 `deps`를 줄 때만 인증·계정 라우트를 올리고(health 테스트는 `{version}`만), 운영 의존성은 `startServer` 때 만든다(Firebase 초기화는 첫 사용 때). 새 서버는 `npm run serve:v2`(8081)로만 돌고 게시 진입점(루트 `server.ts`, `npm start`/`dev` = `tsx server.ts`)과 루트 `index.html`은 그대로다. 동의 문구·`CONSENT_VERSION` 정본은 `shared/consent.ts`(클라이언트도 씀)이고 `server/config/consent.ts`가 다시 내보낸다. 로컬 시험·환경 변수 이름은 README 「S1-3 로그인·가입 로컬 시험」.
+- S1-1 골격·CI(2026-12-03 KST, 브랜치 `el/s1-1-skeleton`, PR #99로 머지됨): `server/index.ts`(기동 검사 fail-closed·`version.txt`·부팅 로그 버전, 기본 포트 8081, `npm run serve:v2`), `server/app.ts`, `GET /api/health`(`version.txt` 값, 없으면 `unknown`), `server/logger.ts`(7개 고정 필드·금지 키 제거·uid 해시 8자), `server/lib/kstDate.ts`(`kstDate`·`kstAt`), `client/` Vite+React 빈 앱, `server/smoke.ts`(`npm run smoke`), `.github/workflows/ci.yml`(PR 검증, main push 때 `version.txt` 자동 커밋은 S1 묶음 머지 뒤 확인), `tests/server/architecture.test.ts`(§1.4 정적 가드 7종). 게시 진입점(루트 `server.ts`, `npm start`/`dev` = `tsx server.ts`)과 루트 `index.html`은 바꾸지 않았고 새 서버는 스파이크와 연결하지 않았다. `npm run build`는 서버 `tsc`만, 클라이언트는 `npm run build:client`. 가드 6(전체 저장소 금지어)은 `tests/`·`docs/`·`*.md`를 검사에서 뺐다(설계 문서가 금지어를 금지 문구로 적음). 머지·재게시는 찬식님 지시(t771u)에 따라 검증 뒤 진행한다.
+- S1-2 데이터 계층(2026-12-03 KST, 브랜치 `el/s1-2-data-layer`, PR #100으로 머지됨): `shared/types/`(§3.1·§3.4), `server/lib/schema/`(엔티티별 Zod strict), `server/lib/firestore.ts`(`Db`·`OwnedPatch`·`RequestMeter`·`MeteredDb`: 요청별 `fs_reads`·`fs_writes` 로그, GET 쓰기 시 `WriteOnGetError`), `inMemoryDb.ts`, `ulid.ts`, `keys.ts`, `server/internal/opsAlerts.ts`(`raiseOpsAlert`, 생성 전용·이메일 제거), `server/domain/{lessonPace,planValidation,curricula,stateMachines}.ts`, `server/modules/{plan/defaults,review/progressDefaults}.ts`, `curricula/{us_travel,opic}.json`, `firestore.indexes.json`, `firebase.json`(에뮬레이터 8085), `tests/helpers/createTestEnv.ts`, 규칙 테스트 `npm run test:rules`(에뮬레이터·Java 필요, `npm test`에서는 제외). `firestore.rules`는 전면 거부 그대로이며 `aicall-v2`에 게시하지 않았다. 게시 진입점(루트 `server.ts`, `index.html`)은 바꾸지 않았다.
 - Live 엔진 모델(2026-12-03 12:11 KST, 찬식님 t752u): Gemini 4 Live와 3.8 Live를 비교하지 않고, Live 통화 엔진이 쓰는 모델 ID를 `gemini-3.8-live`에서 `gemini-4-live`로 바꾼다. STT(`gemini-3.5-transcribe`)와 TTS(`gemini-3.8-flash-tts`), 텍스트(`gemini-3.8-flash`)는 그대로다. Live Translate는 쓰지 않는다. 설계서 v1.8·업무지시서의 `gemini-3.8-live` 문구는 당시 설계 기록이라 이번 변경에서 고치지 않는다. 머지·다시 게시는 찬식님 승인 후에만 한다.
 - 저장소 운반(2026-12-03 09:00 KST, t738s3659): AIS가 다른 GitHub 저장소로 재연결되지 않아, `fhdps89/AICall` `main`에 `AICall-V2` `03cfbf8` 트리를 일반 커밋으로 올렸다. 구 앱 백업은 `backup/v2.10.0-pre-v2-20261203`와 태그 `v2.10.0-final`(`b167296`). 롤백은 그 내용을 다시 머지한 뒤 AIS Pull+Republish. AIS 앱이 필요로 하는 `metadata.json`(이름·`MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API`)만 구 트리에서 유지했다. 구 Firebase 프로젝트에 묶인 `firebase-applet-config.json`은 넣지 않았다(V2는 `aicall-v2`와 AIS Secrets).
 - AIS Republish 대화상자(2026-12-03, t742s3689): V2 트리 Pull 뒤 「This app uses a legacy Gemini API configuration」이 뜬다. `metadata.json`은 구 v2.10.0(대화상자 없이 게시됨)과 같다. 1순위 원인: V2는 `new GoogleGenAI({ apiKey })`만 쓰고 `process.env.API_KEY`/`process.env.GEMINI_API_KEY` 리터럴이 없으며, 키 이름도 `ONCALL_V2_GEMINI_API_KEY`·`GEMINI_API_KEY`뿐이다. 구 `server.ts` `GEMINI_KEY_NAMES`는 `GEMINI_API_KEY`, `API_KEY` 등 AIS 관례 이름을 같은 파일에 두었다. 공식 문서(https://aistudio.google.com/docs/aistudio-build-mode)는 서버 측 `GEMINI_API_KEY`와, 2026-05-14 이전 앱은 Gemini 기능을 고칠 때 에이전트가 코드를 권장 서버 측 방식으로 올린다고 한다. 수정: `ONCALL_V2_GEMINI_API_KEY` 우선은 유지하고, 뒤에 `GEMINI_API_KEY`·`API_KEY`·`GOOGLE_API_KEY`·`GOOGLE_GENAI_API_KEY`를 읽으며, 생성자 옆에 `process.env.GEMINI_API_KEY`·`process.env.API_KEY` 리터럴을 둔다. 「Update app」은 코드를 자동 수정하므로 누르지 않는다. 2순위 후보: `@google/genai`가 구 트리 `2.24.0`이 아니라 `1.52.0`인 점(이번 최소 수정에는 포함하지 않음).
@@ -16,7 +17,7 @@
 - 배포 대상(t735s3634): 기존 AIS 앱 https://aicall.ai.studio/ . 올리면 지금 사용자 앱은 내려간다.
 - PR #1(`englead/v2-docs-20261202`)이 2026-12-02 22:48 KST `main`에 머지됨(`f2070c5`).
 - 녹음 동의 문구(내 목소리 + AI 목소리 한 트랙)는 2026-12-02 22:47 KST 원안 승인됨.
-- S0 묶음(S0-1·S0-2·S0-3) 코드·테스트 최종 수정 완료(찬식님 승인 1회). 묶음 머지는 끝 PR #5 하나로 찬식님이 한다. S0-4(아이폰)는 비차단이라 건너뜀.
+- S0 묶음(S0-1·S0-2·S0-3) 코드·테스트 최종 수정 완료(찬식님 승인 1회). 묶음 머지는 끝 PR #5 하나로 찬식님이 한다. S0-4(아이폰)는 비차단이라 건너뜀. (상태 갱신: S0 재연결 PR #98까지 `main`에 머지됨.)
 - S0 최종 수정 반영:
   - S0-3 골든 실행(`golden-run.ts`): `spikes/golden/<call_id>.turns.json` sidecar(`TranscriptTurn[]`)를 `deps.loadCallTurns`로 읽어 코치(AI)·`system_nudge` 턴을 복기 프롬프트 및 앵무새 판정에 반영(없으면 `not_judgeable`), 통화별 STT 예외 격리(`failedCalls`에 `error_class`만 기록), 진입점 `catch` 종료 코드 1.
   - S0-3 relay(`relay.ts`) 및 Live 매퍼: `MAX_CONSECUTIVE_RECONNECTS = 3` 초과 시 `engine_error` 종료·`ended` 통지(`turn_complete` 시 0 초기화), `gemini-live-map.ts`(`mapGeminiServerMessage`) 순수 함수 분리·단위 테스트.
@@ -25,7 +26,7 @@
   - 서버(`relay.ts`): 세션 상태를 소켓에서 분리했다. `init`의 `call_id`가 살아 있는 세션과 같으면 새 소켓을 그 세션에 붙이고(`ready` + `reattached: true`) 새 Gemini 연결을 만들지 않는다. 옛 소켓 close는 세션을 끝내지 않는다. 마지막 소켓이 close code 1000(정상)으로 닫히면 유예 없이 즉시 `ws_closed`로 끝내고, 1006 등 그 밖의 code면 `detachGraceMs`(기본 30초) 동안 세션을 유지하다 그동안 같은 `call_id`로 재접속이 없으면 `ws_closed`로 끝낸다. 다른 열린 소켓이 남아 있으면(겹침 구간 포함) 1000이어도 세션을 끝내지 않고, 최신 소켓이 끊겨도 옛 소켓이 살아 있으면 그쪽으로 송신하며 유예 타이머를 걸지 않는다. 명시적 `end`는 모든 소켓에 `ended`를 보내고 닫는다. 리포트에 소켓 필드 3종과 이벤트 `client_socket_attached`·`client_socket_classified`·`client_socket_detached`(`meta.close_code`)를 추가했다. 분류는 소켓이 현재 소켓이 되는 시점(promote)에 클라이언트가 정한다(처음 승격=`initial`, 시도 시작 뒤 승격 전까지 현재 소켓을 잃었으면 `reconnect`, 아니면 `rollover`). `init`은 `ready` 전에 가야 해서 분류를 담지 못하므로, 승격 직후 클라이언트가 `{type:'attach_class', attach_reason}`를 현재 소켓으로 보내고 서버가 이를 받아 `client_socket_rollovers`·`client_socket_reconnects`를 올린다(`initial`·알 수 없는 값은 올리지 않음, 소켓당 한 번). `client_socket_attaches`는 attach 시점에 센 새 소켓 전체 합계다. `go_away_count`·`resumes`(Gemini 재개)와 섞지 않는다. 클라이언트 종료 로그의 `client_socket_rollovers`·`client_socket_reconnects`는 같은 기준의 성공한 승격 수라서 같은 통화의 서버 리포트 값과 같아야 하고, 실패한 시도는 `attach_attempts_failed`로 따로 센다. 끝난 `call_id`(최근 200개)로 `init`이 오면 새 세션을 만들지 않고 `ended`를 보낸 뒤 1000으로 닫는다.
   - 클라이언트(`rolling-socket.ts`, `stream-client.ts`, `ws-hold-client.ts`): 소켓이 준비(`ready`/`connected`)를 받아 현재 소켓이 된 뒤 `SPIKE_ROLLOVER_SEC`(기본 240초)가 지나면 새 소켓을 먼저 열고 준비된 뒤 전송을 옮기고 옛 소켓을 1000으로 닫는다. 그 전에 1006 등으로 끊기면 같은 `call_id`로 재연결한다(250ms부터 2배씩, 최대 5초 백오프, 총 25초 예산). 종료 로그에 승격 시점 기준 롤오버 수·재연결 수(`client_socket_rollovers`·`client_socket_reconnects`)·실패한 시도 수(`attach_attempts_failed`)·누락 프레임 수를 남긴다.
   - 측정 도구: `spikes/s0-3/cut-proxy.ts`(연결마다 N초 뒤 끊는 TCP 프록시), `spikes/s0-3/measure-local-server.ts`(ws-echo+Live 중계만 올리는 로컬 서버).
-  - 게시 사이트에는 이 수정이 없다. 머지·재게시는 찬식님 명시 승인 뒤에만 한다.
+  - 게시 사이트에는 이 수정이 없다. 머지·재게시는 찬식님 명시 승인 뒤에만 한다. (상태 갱신: 코드는 PR #98로 `main`에 머지됐다. 게시 사이트 반영 여부는 이 파일에서 확인하지 못했다.)
 - 실측(S0-1 6~10, S0-2 6~11, S0-3 4~6)은 S0 묶음 머지·AIS 새 앱 게시·Secrets 입력 뒤 EL이 한다. 골든셋 CSV는 찬식님이 직접 승인한다.
 
 ## 범위 및 인프라
@@ -39,10 +40,13 @@
 - 하루 상한: 통화 10분, 강의 생성 2회, TTS 성공분 1,200초 + 실패 합성 600초 분리 집계, real 전체 일 원가 $25 초과 시 경보만 발송.
 - 강의: 04:00 생성, 07:00 웹 푸시(미발송 07:15 텔레그램 경보, 지연 분 12:00까지 발송).
 - 코치: 제안 → 사용자 승인 → 서버 적용. 활성 목록당 `add_topic` 최대 3개.
-- 찬식님 확인 대기 항목은 설계서 v1.8 쪽으로 진행(2026-12-03 EL 선택, 찬식님 지시): §3.6 #21 SHA-256 필수·대체 검증 없음(S0-2 적용), 고아 파일 경보 기록, upload_failed 없음, #1 #2 #14 #25 설계서 쪽, CONSENT_VERSION='2026-12-02'.
+- 찬식님 확인 대기 항목은 설계서 v1.8 쪽으로 진행(2026-12-03 EL 선택, 찬식님 지시): §3.6 #21 SHA-256 필수·대체 검증 없음(S0-2 적용), 고아 파일 경보 기록, upload_failed 없음, #1 #2 #14 #25 설계서 쪽. **동의 문구 판 `CONSENT_VERSION`**은 아래 「막힌 것」 참고.
 - 앵무새 차단: 직전 AI 3턴 + `system_nudge` 전체 대상 Containment `>= 0.8` 차단(`server/domain/parrot.ts`, S3-2 재사용).
+- 인증: uid는 세션에서만, 상태를 바꾸는 요청은 CSRF 헤더 필수, `kind=test`는 `real` 상한 11에 안 들어간다(ADR-005).
 
-## 막힌 것
+## 막힌 것·확인 대기
+- **`CONSENT_VERSION` 값 미확정**: 업무지시서 S1-3은 값을 `[제안]`(찬식님 확인 대기)으로만 쓰고 구체 값을 주지 않았다. 코드(`server/config/consent.ts`)는 확정처럼 보이지 않게 `PENDING-CONFIRMATION-consent-v1`과 `CONSENT_VERSION_CONFIRMED=false`를 둔다. 이전 판의 이 파일에는 「EL 선택, 찬식님 지시」로 `CONSENT_VERSION='2026-12-02'`가 적혀 있었으나, 업무지시서(정본)는 여전히 「찬식님 확인 대기」라서 이 PR은 정본을 따랐다. 그 값으로 확정하려면 `consent.ts` 두 줄만 바꾼다. 운영 반영 전에 EL이 값을 정해 달라. 동의 문구 원문은 승인본(2026-12-02 22:47 KST)과 같다(테스트가 업무지시서 §1.6과 대조).
+- **찬식님·EL 조치(이 PR에서 하지 않음)**: Firebase `aicall-v2` Authentication에서 Google 로그인 사용 설정, 초대할 이메일을 내부 API(`/internal/beta-invites`)로 등록, 테스트용 Google 계정 이메일 지정(업무지시서 §3.6 #18), `ONCALL_V2_ALLOWED_ORIGINS` 값 정하기(기본 `https://aicall.ai.studio`), 클라이언트 `VITE_FIREBASE_*` 4개 값 주입, 실제 화면의 동의 문구가 승인본과 같은지 확인.
 - AIS 앱 서버 진입점: 루트 `server.ts` + `npm start`(`tsx server.ts`)를 넣었다. 게시 컨테이너에서 실제로 이 스크립트를 쓰는지는 S0-1 실측으로 확인한다.
 - 드라이브 `sha256Checksum` 제공 여부·`about.get` 권한·OAuth 동의 화면 게시 상태 `[미확인]` (S0-2 실측 필요).
 - Live 첫 턴 `promptTokenCount` 수신 및 세션 중 텍스트 턴 주입 동작 `[미확인]` (S0-3 실측 필요).
@@ -51,7 +55,9 @@
   - Firebase `aicall-v2`와 새 AI Studio 앱 생성 및 Secrets 입력
   - 드라이브 OAuth 클라이언트 발급
   - V2 전용 Gemini 키 확보
+- 홈 응답 중 `lecture_today`(S4-3)와 `usage_remaining_sec`(S2-2, 최종 caps는 S5-3)는 해당 단계 전까지 `null`이다.
 
 ## 작업 규칙
 - 한 번에 한 단계씩 Draft PR(`base: main`, `assignee: fhdps89`), 커밋 작성자 `fhdps89 <episode.kim@gmail.com>`, `Co-authored-by` 금지.
 - S0 묶음(`S0-1`~`S0-3`) 끝에 찬식님만 머지·Republish한다. `main` 직접 push, force-push, rebase, reset 금지.
+- 매 PR은 `npm run typecheck && npm test`와 정적 가드·소유권 테스트를 통과해야 한다(S1-3 추가).

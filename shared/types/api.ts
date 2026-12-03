@@ -1,5 +1,62 @@
-import type { KstDate } from './common.js';
+import type { AccountKind, CurriculumId, KstDate } from './common.js';
 import type { CoachMemory, PlanChange } from './entities.js';
+
+/** §3.3 공통 오류 코드. 위에 없는 `INTERNAL`은 처리하지 못한 서버 오류(500)용이다. */
+export const API_ERROR_CODES = [
+  'INVALID_TOKEN', 'NOT_INVITED', 'ACCOUNT_LIMIT', 'ACCOUNT_DISABLED', 'ALREADY_EXISTS', 'CSRF_FAILED',
+  'CONSENT_REQUIRED', 'VALIDATION_FAILED', 'INVALID_TRANSITION', 'NOT_FOUND', 'STALE', 'EXPIRED', 'NOT_TODAY',
+  'NOT_READY', 'CHUNK_TOO_LARGE', 'MAINTENANCE', 'DRIVE_UNAVAILABLE', 'CAP_CALL_SEC', 'CAP_CALL_STARTS',
+  'CAP_LECTURE', 'CAP_TTS', 'CAP_COACH', 'INTERNAL',
+] as const;
+export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+
+/** §3.3 공통 오류 형식. */
+export interface ApiError {
+  error: string;
+  message_ko: string;
+}
+
+/** API-01 응답. */
+export interface SessionResponse {
+  account_exists: boolean;
+}
+
+/**
+ * 응답에 싣는 계정 요약. 내부 식별자(uid)와 이메일은 싣지 않는다(본인 화면에 필요하지 않고 새어 나갈 이유도 없다).
+ * 시각은 ISO 8601 문자열.
+ */
+export interface AccountView {
+  kind: AccountKind;
+  timezone: string;
+  created_at: string;
+  recording_consent_at: string | null;
+  recording_consent_version: string | null;
+  active_curriculum: CurriculumId;
+  active_curriculum_changed_at: string;
+  last_seen_date: KstDate;
+  status: 'active' | 'disabled';
+}
+
+/** API-02 응답(201). */
+export interface CreateAccountResponse {
+  account: AccountView;
+}
+
+/** API-07 응답. */
+export interface HomeResponse {
+  account: AccountView;
+  active_curriculum: CurriculumId;
+  /** 0부터. 화면 표시는 +1. */
+  next_lesson_index: number;
+  /** 목록을 모두 마쳤으면 null. */
+  lesson_title_en: string | null;
+  /** 오늘 강의 요약. 강의 단계(S4-3) 전까지 항상 null. */
+  lecture_today: null;
+  /** 오늘 남은 통화 초. 상한 판정 모듈(S2-2/S5-3) 전까지 null. */
+  usage_remaining_sec: number | null;
+  consent_required: boolean;
+  curriculum_done: boolean;
+}
 
 export interface MetricsResponse {
   from: KstDate;
