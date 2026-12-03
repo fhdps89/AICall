@@ -65,7 +65,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     while (cleanups.length > 0) await cleanups.pop()!();
   });
 
-  async function setup(detachGraceMs = 60_000) {
+  async function setup(detachGraceMs = 60_000, liveGate?: Promise<void>) {
     const clock = new FixedClock('2026-12-03T06:00:00.000Z');
     const logger = createSpikeLogger(clock, () => {});
     const app = express();
@@ -78,6 +78,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
       {
         connectLive: async (opts) => {
           connectCalls.push(opts);
+          await liveGate;
           return {
             sendAudio: (_pcm, seq) => audio.push(seq),
             injectText: async () => {},
@@ -141,6 +142,36 @@ describe('spikes/s0-3/relay client socket handover', () => {
 
     b.ws.close();
     await b.closed;
+  });
+
+  it('does not send ready on attach while Live is still connecting; one ready goes to every socket once it is up', async () => {
+    let openLive!: () => void;
+    const gate = new Promise<void>((r) => {
+      openLive = r;
+    });
+    const { url, audio } = await setup(60_000, gate);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-early-attach' }));
+    await new Promise<void>((r) => setTimeout(r, 30)); // Live connect is parked on the gate
+    a.ws.send(frame(1)); // queued: Live is not up
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-early-attach', attach_reason: 'rollover' }));
+    await new Promise<void>((r) => setTimeout(r, 30));
+    expect(a.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
+    expect(b.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
+    expect(audio).toEqual([]); // attaching a socket must not flush or change Live readiness
+
+    openLive();
+    expect(await a.next('ready')).toEqual({ type: 'ready' });
+    expect(await b.next('ready')).toEqual({ type: 'ready' });
+    await waitUntil(() => audio.length === 1);
+    expect(audio).toEqual([1]); // flushed once by the Live-connected path
+    await new Promise<void>((r) => setTimeout(r, 30));
+    expect(a.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
+    expect(b.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
+    a.ws.close();
+    b.ws.close();
+    await Promise.all([a.closed, b.closed]);
   });
 
   it('accepts frames from the old socket during the overlap', async () => {

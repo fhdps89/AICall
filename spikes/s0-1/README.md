@@ -68,7 +68,7 @@ npm run spike:s0-1
    ONCALL_V2_INTERNAL_SECRET="$ONCALL_V2_INTERNAL_SECRET" \
    npx tsx spikes/s0-1/ws-hold-client.ts
    ```
-   - 연결당 약 300초에 끊는 호스팅이면 클라이언트가 `SPIKE_ROLLOVER_SEC`(기본 240초)에 새 소켓으로 선제 교체하고, 끊기면 재연결한다. 종료 로그의 `client_socket_rollovers`·`client_socket_reconnects`·`missed_pings`를 기록한다.
+   - 연결당 약 300초에 끊는 호스팅이면 클라이언트가 `SPIKE_ROLLOVER_SEC`(기본 240초)에 새 소켓으로 선제 교체하고, 끊기면 재연결한다. 종료 로그의 `client_socket_rollover_attempts`·`client_socket_reconnect_attempts`·`missed_pings`를 기록한다. 앞의 두 값은 클라이언트가 시도한 횟수라서, 서버 리포트의 성공한 attach 수(`client_socket_rollovers`·`client_socket_reconnects`)와 다를 수 있다.
 3. Cloud Run 요청 제한시간 설정값, 최대/최소 인스턴스 수, 요청 밖 CPU 할당 여부, 콜드 스타트 측정(ms) 기록.
 
 ### [기준 9] 오디오 인코더(`ffmpeg` / `lamejs`) 및 `ffprobe` 검증

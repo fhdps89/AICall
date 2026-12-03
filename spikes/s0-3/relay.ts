@@ -648,8 +648,6 @@ export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayControl
       });
       // If Live is not up yet, the init flow broadcasts a single `ready` to every socket instead.
       if (readySent) sendWsJson(next, { type: 'ready', reattached: true });
-      // Frames queued while no socket/Live connection was ready are flushed once Live is up.
-      flushPendingAudioQueue();
     };
 
     const onSocketClose = (from: WebSocket): void => {

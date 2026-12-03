@@ -3,6 +3,7 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { DEFAULT_MAX_PENDING_FRAMES, pushDropOldest } from './frame-buffer.js';
 import { RollingSocket } from './rolling-socket.js';
 
 const SAMPLE_RATE_HZ = 16_000;
@@ -79,7 +80,7 @@ async function main(): Promise<void> {
   };
 
   const rolloverSec = Number(process.env.SPIKE_ROLLOVER_SEC ?? 240);
-  let gapFrames = 0; // frames that could not be sent because no socket was ready
+  let gapFrames = 0; // oldest buffered frames dropped because the gap outlasted the buffer
   let goAwayResumes = 0; // Gemini-side resume signals, counted separately from socket rollovers
   let endedReceived = false;
   let endRequested = false;
@@ -87,13 +88,12 @@ async function main(): Promise<void> {
 
   const sendFrame = (frame: Buffer): void => {
     if (!rolling.send(frame)) {
-      if (pendingFrames.length < 500) pendingFrames.push(frame);
-      else gapFrames += 1;
+      gapFrames += pushDropOldest(pendingFrames, frame, DEFAULT_MAX_PENDING_FRAMES);
     }
   };
 
   const flushPending = (): void => {
-    while (pendingFrames.length > 0 && rolling.isReady()) {
+    while (pendingFrames.length > 0 && rolling.isOpen()) {
       rolling.send(pendingFrames.shift()!);
     }
   };
@@ -155,8 +155,8 @@ async function main(): Promise<void> {
       ended_received: endedReceived,
       frames_sent: seq,
       gap_frames_dropped: gapFrames,
-      client_socket_rollovers: rolling.rollovers,
-      client_socket_reconnects: rolling.reconnects,
+      client_socket_rollover_attempts: rolling.rollovers,
+      client_socket_reconnect_attempts: rolling.reconnects,
       unexpected_socket_closes: rolling.unexpectedCloses,
       gemini_resume_events_seen: goAwayResumes,
       socket_closes: rolling.closes,
