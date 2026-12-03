@@ -192,7 +192,10 @@ describe('spikes/s0-3/rolling-socket', () => {
     for (let i = 0; i < 200 && readies === 0; i += 1) await sleep(25);
     expect(readies).toBe(1);
     expect(logs.filter((e) => e === 'socket_connect_timeout')).toHaveLength(2);
-    expect(rs.reconnects).toBe(2);
+    // nothing was ever promoted before: the first ready is 'initial', never a reconnect
+    expect(rs.reconnects).toBe(0);
+    expect(rs.rollovers).toBe(0);
+    expect(rs.attachAttemptsFailed).toBe(2);
     expect(connections()).toBe(3);
     expect(rs.isOpen()).toBe(true);
     rs.stop();
@@ -220,6 +223,8 @@ describe('spikes/s0-3/rolling-socket', () => {
     expect(logs).toContain('rollover_failed_retrying');
     expect(rs.unexpectedCloses).toBe(0);
     expect(rs.reconnects).toBe(0);
+    expect(rs.rollovers).toBe(0); // no rollover ever became ready
+    expect(rs.attachAttemptsFailed).toBeGreaterThanOrEqual(1);
     expect(rs.isOpen()).toBe(true); // the current socket was never touched
     expect(finals).toBe(0);
     rs.stop();
@@ -247,28 +252,71 @@ describe('spikes/s0-3/rolling-socket', () => {
     expect(finals).toEqual([{ code: 1006, reason: 'reconnect_gave_up', index: -1 }]);
   });
 
-  it('tells the server `reconnect` for a rollover socket that opens after the current socket was lost', async () => {
-    // socket 0 is cut at 200ms; the rollover socket (opened at ~100ms) completes its handshake at ~350ms
+  it('classifies at promote: a rollover attempt promoted after current was lost counts as reconnect', async () => {
+    // socket 0 is cut at 200ms; the rollover socket (started at ~100ms) completes its handshake at ~350ms
     const { url } = await selectiveServer({
       readyFor: () => true,
       cutFirstAfterMs: 200,
       upgradeDelayMs: (n) => (n === 1 ? 250 : 0),
     });
     const opens: string[] = [];
-    const readies: string[] = [];
+    const readies: Array<{ reason: string; classification: string }> = [];
     const rs = new RollingSocket({
       url,
       headers: {},
       rolloverMs: 100,
       isReady: (m) => m.type === 'connected',
       onSocketOpen: (_ws, info) => opens.push(info.reason),
-      onReady: (info) => readies.push(info.reason),
+      onReady: (info) => readies.push({ reason: info.reason, classification: info.classification }),
     });
     rs.start();
-    for (let i = 0; i < 200 && readies.length < 2; i += 1) await sleep(25);
-    expect(opens.slice(0, 2)).toEqual(['initial', 'reconnect']);
-    expect(readies.slice(0, 2)).toEqual(['initial', 'reconnect']);
-    expect(rs.rollovers).toBeGreaterThanOrEqual(1); // counted as the attempt it started as
+    for (let i = 0; i < 200 && readies.length < 2; i += 1) await sleep(10);
+    expect(opens.slice(0, 2)).toEqual(['initial', 'rollover']); // open reports only why it started
+    expect(readies.slice(0, 2)).toEqual([
+      { reason: 'initial', classification: 'initial' },
+      { reason: 'rollover', classification: 'reconnect' }, // started as a rollover, current was lost
+    ]);
+    expect(rs.reconnects).toBe(1);
+    expect(rs.rollovers).toBe(0);
+    rs.stop();
+    await sleep(50);
+  });
+
+  it('classifies at promote: a rollover attempt promoted without any loss counts as rollover', async () => {
+    const { url } = await selectiveServer({ readyFor: () => true, upgradeDelayMs: (n) => (n === 1 ? 80 : 0) });
+    const classes: string[] = [];
+    const rs = new RollingSocket({
+      url,
+      headers: {},
+      rolloverMs: 100,
+      isReady: (m) => m.type === 'connected',
+      onReady: (info) => classes.push(info.classification),
+    });
+    rs.start();
+    for (let i = 0; i < 200 && classes.length < 2; i += 1) await sleep(10);
+    expect(classes.slice(0, 2)).toEqual(['initial', 'rollover']);
+    expect(rs.rollovers).toBe(1);
+    expect(rs.reconnects).toBe(0);
+    expect(rs.attachAttemptsFailed).toBe(0);
+    rs.stop();
+    await sleep(50);
+  });
+
+  it('classifies a socket that connects after the cut-off current as reconnect and counts it once', async () => {
+    const url = await cuttingServer(120);
+    const classes: string[] = [];
+    const rs = new RollingSocket({
+      url,
+      headers: {},
+      rolloverMs: 60_000,
+      isReady: (m) => m.type === 'connected',
+      onReady: (info) => classes.push(info.classification),
+    });
+    rs.start();
+    for (let i = 0; i < 200 && classes.length < 2; i += 1) await sleep(10);
+    expect(classes.slice(0, 2)).toEqual(['initial', 'reconnect']);
+    expect(rs.reconnects).toBeGreaterThanOrEqual(1);
+    expect(rs.rollovers).toBe(0);
     rs.stop();
     await sleep(50);
   });
@@ -294,7 +342,8 @@ describe('spikes/s0-3/rolling-socket', () => {
     await sleep(400);
     expect(stopped).toBe(true);
     expect(readies).toEqual([0]);
-    expect(rs.rollovers).toBe(1); // no rollover timer re-armed after stop()
+    expect(rs.rollovers).toBe(0); // the pending socket was never promoted, nor re-armed after stop()
+    expect(rs.attachAttemptsFailed).toBe(0); // closed by stop(), not a failed attempt
   });
 
   it('stop() during a connection gap reports the final close instead of hanging', async () => {

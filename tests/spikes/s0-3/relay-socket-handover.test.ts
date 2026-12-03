@@ -53,6 +53,10 @@ async function waitUntil(pred: () => boolean): Promise<void> {
   throw new Error('waitUntil timeout');
 }
 
+function sendClass(c: Client, reason: string): void {
+  c.ws.send(JSON.stringify({ type: 'attach_class', attach_reason: reason }));
+}
+
 function frame(seq: number): Buffer {
   const b = Buffer.alloc(4 + 640, 0x11);
   b.writeUInt32BE(seq, 0);
@@ -112,8 +116,9 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await waitUntil(() => audio.length === 1);
 
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover', attach_reason: 'rollover' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover' }));
     expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
+    sendClass(b, 'rollover');
     expect(connectCalls).toHaveLength(1); // no second Gemini Live connection
 
     // old socket closes after the new one is attached
@@ -130,6 +135,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     connectCalls[0]!.onAudio(new Uint8Array([1]));
     expect(await b.next('audio')).toEqual({ type: 'audio', seq: 1 });
 
+    await waitUntil(() => controller.getReport().client_socket_rollovers === 1);
     const report = controller.getReport();
     expect(report.client_socket_attaches).toBe(1);
     expect(report.client_socket_rollovers).toBe(1);
@@ -138,7 +144,12 @@ describe('spikes/s0-3/relay client socket handover', () => {
     expect(report.resumes).toHaveLength(0);
     const attached = report.events.filter((e) => e.type === 'client_socket_attached');
     expect(attached).toHaveLength(1);
-    expect(attached[0]?.meta).toMatchObject({ attach_count: 1, reason: 'rollover' });
+    expect(attached[0]?.meta).toEqual({ attach_count: 1, open_sockets: 2 });
+    const classified = report.events.filter((e) => e.type === 'client_socket_classified');
+    expect(classified).toHaveLength(1);
+    expect(classified[0]?.meta).toMatchObject({ reason: 'rollover' });
+    const detached = report.events.filter((e) => e.type === 'client_socket_detached');
+    expect(detached[0]?.meta).toMatchObject({ superseded: true, close_code: 1000 });
 
     b.ws.close();
     await b.closed;
@@ -155,7 +166,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await new Promise<void>((r) => setTimeout(r, 30)); // Live connect is parked on the gate
     a.ws.send(frame(1)); // queued: Live is not up
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-early-attach', attach_reason: 'rollover' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-early-attach' }));
     await new Promise<void>((r) => setTimeout(r, 30));
     expect(a.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
     expect(b.msgs.filter((m) => m.type === 'ready')).toHaveLength(0);
@@ -217,14 +228,18 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await new Promise<void>((r) => setTimeout(r, 30));
     expect(controller.getReport().status).toBe('active');
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut', attach_reason: 'reconnect' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut' }));
     expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
+    sendClass(b, 'reconnect');
+    await waitUntil(() => controller.getReport().client_socket_reconnects === 1);
     expect(connectCalls).toHaveLength(1);
     expect(liveClosed()).toBe(0);
     const r = controller.getReport();
     expect(r.client_socket_attaches).toBe(1);
     expect(r.client_socket_reconnects).toBe(1);
     expect(r.client_socket_rollovers).toBe(0);
+    const detached = r.events.filter((e) => e.type === 'client_socket_detached');
+    expect(detached[0]?.meta).toMatchObject({ superseded: false, open_sockets: 0, close_code: 1006 });
     b.ws.close();
     await b.closed;
   });
@@ -248,8 +263,10 @@ describe('spikes/s0-3/relay client socket handover', () => {
     a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
     await a.next('ready');
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep', attach_reason: 'rollover' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
     await b.next('ready');
+    sendClass(b, 'rollover');
+    await waitUntil(() => controller.getReport().client_socket_rollovers === 1);
     a.ws.close();
     await a.closed;
     connectCalls[0]!.onResumeHandle?.('H1');
@@ -267,27 +284,95 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await b.closed;
   });
 
-  it('counts a missing or unknown attach_reason in attaches only, never as a reconnect', async () => {
+  it('counts attach_class separately from attaches: initial and unknown values are ignored, each socket counts once', async () => {
     const { url, controller } = await setup();
     const a = await connect(url);
-    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown' }));
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-class' }));
     await a.next('ready');
+    sendClass(a, 'initial'); // the first socket: neither counter moves
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown', attach_reason: 'bogus' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-class' }));
     await b.next('ready');
     const c = await connect(url);
-    c.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown' }));
+    c.ws.send(JSON.stringify({ type: 'init', call_id: 'call-class' }));
     await c.next('ready');
+    // attaching alone classifies nothing
+    expect(controller.getReport().client_socket_attaches).toBe(2);
+    expect(controller.getReport().client_socket_rollovers).toBe(0);
+    expect(controller.getReport().client_socket_reconnects).toBe(0);
+
+    sendClass(b, 'bogus');
+    b.ws.send(JSON.stringify({ type: 'attach_class' }));
+    sendClass(b, 'rollover');
+    sendClass(b, 'rollover'); // duplicate from the same socket
+    sendClass(c, 'reconnect');
+    await waitUntil(() => controller.getReport().client_socket_reconnects === 1);
     const r = controller.getReport();
     expect(r.client_socket_attaches).toBe(2);
-    expect(r.client_socket_rollovers).toBe(0);
-    expect(r.client_socket_reconnects).toBe(0);
-    const reasons = r.events.filter((e) => e.type === 'client_socket_attached').map((e) => e.meta?.reason);
-    expect(reasons).toEqual(['unknown', 'unknown']);
+    expect(r.client_socket_rollovers).toBe(1);
+    expect(r.client_socket_reconnects).toBe(1);
+    const classes = r.events.filter((e) => e.type === 'client_socket_classified').map((e) => e.meta?.reason);
+    expect(classes).toEqual(['initial', 'rollover', 'reconnect']);
     a.ws.close();
     b.ws.close();
     c.ws.close();
     await Promise.all([a.closed, b.closed, c.closed]);
+  });
+
+  it('ends the session at once when the last socket closes with 1000, even with a long grace period', async () => {
+    const { url, controller, liveClosed } = await setup(600_000);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-normal-close' }));
+    await a.next('ready');
+    a.ws.close(1000, 'client_done');
+    await a.closed;
+    await waitUntil(() => controller.getReport().status === 'ended');
+    expect(liveClosed()).toBe(1);
+    const r = controller.getReport();
+    expect(r.events.find((e) => e.type === 'session_ended')?.meta?.end_reason).toBe('ws_closed');
+    const detached = r.events.filter((e) => e.type === 'client_socket_detached');
+    expect(detached[0]?.meta).toMatchObject({ superseded: false, open_sockets: 0, close_code: 1000 });
+  });
+
+  it('keeps the session when an older socket closes with 1000 during the overlap, then ends when the last one closes with 1000', async () => {
+    const { url, controller, liveClosed } = await setup(600_000);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-overlap-close' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-overlap-close' }));
+    await b.next('ready');
+    a.ws.close(1000, 'rollover');
+    await a.closed;
+    await new Promise<void>((r) => setTimeout(r, 30));
+    expect(controller.getReport().status).toBe('active');
+    expect(liveClosed()).toBe(0);
+    b.ws.close(1000, 'client_done');
+    await b.closed;
+    await waitUntil(() => controller.getReport().status === 'ended');
+    expect(liveClosed()).toBe(1);
+  });
+
+  it('when the newest socket is cut and an older one is still open, sends on the older one and arms no grace timer', async () => {
+    const { url, controller, connectCalls, liveClosed } = await setup(60);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-newest-cut' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-newest-cut' }));
+    await b.next('ready');
+    b.ws.terminate(); // newest socket lost (1006), the older one is still open
+    await b.closed;
+    await new Promise<void>((r) => setTimeout(r, 200)); // well past detachGraceMs
+    expect(controller.getReport().status).toBe('active');
+    expect(liveClosed()).toBe(0);
+    connectCalls[0]!.onAudio(new Uint8Array([1]));
+    expect(await a.next('audio')).toEqual({ type: 'audio', seq: 1 });
+    const detached = controller.getReport().events.filter((e) => e.type === 'client_socket_detached');
+    expect(detached).toHaveLength(1);
+    expect(detached[0]?.meta).toMatchObject({ superseded: false, open_sockets: 1, close_code: 1006 });
+    a.ws.close();
+    await a.closed;
   });
 
   it('rejects a re-init of an ended call_id with ended instead of creating a new session (after end)', async () => {
@@ -300,7 +385,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await a.closed;
 
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-done', attach_reason: 'reconnect' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-done' }));
     expect(await b.next('ended')).toEqual({ type: 'ended', end_reason: 'limit_reached' });
     expect(await b.closed).toBe(1000);
     expect(connectCalls).toHaveLength(1);
@@ -317,7 +402,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await waitUntil(() => controller.getReport().status === 'ended');
 
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-late', attach_reason: 'reconnect' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-late' }));
     expect(await b.next('ended')).toEqual({ type: 'ended', end_reason: 'ws_closed' });
     expect(await b.closed).toBe(1000);
     expect(connectCalls).toHaveLength(1);

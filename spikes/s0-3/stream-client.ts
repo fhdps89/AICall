@@ -155,8 +155,9 @@ async function main(): Promise<void> {
       ended_received: endedReceived,
       frames_sent: seq,
       gap_frames_dropped: gapFrames,
-      client_socket_rollover_attempts: rolling.rollovers,
-      client_socket_reconnect_attempts: rolling.reconnects,
+      client_socket_rollovers: rolling.rollovers,
+      client_socket_reconnects: rolling.reconnects,
+      attach_attempts_failed: rolling.attachAttemptsFailed,
       unexpected_socket_closes: rolling.unexpectedCloses,
       gemini_resume_events_seen: goAwayResumes,
       socket_closes: rolling.closes,
@@ -178,10 +179,17 @@ async function main(): Promise<void> {
         duration_minutes: durationMinutes,
         pcm_bytes: pcmBuffer.length,
       });
-      ws.send(JSON.stringify({ type: 'init', call_id: callId, attach_reason: info.reason }));
+      ws.send(JSON.stringify({ type: 'init', call_id: callId }));
     },
     onReady: (info) => {
-      writeLine('stream_live_ready', { elapsed_ms: Date.now() - startedAtMs, socket_index: info.index, reason: info.reason });
+      writeLine('stream_live_ready', {
+        elapsed_ms: Date.now() - startedAtMs,
+        socket_index: info.index,
+        reason: info.reason,
+        classification: info.classification,
+      });
+      // The server counts rollovers/reconnects from this, once per promoted socket.
+      rolling.send(JSON.stringify({ type: 'attach_class', attach_reason: info.classification }));
       startStreaming();
       flushPending();
       if (endRequested && !endedReceived) sendEnd();

@@ -57,8 +57,9 @@ function main(): void {
       pings_sent: seq,
       echoes_received: echoesReceived,
       missed_pings: missedPings,
-      client_socket_rollover_attempts: rolling.rollovers,
-      client_socket_reconnect_attempts: rolling.reconnects,
+      client_socket_rollovers: rolling.rollovers,
+      client_socket_reconnects: rolling.reconnects,
+      attach_attempts_failed: rolling.attachAttemptsFailed,
       unexpected_socket_closes: rolling.unexpectedCloses,
       socket_closes: rolling.closes,
     });

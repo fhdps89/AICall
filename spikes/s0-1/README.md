@@ -68,7 +68,7 @@ npm run spike:s0-1
    ONCALL_V2_INTERNAL_SECRET="$ONCALL_V2_INTERNAL_SECRET" \
    npx tsx spikes/s0-1/ws-hold-client.ts
    ```
-   - 연결당 약 300초에 끊는 호스팅이면 클라이언트가 `SPIKE_ROLLOVER_SEC`(기본 240초)에 새 소켓으로 선제 교체하고, 끊기면 재연결한다. 종료 로그의 `client_socket_rollover_attempts`·`client_socket_reconnect_attempts`·`missed_pings`를 기록한다. 앞의 두 값은 클라이언트가 시도한 횟수라서, 서버 리포트의 성공한 attach 수(`client_socket_rollovers`·`client_socket_reconnects`)와 다를 수 있다.
+   - 연결당 약 300초에 끊는 호스팅이면 클라이언트가 `SPIKE_ROLLOVER_SEC`(기본 240초)에 새 소켓으로 선제 교체하고, 끊기면 재연결한다. 종료 로그의 `client_socket_rollovers`·`client_socket_reconnects`·`attach_attempts_failed`·`missed_pings`를 기록한다. 앞의 두 값은 현재 소켓이 되는 시점(promote)에 분류한 성공한 승격 수다(처음 승격은 `initial`이라 어느 쪽에도 넣지 않는다. 시도 중 `ready` 전에 닫힌 횟수는 `attach_attempts_failed`). ws-echo 서버는 서버 쪽 카운터가 없으므로 이 값은 클라이언트 로그로만 본다. Live 중계(S0-3)는 같은 기준 값을 서버 리포트에 `attach_class` 메시지로 받아 센다(`spikes/s0-3/README.md` 참조).
 3. Cloud Run 요청 제한시간 설정값, 최대/최소 인스턴스 수, 요청 밖 CPU 할당 여부, 콜드 스타트 측정(ms) 기록.
 
 ### [기준 9] 오디오 인코더(`ffmpeg` / `lamejs`) 및 `ffprobe` 검증

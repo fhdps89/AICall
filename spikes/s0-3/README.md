@@ -29,14 +29,16 @@ npx tsx spikes/s0-3/stream-client.ts
 - 서버는 `goAway` 수신 시 현재 턴 완료(`turnComplete`)를 기다린 뒤 `resumeHandle`로 재연결하고 시각·소요 ms·첫 턴 `promptTokenCount` 수신 여부를 메모리에 기록한다.
 
 - 호스팅 계층이 연결당 약 300초에 WS를 끊어도 통화가 이어지도록, 클라이언트는 소켓이 `ready`를 받아 현재 소켓이 된 시점(promote)부터 `SPIKE_ROLLOVER_SEC`(기본 240초)가 지나면 새 소켓을 먼저 붙인 뒤 옛 소켓을 닫고(`rolling-socket.ts`; TCP 연결·`ready` 대기 시간은 세지 않으므로 호스팅 컷 300초보다 충분히 작게 잡는다), 1006 등으로 먼저 끊기면 같은 `call_id`로 재연결한다. 재연결은 250ms부터 2배씩(최대 5초) 늘리는 백오프로 하고, 끊긴 뒤 25초(서버 `detachGraceMs` 30초보다 짧게) 안에 `ready`를 못 받으면 포기한다. 소켓 하나의 시도는 열기 전·후를 합쳐 `ready`를 받을 때까지 10초(남은 재연결 예산이 더 적으면 그만큼)가 지나면 끊고 다시 시도하며, 25초 예산은 현재 소켓을 잃은 순간부터 잰다. 공백 중 보관 버퍼(500프레임)가 차면 가장 오래된 프레임부터 버리고 `gap_frames_dropped`로 센다. 서버는 같은 `call_id`의 새 소켓을 기존 Live 세션에 붙이며, 이미 끝난 `call_id`로 `init`이 오면 새 세션을 만들지 않고 `ended`를 보낸 뒤 1000으로 닫는다.
-- 클라이언트는 `init`에 `attach_reason`(`initial`·`rollover`·`reconnect`)을 실어 보낸다. 리포트의 소켓 필드 3종은 다음과 같다. 서로 합이 맞지 않을 수 있다(`attach_reason`이 없거나 알 수 없는 값은 `attaches`에만 더한다).
-  - `client_socket_attaches`: 기존 세션에 붙은 새 소켓 전체 합계.
-  - `client_socket_rollovers`: 그중 클라이언트가 `rollover`(선제 교체)로 밝힌 수.
-  - `client_socket_reconnects`: 그중 `reconnect`(비정상 끊김 뒤 재연결)로 밝힌 수만 센다.
+- 분류 기준은 소켓이 현재 소켓이 되는 시점(promote)에 한 번 정한다. 처음 승격된 소켓은 `initial`, 그 뒤 소켓은 시도를 시작한 뒤(또는 시도가 현재 소켓 없이 시작됨) 승격 전까지 현재 소켓을 잃은 적이 있으면 `reconnect`, 없으면 `rollover`다. `init`은 `ready` 전에 가야 해서 분류를 담지 못하므로(`init`에는 `attach_reason`이 없다), 클라이언트(`stream-client.ts`)가 승격 직후 현재 소켓으로 `{"type":"attach_class","attach_reason":"initial"|"rollover"|"reconnect"}`를 보낸다(소켓마다 한 번). ws-hold(echo 서버)는 이 메시지를 이해하지 못하므로 `ws-hold-client.ts`는 보내지 않는다. 리포트의 소켓 필드 3종은 다음과 같다.
+  - `client_socket_attaches`: 기존 세션에 붙은 새 소켓 전체 합계(attach 시점에 센다). `rollovers + reconnects`와 같을 필요는 없다.
+  - `client_socket_rollovers`: `attach_class`가 `rollover`인 수. `client_socket_reconnects`: `reconnect`인 수. `initial`·알 수 없는 값은 둘 다 올리지 않고(알 수 없는 값은 무시), 같은 소켓의 중복 `attach_class`는 한 번만 센다. 수신할 때마다 이벤트 `client_socket_classified`(`meta.reason`)를 남기고, `client_socket_attached`에는 분류 필드가 없다.
   - 이 값들과 `go_away_count`·`resumes`(Gemini 재개)는 별개다.
-  - 클라이언트 종료 로그의 `client_socket_rollover_attempts`·`client_socket_reconnect_attempts`는 시도 횟수라서, 서버 리포트의 성공한 attach 수(위 `rollovers`·`reconnects`)보다 크거나 같다.
+  - 클라이언트 종료 로그의 `client_socket_rollovers`·`client_socket_reconnects`는 같은 기준으로 센 '성공한 승격 수'라서 같은 통화의 서버 리포트 값과 같아야 한다(`attach_class`가 서버에 닿은 경우). 시도 중 `ready` 전에 닫힌 횟수는 별도 필드 `attach_attempts_failed`로 센다.
+- 서버 소켓 종료 처리: 마지막 열린 소켓이 close code 1000(정상)으로 닫히면 유예 없이 즉시 `ws_closed`로 세션을 끝낸다. 1006 등 그 밖의 code는 `detachGraceMs` 유예를 건다. 다른 열린 소켓이 남아 있으면(겹침 구간 포함) 1000이어도 세션을 끝내지 않는다. 최신 소켓이 끊기고 옛 소켓만 살아 있으면 옛 소켓으로 계속 보내며 유예 타이머를 걸지 않는다. 이벤트 `client_socket_detached`의 `meta.close_code`에 닫힌 소켓의 code를 남긴다.
 - 종료: 클라이언트는 목표 시간이 되면 프레임 전송을 멈추고 `end`를 보내며, `ended`를 받을 때까지 소켓이 `ready`될 때마다 `end`를 다시 보낸다(서버 `end`는 멱등). 10초 안에 `ended`가 없으면 `end_timeout`으로 닫고 `completed_normally=false`, 종료 코드 1로 끝낸다.
 - 로컬 재현: `spikes/s0-3/measure-local-server.ts`(포트 18080)와 `cut-proxy.ts`(`PROXY_PORT=18081 CUT_AFTER_SEC=300`)를 띄우고 클라이언트를 프록시 포트로 연결한다.
+
+- 남은 한계: `stream-client.ts`의 종료 동작(`end` 재전송·`end_timeout`·종료 코드)은 `main()`이 환경 변수·`process.exit`에 묶여 있어 자동 테스트하지 않는다(분리하려면 구조 변경이 필요하다). 실제 15분 실행에서 종료 로그로 확인한다.
 
 ### 2-2. 결과 리포트 조회 (읽기 전용, 쓰기 0)
 ```bash

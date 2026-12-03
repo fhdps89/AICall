@@ -9,6 +9,12 @@
 // of `connectTimeoutMs`, capped by the budget that is left. send() only writes to an OPEN
 // current socket; before the first `ready` the caller must not treat the connection as
 // established (see the isReady callback).
+//
+// Classification is decided at promote, the moment a socket becomes current: the first socket ever
+// promoted is 'initial'; any later one is 'reconnect' if the current socket was lost between the
+// start of that socket's attempt and its promote (or the attempt started with no current socket),
+// otherwise 'rollover'. `rollovers`/`reconnects` count successful promotes by that classification;
+// attempts that never became ready are counted in `attachAttemptsFailed`.
 
 import WebSocket, { type RawData } from 'ws';
 
@@ -21,6 +27,9 @@ const ROLLOVER_RETRY_DELAY_MS = 2000;
 
 type AttachReason = 'initial' | 'rollover' | 'reconnect';
 
+/** Final class of a socket, decided when it is promoted to current. */
+export type AttachClassification = AttachReason;
+
 export interface RollingSocketOptions {
   url: string;
   headers: Record<string, string>;
@@ -29,11 +38,15 @@ export interface RollingSocketOptions {
    * per-connection cut minus the time the socket spent connecting before `ready`.
    */
   rolloverMs: number;
-  /** Called on every new socket right after it opens (e.g. send init). */
+  /**
+   * Called on every new socket right after it opens (e.g. send init). `reason` is only why the
+   * attempt was started; the final classification is only known at promote (see onReady).
+   */
   onSocketOpen?: (ws: WebSocket, info: { index: number; reason: AttachReason }) => void;
   /** True when a message means the socket can carry traffic. */
   isReady: (msg: Record<string, unknown>) => boolean;
-  onReady?: (info: { index: number; reason: AttachReason }) => void;
+  /** Called right after the socket became current. `classification` is the promote-time class. */
+  onReady?: (info: { index: number; reason: AttachReason; classification: AttachClassification }) => void;
   onMessage?: (msg: Record<string, unknown>, from: number) => void;
   onLog?: (event: string, data: Record<string, unknown>) => void;
   /** Give up when no socket became ready within this total time after the connection was lost. */
@@ -64,6 +77,10 @@ interface SocketEntry {
   index: number;
   reason: AttachReason;
   startedAt: number;
+  /** `currentLosses` when the attempt started; a larger value later means current was lost since. */
+  lossesAtStart: number;
+  /** The attempt started while there was no current socket (after something was promoted). */
+  startedWithoutCurrent: boolean;
   attemptTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -80,12 +97,16 @@ export class RollingSocket {
   private outageStartedAt: number | null = null;
   private closing = false;
   private finalReported = false;
+  private currentLosses = 0;
+  private everPromoted = false;
   private readonly openedAt = new Map<number, number>();
   readonly closes: SocketCloseRecord[] = [];
-  /** Attempts (not successes) to open a proactive replacement socket before the proxy cut. */
+  /** Successful promotes classified 'rollover': current was not lost before the promote. */
   rollovers = 0;
-  /** Attempts (not successes) to open a replacement because the current socket died unexpectedly. */
+  /** Successful promotes classified 'reconnect': current was lost before the promote. */
   reconnects = 0;
+  /** Connection attempts that closed before becoming ready (not part of rollovers/reconnects). */
+  attachAttemptsFailed = 0;
   unexpectedCloses = 0;
 
   constructor(opts: RollingSocketOptions) {
@@ -144,7 +165,15 @@ export class RollingSocket {
     if (this.closing) return;
     const index = this.nextIndex++;
     const ws = new WebSocket(this.opts.url, { headers: this.opts.headers });
-    const entry: SocketEntry = { ws, index, reason, startedAt: Date.now(), attemptTimer: null };
+    const entry: SocketEntry = {
+      ws,
+      index,
+      reason,
+      startedAt: Date.now(),
+      lossesAtStart: this.currentLosses,
+      startedWithoutCurrent: this.everPromoted && this.current === null,
+      attemptTimer: null,
+    };
     if (reason === 'initial') {
       this.current = entry;
       // Nothing was ever ready: the first connection is under the same budget as a reconnect.
@@ -153,9 +182,6 @@ export class RollingSocket {
       this.pendingNext = entry;
     }
     let ready = false;
-    // What the server is told: a rollover socket that connects after the current one was lost is
-    // really a reconnect.
-    let attachReason = reason;
     this.armAttemptTimer(entry);
 
     ws.on('open', () => {
@@ -163,10 +189,9 @@ export class RollingSocket {
         ws.close(1000, 'closing');
         return;
       }
-      if (reason === 'rollover' && this.current === null) attachReason = 'reconnect';
       this.openedAt.set(index, Date.now());
-      this.log('socket_open', { index, reason: attachReason });
-      this.opts.onSocketOpen?.(ws, { index, reason: attachReason });
+      this.log('socket_open', { index, reason });
+      this.opts.onSocketOpen?.(ws, { index, reason });
     });
 
     ws.on('message', (data: RawData) => {
@@ -183,7 +208,7 @@ export class RollingSocket {
         this.clearAttemptTimer(entry);
         this.retryAttempts = 0;
         this.outageStartedAt = null;
-        this.promote(entry, attachReason);
+        this.promote(entry);
       }
       this.opts.onMessage?.(msg, index);
     });
@@ -195,6 +220,7 @@ export class RollingSocket {
       const expected = this.closing || (this.current?.index !== index && ready);
       this.closes.push({ index, code, reason: reasonText, elapsed_ms: elapsed, expected });
       this.log('socket_closed', { index, code, reason: reasonText, elapsed_ms: elapsed, expected });
+      if (!ready && !this.closing) this.attachAttemptsFailed += 1;
       if (this.closing) {
         if (this.current?.index === index) {
           this.reportFinal({ code, reason: reasonText, index });
@@ -215,6 +241,7 @@ export class RollingSocket {
       this.unexpectedCloses += 1;
       if (wasCurrent) {
         this.current = null;
+        this.currentLosses += 1;
         // The outage starts now, even if a rollover socket is already on its way.
         this.outageStartedAt ??= Date.now();
         if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
@@ -261,7 +288,6 @@ export class RollingSocket {
     this.rolloverTimer = setTimeout(() => {
       this.rolloverTimer = null;
       if (this.closing || this.pendingNext) return;
-      this.rollovers += 1;
       this.open('rollover');
     }, delayMs);
   }
@@ -282,12 +308,20 @@ export class RollingSocket {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (this.closing) return;
-      this.reconnects += 1;
       this.open('reconnect');
     }, delayMs);
   }
 
-  private promote(entry: SocketEntry, reason: AttachReason): void {
+  private classify(entry: SocketEntry): AttachClassification {
+    if (!this.everPromoted) return 'initial';
+    return entry.startedWithoutCurrent || this.currentLosses > entry.lossesAtStart ? 'reconnect' : 'rollover';
+  }
+
+  private promote(entry: SocketEntry): void {
+    const classification = this.classify(entry);
+    if (classification === 'rollover') this.rollovers += 1;
+    else if (classification === 'reconnect') this.reconnects += 1;
+    this.everPromoted = true;
     const old = this.current;
     this.current = entry;
     if (this.pendingNext?.index === entry.index) this.pendingNext = null;
@@ -295,7 +329,7 @@ export class RollingSocket {
       old.ws.close(1000, 'rollover');
     }
     this.scheduleRollover(this.opts.rolloverMs);
-    this.log('socket_promoted', { index: entry.index, reason });
-    this.opts.onReady?.({ index: entry.index, reason });
+    this.log('socket_promoted', { index: entry.index, reason: entry.reason, classification });
+    this.opts.onReady?.({ index: entry.index, reason: entry.reason, classification });
   }
 }

@@ -61,6 +61,7 @@ npm start
    - 내부 인증 비밀: `ONCALL_V2_INTERNAL_SECRET`
 2. 15분 Live 통화 중계 및 스트리밍 클라이언트:
    - 스파이크 서버(`npm run spike:s0-1`) 기동 후 `spikes/s0-3/stream-client.ts`로 16kHz 16-bit mono PCM을 20ms 프레임으로 전송하고, `GET /internal/spike/live/report`로 `goAway` 재개·`promptTokenCount`·텍스트 턴 주입 결과를 확인합니다.
+   - 연결당 약 300초 컷 환경에서는 클라이언트가 240초에 선제 재연결한다(spikes/s0-3/README.md 참조).
 3. 골든셋 VERBATIM 복기 CSV 생성:
    - `spikes/golden/`에만 골든셋 오디오와 선택적 `<call_id>.turns.json` sidecar를 두고(커밋 금지, 완료 후 삭제) `npx tsx spikes/s0-3/golden-run.ts`를 실행합니다.
 4. 세부 절차와 EL 결과표 양식은 [spikes/s0-3/README.md](spikes/s0-3/README.md)를 따릅니다.
