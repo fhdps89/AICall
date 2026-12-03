@@ -4,6 +4,7 @@ import {
   GEMINI_API_KEY_FALLBACK_ENV_NAME,
   GEMINI_API_KEY_PREFERRED_ENV_NAME,
   resolveGeminiApiKey,
+  SPIKE_MODEL_IDS,
 } from '../../../spikes/s0-1/models.js';
 
 const PREFERRED = 'FAKE_ONCALL_V2_GEMINI_API_KEY_MODELS_TEST';
@@ -70,3 +71,13 @@ describe('resolveGeminiApiKey', () => {
     ]);
   });
 });
+
+describe('SPIKE_MODEL_IDS', () => {
+  it('uses gemini-4-live for the live engine and leaves STT and TTS unchanged', () => {
+    expect(SPIKE_MODEL_IDS.live).toBe('gemini-4-live');
+    expect(SPIKE_MODEL_IDS.transcribe).toBe('gemini-3.5-transcribe');
+    expect(SPIKE_MODEL_IDS.flash).toBe('gemini-3.8-flash');
+    expect(SPIKE_MODEL_IDS.ttsFlex).toBe('gemini-3.8-flash-tts');
+  });
+});
+

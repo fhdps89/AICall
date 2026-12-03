@@ -136,7 +136,7 @@ npm run spike:s0-1
 ### 10. 모델 실호출 및 Gemini 키
 | `model_id` | `ok` | `latency_ms` | `error_class` | 비고 |
 | :--- | :--- | :--- | :--- | :--- |
-| `gemini-3.8-live` | | | | |
+| `gemini-4-live` | | | | |
 | `gemini-3.5-transcribe` | | | | |
 | `gemini-3.8-flash` | | | | |
 | `gemini-3.8-flash-tts` (Flex) | | | | |
