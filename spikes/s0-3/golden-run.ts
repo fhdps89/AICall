@@ -2,9 +2,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
 import { SystemClock, type Clock } from '../../server/adapters/clock.js';
 import { judgeParrot } from '../../server/domain/parrot.js';
+import { createServerGoogleGenAI } from '../../server/lib/genai.js';
 import { createSpikeLogger, type SpikeLogger } from '../s0-1/logger.js';
 import { resolveGeminiApiKey, SPIKE_MODEL_IDS } from '../s0-1/models.js';
 
@@ -710,9 +710,8 @@ export async function runGoldenMain(): Promise<void> {
     return;
   }
 
-  // AIS server-side pattern (literals kept for the Republish scanner).
   const apiKey = resolvedKey.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = createServerGoogleGenAI(apiKey);
   const goldenDir = path.resolve(process.cwd(), 'spikes/golden');
   const promptPath = path.resolve(process.cwd(), 'prompts/review_draft.md');
   const outPath = process.env.GOLDEN_OUTPUT_PATH ?? path.join(os.tmpdir(), 'onecall-s0-3-golden.csv');

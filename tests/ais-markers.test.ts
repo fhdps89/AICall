@@ -179,9 +179,10 @@ describe('AIS app markers and SDK major', () => {
     ]);
   });
 
-  it('keeps metadata.json with the server-side Gemini capability', () => {
-    const meta = readJson('metadata.json') as { capabilities: string[] };
+  it('keeps metadata.json with the server-side Gemini capability and majorCapabilities', () => {
+    const meta = readJson('metadata.json') as { capabilities: string[]; majorCapabilities: string[] };
     expect(meta.capabilities).toEqual(['MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API']);
+    expect(meta.majorCapabilities).toEqual(['MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API']);
   });
 
   it('keeps the .aistudio artifacts directory for this AIS app id', () => {

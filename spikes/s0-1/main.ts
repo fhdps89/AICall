@@ -7,7 +7,7 @@ import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { GoogleGenAI, Modality, type Session } from '@google/genai';
+import { Modality, type GoogleGenAI, type Session } from '@google/genai';
 import { cert, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { SystemClock, type Clock } from '../../server/adapters/clock.js';
@@ -19,6 +19,7 @@ import {
   REQUIRED_SECRETS_DRIVE,
   REQUIRED_SECRETS_S0_1,
 } from '../../server/config/env.js';
+import { createServerGoogleGenAI } from '../../server/lib/genai.js';
 import { requestWait } from '../../server/lib/requestTimeout.js';
 import { createSpikeLogger, type SpikeLogger } from './logger.js';
 import { GEMINI_API_KEY_ENV_NAMES, resolveGeminiApiKey, SPIKE_MODEL_IDS, TTS_SAMPLE_ENGLISH_TEXT } from './models.js';
@@ -152,14 +153,6 @@ function classifyModelError(err: unknown): string {
     }
   }
   return 'MODEL_CALL_ERROR';
-}
-
-function createServerGoogleGenAI(apiKey: string): GoogleGenAI {
-  // AIS Republish looks for the official server-side pattern
-  // `new GoogleGenAI({ apiKey: process.env.API_KEY })` (or GEMINI_API_KEY).
-  // Prefer the already-resolved key so ONCALL_V2_GEMINI_API_KEY stays first.
-  const key = apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
-  return new GoogleGenAI({ apiKey: key });
 }
 
 export function createModelProber(
