@@ -1,0 +1,658 @@
+import type { Express, Request, Response } from 'express';
+import type http from 'node:http';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import type { Clock } from '../../server/adapters/clock.js';
+import { safeSecretEqual } from '../../server/lib/crypto.js';
+import type { SpikeLogger } from '../s0-1/logger.js';
+
+export const LIVE_RELAY_WS_PATH = '/internal/spike/live';
+export const LIVE_RELAY_REPORT_PATH = '/internal/spike/live/report';
+
+export const MAX_PENDING_AUDIO_FRAMES = 500;
+export const MAX_CONSECUTIVE_RECONNECTS = 3;
+
+export interface LiveRelayConnectOptions {
+  callId: string;
+  resumeHandle?: string;
+  onAudio: (pcm24k: Uint8Array) => void;
+  onTurnComplete: (offsetMs: number) => void;
+  onGoAway: (info: { timeLeft?: string; resumeHandle?: string }) => void;
+  onResumeHandle?: (handle: string) => void;
+  onUsage: (usage: { promptTokenCount: number | null; totalTokens?: number }) => void;
+  onError: (err: { code: string; detail: string }) => void;
+  onClose?: () => void;
+}
+
+export interface LiveRelayConnection {
+  sendAudio(pcm16k: Uint8Array, seq: number): void;
+  injectText(turn: { kind: 'nudge' | 'wrap_up'; text: string }): Promise<void>;
+  close(): Promise<void> | void;
+}
+
+export type ConnectLiveFn = (opts: LiveRelayConnectOptions) => Promise<LiveRelayConnection>;
+
+export interface LiveRelayDeps {
+  connectLive: ConnectLiveFn;
+  clock: Clock;
+  logger: SpikeLogger;
+  internalSecret: string;
+}
+
+export interface LiveRelayResumeRecord {
+  attempt: number;
+  started_at: string;
+  completed_at: string;
+  duration_ms: number;
+  used_resume_handle: boolean;
+  ok: boolean;
+  error_class: string | null;
+}
+
+export interface LiveRelayTextInjectionRecord {
+  at: string;
+  kind: 'nudge' | 'wrap_up';
+  ok: boolean;
+  error_class: string | null;
+}
+
+export interface LiveRelayEvent {
+  ts: string;
+  type:
+    | 'session_init'
+    | 'live_connected'
+    | 'usage_received'
+    | 'go_away_received'
+    | 'turn_complete'
+    | 'reconnect_started'
+    | 'reconnect_completed'
+    | 'reconnect_failed'
+    | 'audio_queue_overflow'
+    | 'text_injection'
+    | 'live_error'
+    | 'session_ended';
+  meta?: Record<string, unknown>;
+}
+
+export interface LiveRelayReport {
+  call_id: string | null;
+  status: 'idle' | 'active' | 'resuming' | 'ended';
+  first_turn_prompt_token_count: number | null;
+  first_turn_prompt_token_received: boolean;
+  go_away_count: number;
+  ai_audio_chunks: number;
+  user_audio_frames: number;
+  resumes: LiveRelayResumeRecord[];
+  text_injections: LiveRelayTextInjectionRecord[];
+  events: LiveRelayEvent[];
+}
+
+export interface LiveRelayController {
+  getReport(): LiveRelayReport;
+  handleConnection(ws: WebSocket): void;
+}
+
+export interface LiveRelayAttachment {
+  wss: WebSocketServer;
+  controller: LiveRelayController;
+  getReport: () => LiveRelayReport;
+}
+
+function classifyRelayError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; status?: unknown; name?: unknown };
+    if (typeof rec.code === 'string' && rec.code.length > 0) {
+      return rec.code;
+    }
+    if (typeof rec.status === 'number') {
+      return `HTTP_${rec.status}`;
+    }
+    if (typeof rec.name === 'string' && rec.name.length > 0) {
+      return rec.name;
+    }
+  }
+  return 'UNKNOWN_ERROR';
+}
+
+function rawDataToBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data);
+  }
+  return Buffer.from(data);
+}
+
+function sendWsJson(ws: WebSocket, payload: Record<string, unknown>): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+/**
+ * Creates stateful in-memory controller for S0-3 Gemini Live relay and reporting.
+ * Uses no internal timers; all state transitions are driven by WS/Live events.
+ */
+export function createLiveRelayController(deps: LiveRelayDeps): LiveRelayController {
+  const state: LiveRelayReport = {
+    call_id: null,
+    status: 'idle',
+    first_turn_prompt_token_count: null,
+    first_turn_prompt_token_received: false,
+    go_away_count: 0,
+    ai_audio_chunks: 0,
+    user_audio_frames: 0,
+    resumes: [],
+    text_injections: [],
+    events: [],
+  };
+
+  const pushEvent = (type: LiveRelayEvent['type'], meta?: Record<string, unknown>): void => {
+    state.events.push({
+      ts: deps.clock.now().toISOString(),
+      type,
+      ...(meta ? { meta } : {}),
+    });
+  };
+
+  const handleConnection = (ws: WebSocket): void => {
+    let initialized = false;
+    let sessionEnded = false;
+    let callId = '';
+    let latestResumeHandle: string | undefined;
+    let turnInProgress = false;
+    let firstTurnSettled = false;
+    let pendingGoAwayReconnect = false;
+    let isReconnecting = false;
+    let isConnecting = false;
+    let closedDuringConnect = false;
+    let consecutiveReconnects = 0;
+    let currentConn: LiveRelayConnection | null = null;
+    let activeToken = 0;
+    let aiAudioSeq = 0;
+    const pendingAudioQueue: Array<{ pcm16k: Uint8Array; seq: number }> = [];
+
+    const flushPendingAudioQueue = (): void => {
+      if (!currentConn || isReconnecting || sessionEnded || pendingAudioQueue.length === 0) {
+        return;
+      }
+      const queuedFrames = pendingAudioQueue.splice(0, pendingAudioQueue.length);
+      queuedFrames.sort((a, b) => a.seq - b.seq);
+      for (const queued of queuedFrames) {
+        if (!currentConn || isReconnecting || sessionEnded) {
+          break;
+        }
+        currentConn.sendAudio(queued.pcm16k, queued.seq);
+      }
+    };
+
+    const openLiveConnection = async (resumeHandle?: string): Promise<boolean> => {
+      const connToken = activeToken + 1;
+      activeToken = connToken;
+      isConnecting = true;
+      closedDuringConnect = false;
+
+      let conn: LiveRelayConnection;
+      try {
+        conn = await deps.connectLive({
+          callId,
+          resumeHandle,
+          onResumeHandle: (handle) => {
+            if (connToken !== activeToken || sessionEnded) return;
+            latestResumeHandle = handle;
+          },
+          onAudio: () => {
+            if (connToken !== activeToken || sessionEnded) return;
+            turnInProgress = true;
+            aiAudioSeq += 1;
+            state.ai_audio_chunks += 1;
+            sendWsJson(ws, { type: 'audio', seq: aiAudioSeq });
+          },
+          onUsage: (usage) => {
+            if (connToken !== activeToken || sessionEnded) return;
+            pushEvent('usage_received', {
+              prompt_token_count: usage.promptTokenCount,
+            });
+            if (
+              !firstTurnSettled &&
+              !state.first_turn_prompt_token_received &&
+              typeof usage.promptTokenCount === 'number'
+            ) {
+              state.first_turn_prompt_token_count = usage.promptTokenCount;
+              state.first_turn_prompt_token_received = true;
+            }
+          },
+          onGoAway: (info) => {
+            if (connToken !== activeToken || sessionEnded) return;
+            if (info.resumeHandle) {
+              latestResumeHandle = info.resumeHandle;
+            }
+            state.go_away_count += 1;
+            pushEvent('go_away_received', {
+              turn_in_progress: turnInProgress,
+              time_left: info.timeLeft ?? null,
+              has_resume_handle: Boolean(latestResumeHandle),
+            });
+            deps.logger.info('spike_live_go_away', {
+              call_id: callId,
+              turn_in_progress: turnInProgress,
+            });
+
+            if (turnInProgress) {
+              // Wait until current turn completes before reconnecting
+              pendingGoAwayReconnect = true;
+              return;
+            }
+
+            void triggerReconnect();
+          },
+          onTurnComplete: (offsetMs) => {
+            if (connToken !== activeToken || sessionEnded) return;
+            firstTurnSettled = true;
+            turnInProgress = false;
+            consecutiveReconnects = 0;
+            pushEvent('turn_complete', { offset_ms: offsetMs });
+
+            if (pendingGoAwayReconnect && !isReconnecting) {
+              pendingGoAwayReconnect = false;
+              void triggerReconnect();
+            }
+          },
+          onError: (err) => {
+            if (connToken !== activeToken || sessionEnded) return;
+            pushEvent('live_error', { code: err.code });
+            deps.logger.warn('spike_live_engine_error', { call_id: callId, code: err.code });
+          },
+          onClose: () => {
+            if (connToken !== activeToken || sessionEnded) return;
+            currentConn = null;
+            turnInProgress = false;
+            pendingGoAwayReconnect = false;
+            if (isConnecting) {
+              closedDuringConnect = true;
+              return;
+            }
+            void triggerReconnect();
+          },
+        });
+      } finally {
+        isConnecting = false;
+      }
+
+      if (sessionEnded || connToken !== activeToken) {
+        await conn.close();
+        return false;
+      }
+
+      if (closedDuringConnect) {
+        closedDuringConnect = false;
+        try {
+          await conn.close();
+        } catch {
+          // Best-effort close when connection closed immediately upon connect
+        }
+        pushEvent('live_connected', { used_resume_handle: Boolean(resumeHandle) });
+        return true;
+      }
+
+      currentConn = conn;
+      pushEvent('live_connected', { used_resume_handle: Boolean(resumeHandle) });
+      flushPendingAudioQueue();
+      return false;
+    };
+
+    const triggerReconnect = async (): Promise<void> => {
+      if (isReconnecting || sessionEnded) {
+        return;
+      }
+      if (consecutiveReconnects >= MAX_CONSECUTIVE_RECONNECTS) {
+        pushEvent('reconnect_failed', {
+          attempt: state.resumes.length + 1,
+          duration_ms: 0,
+          error_class: 'MAX_CONSECUTIVE_RECONNECTS',
+        });
+        deps.logger.error('spike_live_reconnect_exhausted', {
+          call_id: callId,
+          consecutive_reconnects: consecutiveReconnects,
+        });
+        await closeSession('engine_error');
+        sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
+        if (ws.readyState === ws.OPEN) {
+          ws.close(1011, 'live_reconnect_exhausted');
+        }
+        return;
+      }
+      consecutiveReconnects += 1;
+      isReconnecting = true;
+      state.status = 'resuming';
+      const attempt = state.resumes.length + 1;
+      const startedAt = deps.clock.now();
+      const startedAtIso = startedAt.toISOString();
+      const handleToUse = latestResumeHandle;
+
+      pushEvent('reconnect_started', {
+        attempt,
+        used_resume_handle: Boolean(handleToUse),
+      });
+      sendWsJson(ws, { type: 'resuming' });
+
+      // Invalidate old connection callbacks before closing
+      const prevConn = currentConn;
+      currentConn = null;
+      activeToken += 1;
+      if (prevConn) {
+        try {
+          await prevConn.close();
+        } catch {
+          // Best-effort close before opening resumed session
+        }
+      }
+
+      try {
+        const closedImmediately = await openLiveConnection(handleToUse);
+        if (sessionEnded) {
+          isReconnecting = false;
+          return;
+        }
+        const completedAt = deps.clock.now();
+        const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+        state.resumes.push({
+          attempt,
+          started_at: startedAtIso,
+          completed_at: completedAt.toISOString(),
+          duration_ms: durationMs,
+          used_resume_handle: Boolean(handleToUse),
+          ok: true,
+          error_class: null,
+        });
+        state.status = 'active';
+        isReconnecting = false;
+        if (!closedImmediately) {
+          flushPendingAudioQueue();
+        }
+        pushEvent('reconnect_completed', { attempt, duration_ms: durationMs });
+        deps.logger.info('spike_live_reconnected', {
+          call_id: callId,
+          attempt,
+          duration_ms: durationMs,
+          used_resume_handle: Boolean(handleToUse),
+        });
+        sendWsJson(ws, { type: 'resumed' });
+        if (closedImmediately) {
+          void triggerReconnect();
+        }
+      } catch (err) {
+        const completedAt = deps.clock.now();
+        const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+        const errorClass = classifyRelayError(err);
+        state.resumes.push({
+          attempt,
+          started_at: startedAtIso,
+          completed_at: completedAt.toISOString(),
+          duration_ms: durationMs,
+          used_resume_handle: Boolean(handleToUse),
+          ok: false,
+          error_class: errorClass,
+        });
+        isReconnecting = false;
+        pushEvent('reconnect_failed', { attempt, duration_ms: durationMs, error_class: errorClass });
+        deps.logger.error('spike_live_reconnect_failed', {
+          call_id: callId,
+          attempt,
+          error_class: errorClass,
+        });
+        if (!sessionEnded) {
+          await closeSession('engine_error');
+          sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
+          if (ws.readyState === ws.OPEN) {
+            ws.close(1011, 'live_reconnect_failed');
+          }
+        }
+      }
+    };
+
+    const closeSession = async (endReason: string): Promise<void> => {
+      if (sessionEnded) {
+        return;
+      }
+      sessionEnded = true;
+      state.status = 'ended';
+      pendingAudioQueue.length = 0;
+      const conn = currentConn;
+      currentConn = null;
+      activeToken += 1;
+      if (conn) {
+        try {
+          await conn.close();
+        } catch {
+          // Ignore close errors during teardown
+        }
+      }
+      pushEvent('session_ended', { end_reason: endReason });
+      deps.logger.info('spike_live_ended', { call_id: callId, end_reason: endReason });
+    };
+
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (sessionEnded) {
+        return;
+      }
+
+      if (isBinary) {
+        if (!initialized) {
+          return;
+        }
+        const buf = rawDataToBuffer(data);
+        if (buf.byteLength < 4) {
+          return;
+        }
+        const seq = buf.readUInt32BE(0);
+        const pcm16k = new Uint8Array(buf.buffer, buf.byteOffset + 4, buf.byteLength - 4);
+        state.user_audio_frames += 1;
+        if (isReconnecting || !currentConn) {
+          if (pendingAudioQueue.length < MAX_PENDING_AUDIO_FRAMES) {
+            pendingAudioQueue.push({ pcm16k, seq });
+          } else {
+            pushEvent('audio_queue_overflow', {
+              seq,
+              max_frames: MAX_PENDING_AUDIO_FRAMES,
+            });
+            deps.logger.warn('spike_live_audio_queue_overflow', {
+              call_id: callId,
+              seq,
+              max_frames: MAX_PENDING_AUDIO_FRAMES,
+            });
+          }
+        } else {
+          currentConn.sendAudio(pcm16k, seq);
+        }
+        return;
+      }
+
+      const text = rawDataToBuffer(data).toString('utf8');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const msgType = parsed.type;
+      if (msgType === 'init' && !initialized && typeof parsed.call_id === 'string') {
+        initialized = true;
+        callId = parsed.call_id;
+        state.call_id = callId;
+        state.status = 'active';
+        pushEvent('session_init', { call_id: callId });
+        deps.logger.info('spike_live_init', { call_id: callId });
+
+        void openLiveConnection(undefined)
+          .then((closedImmediately) => {
+            if (!sessionEnded) {
+              sendWsJson(ws, { type: 'ready' });
+              if (closedImmediately) {
+                void triggerReconnect();
+              }
+            }
+          })
+          .catch((err: unknown) => {
+            const errorClass = classifyRelayError(err);
+            pushEvent('live_error', { code: errorClass });
+            deps.logger.error('spike_live_connect_failed', { call_id: callId, error_class: errorClass });
+            void closeSession('engine_error').then(() => {
+              sendWsJson(ws, { type: 'ended', end_reason: 'engine_error' });
+              ws.close(1011, 'live_connect_failed');
+            });
+          });
+        return;
+      }
+
+      if (msgType === 'inject_text' && initialized) {
+        const kind = parsed.kind === 'wrap_up' ? 'wrap_up' : 'nudge';
+        const injectBody = typeof parsed.text === 'string' ? parsed.text : '';
+        if (!currentConn || isReconnecting) {
+          const at = deps.clock.now().toISOString();
+          state.text_injections.push({
+            at,
+            kind,
+            ok: false,
+            error_class: 'NOT_CONNECTED',
+          });
+          pushEvent('text_injection', { kind, ok: false, error_class: 'NOT_CONNECTED' });
+          sendWsJson(ws, { type: 'inject_text_result', kind, ok: false });
+          return;
+        }
+
+        void currentConn
+          .injectText({ kind, text: injectBody })
+          .then(() => {
+            const at = deps.clock.now().toISOString();
+            state.text_injections.push({ at, kind, ok: true, error_class: null });
+            pushEvent('text_injection', { kind, ok: true });
+            deps.logger.info('spike_live_text_injected', { call_id: callId, kind, ok: true });
+            sendWsJson(ws, { type: 'inject_text_result', kind, ok: true });
+          })
+          .catch((err: unknown) => {
+            const errorClass = classifyRelayError(err);
+            const at = deps.clock.now().toISOString();
+            state.text_injections.push({ at, kind, ok: false, error_class: errorClass });
+            pushEvent('text_injection', { kind, ok: false, error_class: errorClass });
+            deps.logger.warn('spike_live_text_inject_failed', {
+              call_id: callId,
+              kind,
+              error_class: errorClass,
+            });
+            sendWsJson(ws, { type: 'inject_text_result', kind, ok: false });
+          });
+        return;
+      }
+
+      if (msgType === 'end' && initialized) {
+        const endReason = typeof parsed.end_reason === 'string' ? parsed.end_reason : 'user_hangup';
+        void closeSession(endReason).then(() => {
+          sendWsJson(ws, { type: 'ended', end_reason: endReason });
+          if (ws.readyState === ws.OPEN) {
+            ws.close(1000, endReason);
+          }
+        });
+      }
+    });
+
+    ws.on('close', () => {
+      void closeSession('ws_closed');
+    });
+  };
+
+  return {
+    getReport: () => ({
+      ...state,
+      resumes: [...state.resumes],
+      text_injections: [...state.text_injections],
+      events: [...state.events],
+    }),
+    handleConnection,
+  };
+}
+
+/**
+ * Registers read-only GET /internal/spike/live/report endpoint protected by X-Internal-Secret.
+ */
+export function registerLiveRelayReportRoute(
+  app: Express,
+  controller: LiveRelayController,
+  deps: Pick<LiveRelayDeps, 'internalSecret' | 'logger'>,
+): void {
+  app.get(LIVE_RELAY_REPORT_PATH, (req: Request, res: Response) => {
+    const providedSecret = req.header('x-internal-secret');
+    if (!safeSecretEqual(providedSecret, deps.internalSecret)) {
+      deps.logger.warn('spike_live_report_auth_rejected', { method: req.method, path: req.path });
+      res.status(404).end();
+      return;
+    }
+    res.status(200).json(controller.getReport());
+  });
+}
+
+/**
+ * Attaches WebSocket upgrade handler on /internal/spike/live using S0-1 X-Internal-Secret check.
+ */
+export function attachLiveRelayWs(
+  server: http.Server,
+  controller: LiveRelayController,
+  deps: Pick<LiveRelayDeps, 'internalSecret' | 'logger'>,
+  options: { rejectOtherPaths?: boolean } = {},
+): WebSocketServer {
+  const wss = new WebSocketServer({ noServer: true });
+  const rejectOtherPaths = options.rejectOtherPaths ?? true;
+
+  wss.on('connection', (ws: WebSocket) => {
+    deps.logger.info('spike_live_ws_connected');
+    controller.handleConnection(ws);
+  });
+
+  server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    if (pathname !== LIVE_RELAY_WS_PATH) {
+      if (rejectOtherPaths) {
+        socket.write('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      }
+      return;
+    }
+
+    const headerVal = request.headers['x-internal-secret'];
+    const providedSecret = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+    if (!safeSecretEqual(providedSecret, deps.internalSecret)) {
+      deps.logger.warn('spike_live_ws_auth_rejected', { path: pathname });
+      socket.write('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  return wss;
+}
+
+/**
+ * Attaches both the Live relay WS endpoint (/internal/spike/live) and read-only report route
+ * (/internal/spike/live/report) to an Express app and HTTP server.
+ */
+export function attachLiveRelay(
+  target: { app: Express; server: http.Server },
+  deps: LiveRelayDeps,
+  options: { rejectOtherPaths?: boolean } = {},
+): LiveRelayAttachment {
+  const controller = createLiveRelayController(deps);
+  registerLiveRelayReportRoute(target.app, controller, deps);
+  const wss = attachLiveRelayWs(target.server, controller, deps, options);
+  return {
+    wss,
+    controller,
+    getReport: () => controller.getReport(),
+  };
+}

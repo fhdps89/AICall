@@ -1,39 +1,36 @@
 {
-  "name": "onecall-aivoice",
+  "name": "aicall-v2",
+  "version": "0.0.1",
   "private": true,
-  "version": "2.10.0",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "dev": "tsx server.ts",
-    "build": "tsc && vite build",
-    "start": "node server.ts",
-    "lint": "tsc --noEmit",
-    "preview": "vite preview --port 3000",
-    "test": "LECTURE_GEN_LEASE=off LECTURE_SEG_STORE=off node --import tsx --test --test-force-exit tests/*.test.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "eslint .",
+    "spike:s0-1": "node dist/spikes/s0-1/main.js",
+    "start": "tsx server.ts",
+    "dev": "tsx server.ts"
   },
   "dependencies": {
-    "@breezystack/lamejs": "^1.2.7",
-    "@google/genai": "^2.24.0",
-    "cors": "^2.8.6",
-    "express": "^5.2.1",
-    "firebase": "^13.0.0",
-    "lucide-react": "^0.460.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "tsx": "^4.23.15",
-    "ws": "^8.22.0"
+    "@google/genai": "^1.0.0",
+    "express": "^4.21.2",
+    "firebase": "^11.0.0",
+    "firebase-admin": "^13.0.0",
+    "lamejs": "^1.2.1",
+    "ws": "^8.18.0",
+    "tsx": "^4.19.2"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.0.0",
-    "@types/cors": "^2.8.19",
-    "@types/express": "^5.0.6",
-    "@types/node": "^22.0.0",
-    "@types/react": "^18.3.5",
-    "@types/react-dom": "^18.3.0",
-    "@types/ws": "^8.18.1",
-    "@vitejs/plugin-react": "^4.3.1",
-    "tailwindcss": "^4.0.0",
-    "typescript": "^5.5.3",
-    "vite": "^5.4.2"
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "eslint": "^9.17.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.19.0",
+    "vitest": "^2.1.8"
   }
 }
