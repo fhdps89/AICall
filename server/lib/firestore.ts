@@ -3,6 +3,7 @@ import { getFirestore, type Firestore, type Transaction } from 'firebase-admin/f
 import type { RequestHandler } from 'express';
 import type { z } from 'zod';
 import type { Clock } from '../adapters/clock.js';
+import type { AccountKind } from '../../shared/types/common.js';
 import { log, type LogOptions } from '../logger.js';
 
 export type DocData = Record<string, unknown>;
@@ -90,8 +91,13 @@ export function assertOwnedKeys(patch: object, ownedKeys: readonly string[]): vo
 // 좁은 Db 인터페이스
 // ---------------------------------------------------------------------------
 
+/** 컬렉션 바로 아래 문서를 필드 하나의 같음 조건으로 세는 질의. 컬렉션 그룹 질의는 쓰지 않는다. */
+export type CountValue = string | number | boolean;
+
 export interface DbTransaction {
   get(path: string): Promise<DocData | null>;
+  /** 읽기다(모든 쓰기보다 먼저 호출). */
+  countWhere(collectionPath: string, field: string, value: CountValue): Promise<number>;
   create(path: string, data: DocData): void;
   set(path: string, data: DocData): void;
   update(path: string, patch: DocData): void;
@@ -99,6 +105,7 @@ export interface DbTransaction {
 
 export interface Db {
   get(path: string): Promise<DocData | null>;
+  countWhere(collectionPath: string, field: string, value: CountValue): Promise<number>;
   /** 이미 있으면 DocumentAlreadyExistsError. */
   create(path: string, data: DocData): Promise<void>;
   set(path: string, data: DocData): Promise<void>;
@@ -139,6 +146,10 @@ function adminTransaction(firestore: Firestore, t: Transaction): DbTransaction {
       const snapshot = await t.get(firestore.doc(path));
       return snapshot.exists ? (snapshot.data() as DocData) : null;
     },
+    async countWhere(collectionPath, field, value) {
+      const snapshot = await t.get(firestore.collection(collectionPath).where(field, '==', value).count());
+      return snapshot.data().count;
+    },
     create(path, data) {
       t.create(firestore.doc(path), data);
     },
@@ -156,6 +167,10 @@ export function createAdminDb(firestore: Firestore): Db {
     async get(path) {
       const snapshot = await firestore.doc(path).get();
       return snapshot.exists ? (snapshot.data() as DocData) : null;
+    },
+    async countWhere(collectionPath, field, value) {
+      const snapshot = await firestore.collection(collectionPath).where(field, '==', value).count().get();
+      return snapshot.data().count;
     },
     async create(path, data) {
       try {
@@ -265,6 +280,12 @@ export class MeteredDb implements Db {
     return this.inner.get(path);
   }
 
+  /** 집계 질의는 읽기 1회로 센다(Firestore 과금도 인덱스 항목 1000개당 읽기 1회). */
+  async countWhere(collectionPath: string, field: string, value: CountValue): Promise<number> {
+    this.beforeRead();
+    return this.inner.countWhere(collectionPath, field, value);
+  }
+
   async create(path: string, data: DocData): Promise<void> {
     this.beforeWrite('create');
     return this.inner.create(path, data);
@@ -292,6 +313,10 @@ export class MeteredDb implements Db {
           this.beforeRead();
           return tx.get(path);
         },
+        countWhere: (collectionPath, field, value) => {
+          this.beforeRead();
+          return tx.countWhere(collectionPath, field, value);
+        },
         create: (path, data) => {
           this.beforeWrite('tx.create');
           tx.create(path, data);
@@ -312,7 +337,26 @@ export class MeteredDb implements Db {
 export interface MeterMiddlewareOptions {
   clock: Clock;
   sink?: LogOptions['sink'];
+  /** 주면 요청 로그 extra에 `version`을 넣는다(§1.4 로그 규약, S1-3 수용 기준 5). */
+  version?: string;
 }
+
+/** 핸들러가 `res.locals`에 남겨 요청 로그에 실리는 값. 로거가 금지 키를 제거하고 `*uid` 값은 해시한다. */
+export interface RequestLogLocals {
+  accountKind?: AccountKind;
+  logExtra?: Record<string, unknown>;
+  /** `logBaseUrl`이 마운트 지점에서 적어 둔 `req.baseUrl`. 응답 때는 Express가 baseUrl을 되돌려 놓아 쓸 수 없다. */
+  logBaseUrl?: string;
+}
+
+/**
+ * `app.use('/api', logBaseUrl, ...)`처럼 마운트 맨 앞에 둔다. 마운트 접두사(`req.baseUrl`)를 요청 로그용으로 기억한다.
+ * 미들웨어가 응답을 끊은 요청(401·403·404)도 `/api`·`/internal`로 구분해 남기기 위해서다.
+ */
+export const logBaseUrl: RequestHandler = (req, res, next) => {
+  (res.locals as RequestLogLocals).logBaseUrl = req.baseUrl;
+  next();
+};
 
 /**
  * 요청마다 RequestMeter를 만들어 res.locals.meter에 붙이고, 응답이 끝나면 로그 한 줄을 남긴다.
@@ -325,15 +369,28 @@ export function meterMiddleware(options: MeterMiddlewareOptions): RequestHandler
     const startedMs = clock.now().getTime();
     res.locals.meter = meter;
     res.on('finish', () => {
-      // 원본 경로에는 id 같은 값이 들어갈 수 있어 라우트 템플릿만 남긴다. 매칭된 라우트가 없으면 '(unmatched)'.
+      const locals = res.locals as RequestLogLocals;
+      // 원본 경로에는 이메일·id 같은 값이 들어갈 수 있어 절대 남기지 않는다. 마운트 접두사 + 라우트 템플릿만 쓰고,
+      // 라우트가 매칭되지 않았으면(미들웨어에서 끊긴 요청 포함) 접두사만, 접두사도 없으면 '(unmatched)'.
+      const baseUrl = locals.logBaseUrl ?? req.baseUrl;
       const route: unknown = req.route?.path;
-      const path = req.route === undefined ? '(unmatched)' : typeof route === 'string' ? route : String(route);
+      const path =
+        req.route === undefined
+          ? baseUrl || '(unmatched)'
+          : `${baseUrl}${typeof route === 'string' ? route : String(route)}`;
       log(
         {
           stage: 'request',
           status: String(res.statusCode),
+          account_kind: locals.accountKind ?? null,
           latency_ms: clock.now().getTime() - startedMs,
-          extra: { method: req.method, path, ...meter.logFields() },
+          extra: {
+            method: req.method,
+            path,
+            ...meter.logFields(),
+            ...(options.version !== undefined ? { version: options.version } : {}),
+            ...locals.logExtra,
+          },
         },
         { clock, ...(sink ? { sink } : {}) },
       );

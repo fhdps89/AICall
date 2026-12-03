@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (처음 판, S1-1)
+# 원콜 V2 아키텍처 (S1-3 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -11,7 +11,7 @@ S1-1에서 만든 것은 굵게 표시했다. 나머지는 이후 단계에서 �
 ├── server.ts                  # AIS 게시 진입점(`npm start`). S1-1에서 바꾸지 않는다
 ├── server/
 │   ├── index.ts               # 새 서버 기동(`npm run serve:v2`, 기본 포트 8081): version 읽기 → 비밀 fail-closed 검사(실패 로그에도 version 포함) → listen → 부팅 로그
-│   ├── app.ts                 # Express 앱 조립(현재 health 라우터만)
+│   ├── app.ts                 # Express 앱 조립(health + `deps`가 있으면 인증·계정·홈·내부 라우트, §7)
 │   ├── logger.ts              # 한 줄 JSON 로거. 서버에서 유일하게 stdout에 쓰는 지점
 │   ├── smoke.ts               # 빌드된 server/ 전체 import + 가짜 env 기동 + /api/health 확인
 │   ├── version.ts             # version.txt 읽기(없거나 비면 "unknown")
@@ -91,3 +91,27 @@ S1-1부터 매 PR이 통과해야 한다. 각 가드는 합성 위반 문자열�
 - **규칙**: `firestore.rules`는 전면 거부 그대로(클라이언트 직접 읽기·쓰기 없음). `npm run test:rules`가 에뮬레이터로 검증한다.
 - **과 데이터**: `curricula/{us_travel,opic}.json`(`index` 0부터). 원본에 제목만 있어 `goal_en`은 빈 문자열, `key_phrases_en`은 빈 배열이며 내용을 지어내지 않았다. `incompleteLessonIndexes()`가 미완성 과를 알려 준다. `opic.json`은 초안, 찬식님 확인 전이다.
 - **상태 머신**: `server/domain/stateMachines.ts`의 SM-1/2/3 전이표와 `assertTransition()`(`409 INVALID_TRANSITION`). 조건이 있는 전이는 호출 쪽이 문맥을 넘겨야 한다.
+
+## 7. 인증·세션·초대 (S1-3)
+
+로그인은 Google 1종이다. 클라이언트는 Firebase Auth SDK(`GoogleAuthProvider`)를 로그인에만 쓰고, Firestore SDK는 쓰지 않는다(정적 가드 4). 서버가 Firebase ID 토큰을 세션 쿠키로 바꾼 뒤에는 클라이언트의 Firebase 로그인 상태를 바로 지운다.
+
+- **흐름**: ① 클라이언트가 팝업으로 Google 로그인 → ID 토큰 ② `POST /api/session {idToken}`(API-01)이 토큰을 검증(`email_verified`가 참이고 `auth_time`이 5분 안이어야 함, 아니면 `401 INVALID_TOKEN`)하고 세션 쿠키 + CSRF 쿠키를 내림, `{account_exists}` 응답 ③ 계정이 없으면 `/onboarding`에서 수업 목록을 고르고 `POST /api/account`(API-02, 초대 명단·`real` 상한 확인, 쓰기 5건) 뒤 선택적으로 `POST /api/account/consent`(API-03) ④ `/`에서 `GET /api/home`(API-07, 쓰기 0)과 `POST /api/home/seen`(API-08, 하루 첫 호출만 쓰기 1).
+- **쿠키**: 세션 쿠키 `__Host-onecall_session`은 `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=1209600`(14일, `Domain` 없음). 값은 Firebase Admin `createSessionCookie` 결과다. CSRF 쿠키 `__Host-csrf_token`은 `HttpOnly`가 아니고 나머지 속성은 같으며 값은 `crypto.randomBytes(32)`의 16진수다. 로그인마다 새로 만든다. `__Host-` 접두사는 브라우저가 `Secure`·`Path=/`·`Domain` 없음인 쿠키만 받게 해서, 배포 주소(`ai.studio` 아래 다른 앱이 형제 서브도메인으로 있을 수 있음)의 다른 앱이 같은 이름의 쿠키를 심거나 덮어쓰지 못하게 한다. 이름 상수는 `shared/session.ts`(클라이언트도 CSRF 쿠키를 읽는다). `localhost`의 `http` 시험은 Chrome·Firefox만 받는다(Safari는 `Secure` 쿠키를 거부).
+- **최근 로그인 확인**: `POST /api/session`은 ID 토큰의 `auth_time`이 주입된 Clock 기준 5분을 넘었거나 없으면 `401 INVALID_TOKEN`이다(유출된 1시간짜리 ID 토큰으로 14일 세션을 만들지 못하게, Firebase 권장). `AuthAdapter.verifyIdToken`이 `auth_time`(epoch 초)을 돌려준다.
+- **세션 검증**: 모든 `/api` 라우트(`/api/health`, `/api/session` 제외)는 `server/api/middleware/`의 `origin`(쓰기 요청만) → `session`(쿠키 검증, 없거나 만료·위조·폐기면 `401 INVALID_TOKEN`) → `csrf` → `disabled`(계정을 한 번 읽고 `status=disabled`면 `403 ACCOUNT_DISABLED`) 순서를 지난다. 폐기 확인은 켜져 있다(`SESSION_CHECK_REVOKED`, `server/config/session.ts`). uid는 세션에서만 얻고 경로·본문·쿼리로 받지 않는다. 정지 계정에는 `POST /api/session`도 세션을 내리지 않고 `403`이다.
+- **CSRF(Origin 허용 목록 + 이중 제출)**: 상태를 바꾸는 모든 `/api` 요청(GET·HEAD·OPTIONS 제외, `POST /api/session`과 없는 경로 포함)은 먼저 Origin 허용 목록을 통과해야 한다(세션 검증보다 앞이라 위조 요청이 Firebase 호출까지 못 간다). 그 뒤 인증된 요청은 CSRF 쿠키와 같은 값을 `X-CSRF-Token` 헤더로 보내야 한다(상수 시간 비교). 어느 쪽이든 실패하면 `403 CSRF_FAILED`이고, 같은 이름의 CSRF 쿠키가 둘 이상 실려 오면(형제 도메인의 덮어쓰기 시도) 값이 같아도 거부한다. 계정 읽기 앞에서 막는다. `POST /api/session`은 아직 CSRF 쿠키가 없어 Origin 검사만 받는다.
+- **`Origin` 헤더가 없는 쓰기 요청은 거부한다(`403`)**: 브라우저는 다른 사이트에서 보내는 POST에 항상 `Origin`을 붙이고, 같은 출처의 `fetch` POST에도 최신 브라우저는 붙인다. 이 API의 정상 호출자는 브라우저뿐이라(서버 간 호출은 `/internal`) 안전한 쪽으로 거부하고, 업무지시서 항목과 충돌하지 않는다. `Origin: null`(샌드박스 iframe 등)도 목록에 없으므로 거부한다. 서버 간 `/api` 호출이 생기면 이 정책을 다시 정한다.
+- **Origin 허용 목록**: 환경 변수 `ONCALL_V2_ALLOWED_ORIGINS`(쉼표 구분, 비밀 아님). 없으면 기본 `https://aicall.ai.studio`(현재 라이브 AI Studio 주소로 `PROJECT_CONTEXT.md`·`README.md`에 기록된 값이며 설계서에 있는 값이 아니다). 로컬 시험 때는 클라이언트 개발 서버 Origin을 넣는다.
+- **초대**: `beta_invites/{email_lower}`(AccountModule 소유). 이메일은 앞뒤 공백을 지우고 소문자로 바꿔 비교·저장한다. 등록은 내부 API(`POST /internal/beta-invites`)로만 하고, 같은 이메일의 계정(주로 test 계정)이 이미 있으면 `409 ALREADY_EXISTS`다. 초대가 없으면 `POST /api/account`가 `403 NOT_INVITED`다. 이미 계정이 있으면 초대 여부와 관계없이 `409 ALREADY_EXISTS`(계정 확인이 먼저). `real` 계정이 11개면 12번째는 `403 ACCOUNT_LIMIT`이다(`kind=test`는 세지 않는다, ADR-005).
+- **가입 트랜잭션**: 모든 읽기(계정, 초대, `real` 수)를 끝낸 뒤 계정 + Progress 2 + Plan 2를 한 번에 쓴다. Progress·Plan은 소유 모듈의 함수(`modules/review/write.ts`, `modules/plan/write.ts`)로만 쓰고, 계정 모듈이 그 경로를 직접 쓰지 않는다. 과 내용(`goal_en` 등)은 필요 없다. `last_seen_date`는 가입 당일(KST) 값이다.
+- **내부 비밀**: `/internal/*`는 `server/internal/router.ts`가 `X-Internal-Secret`을 상수 시간으로 비교한다(`SHA-256` 선해시 + `timingSafeEqual`). 헤더가 없거나 틀리면, 그리고 비밀이 맞아도 없는 경로면 같은 모양의 `404`다(존재 여부 미노출). 비밀 검사가 JSON 본문 파싱보다 앞이라 비밀 없이 깨진 JSON을 보내도 `404`다(`/api`만 앱 수준에서 JSON을 파싱한다). 값은 로그·응답에 쓰지 않는다.
+- **동의**: 문구 정본은 `shared/consent.ts`(업무지시서 §1.6 원문, 클라이언트가 server/ 코드를 import하지 않도록 shared에 둠, `server/config/consent.ts`가 같은 이름으로 다시 내보냄, 클라이언트도 이 상수를 그대로 보여 줌, 테스트가 원문과 바이트 단위로 대조). `CONSENT_VERSION`은 `2026-12-02`이고 `CONSENT_VERSION_CONFIRMED=true`다(2026-12-03 01:11 KST에 정한 값). `POST /api/account/consent`는 현재 판만 받는다(다르면 `400`). 철회(API-04)는 `recording_consent_at`·`recording_consent_version`을 `null`로 되돌린다(철회 시각 필드 없음). 통화 API(S2-2)는 `assertConsent`/`requireConsent`로 동의를 확인하며, 동의가 없거나 철회했거나 옛 문구 판이면 `403 CONSENT_REQUIRED`다.
+- **test 계정**: `POST /internal/test-accounts {email}`(API-49)이 `kind=test` 계정을 만든다(쓰기 5건, 초대·상한 없음). uid는 `AuthAdapter.getOrCreateUserByEmail`이 정한다(운영은 Firebase 사용자 uid, 테스트는 결정론적 값). 이메일이 초대 명단에 있으면 `409 ALREADY_EXISTS`(초대받은 실제 사용자가 영구히 test 계정이 되는 일을 막음). **test 계정에는 반드시 전용 테스트 구글 계정의 이메일을 쓴다**(실제 사용자 이메일 금지, ADR-005).
+- **요청 로그의 `path`**: `req.baseUrl + req.route.path`(예: `/api/home`, `/api/account/curriculum`). 라우트가 매칭되지 않은 요청(미들웨어에서 끊긴 401·403·404 포함)은 마운트 접두사(`/api`, `/internal`)만, 접두사도 없으면 `(unmatched)`다. 이메일 같은 값이 들어갈 수 있는 원본 경로는 절대 남기지 않는다(`logBaseUrl`이 마운트 지점에서 접두사를 기억한다).
+- **`POST /api/home/seen`**: 계정을 읽고 `last_seen_date`를 조건부로 갱신하는 일을 한 트랜잭션(읽기 1 + 쓰기 0~1)에 묶는다. 두 탭이 동시에 첫 호출을 해도 쓰기는 1건이다(`InMemoryDb`도 읽은 문서가 바뀌면 트랜잭션을 다시 실행해 이 경쟁을 재현한다. 집계 질의의 충돌 검사는 재현하지 못한다).
+- **로그아웃**: 로그아웃·세션 해제 엔드포인트는 없다(업무지시서에 없는 항목). 세션은 14일 만료나 서버 쪽 폐기(`revokeRefreshTokens`, 운영자 작업)로만 끝난다.
+- **응답의 계정 요약**: `account`에는 uid와 이메일을 싣지 않는다(`AccountView`).
+- **클라이언트 번들**: Firebase Auth SDK는 Login 화면에서만 동적 `import()`로 불러온다(`client/src/lib/firebase.ts`, 설정 점검은 SDK 없는 `firebaseConfig.ts`). Home 첫 로드 번들에는 SDK가 들어가지 않는다. `t_home_ready_ms`는 페이지를 새로 연 경우 페이지 시작부터, 앱 안에서 넘어온 경우 Home 마운트부터 잰다.
+- **어댑터**: `server/adapters/auth.ts`(인터페이스), `adapters/auth/firebaseAuth.ts`(Firebase Admin, 처음 쓸 때 초기화), `adapters/mock/mockAuth.ts`(테스트용, 네트워크·난수 없음). 운영 의존성(Firestore·Auth·내부 비밀)은 `startServer` 때 `server/lib/realDeps.ts`가 만들고 Firebase 초기화는 첫 사용 때다. `createApp`은 `deps`를 주면 인증·계정·홈·내부 라우트를 올리고, 없으면 `/api/health`만 있다.
+

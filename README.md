@@ -86,3 +86,29 @@ npm start
 5. CI(`.github/workflows/ci.yml`): PR과 `main` push에서 `typecheck`·`lint`·`test`·`build`·`build:client`·`smoke`를 돌리고(ffmpeg 설치 포함), `main` push에서 `verify`가 통과하면 방금 머지된 커밋(머지 커밋)의 해시 7자리를 `version.txt`에 써서 `[skip ci]`로 자동 커밋합니다(`version` 잡은 `needs: verify`, 동시 실행은 `concurrency: version-txt`로 직렬화). `main`이 브랜치 보호 상태면 이 push에는 우회 권한이 필요하며, 이 자동 커밋은 S1 묶음 머지 뒤에 확인합니다.
 6. 구조와 원칙은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 저장소·Firebase 분리 결정은 [ADR-006](docs/adr/ADR-006-새-저장소-및-별도-Firebase-프로젝트-운영.md)를 봅니다.
 7. 규칙 테스트(S1-2): `npm run test:rules`는 `firebase-tools@15`로 Firestore 에뮬레이터(포트 8085, 프로젝트 ID `demo-onecall-rules`)를 띄워 `tests/rules/firestore.rules.test.ts`를 돌립니다. Java가 필요하고, 실제 Firebase 프로젝트에는 연결·게시하지 않습니다. `npm test`는 이 파일을 제외합니다(에뮬레이터 없이 돌려도 실패하지 않음).
+
+## S1-3 로그인·가입 로컬 시험
+
+새 서버(`npm run serve:v2`)에만 붙는 기능이다. 게시 진입점(루트 `server.ts`, `npm start`)은 그대로이고 이 라우트가 없다. 자동 테스트는 모의 인증만 쓰고 네트워크를 타지 않는다(`npm test`).
+
+1. 서버 환경 변수(이름만, 값은 저장소에 두지 않는다):
+   - 필수(기동 검사): `FIREBASE_SERVICE_ACCOUNT_JSON`, `ONCALL_V2_INTERNAL_SECRET`
+   - 선택: `ONCALL_V2_ALLOWED_ORIGINS` — 상태를 바꾸는 모든 `/api` 요청(로그인 포함)이 받는 Origin 목록(쉼표 구분, 비밀 아님, `Origin`이 없거나 목록에 없으면 `403`). 없으면 `https://aicall.ai.studio`(현재 라이브 AI Studio 주소, 위 PROJECT_CONTEXT·이 README 기록). 로컬 시험에는 클라이언트 개발 서버 주소(예: `http://localhost:5173`)를 넣는다.
+   - 서비스 계정 JSON 형식 오류는 기동이 아니라 첫 인증·DB 요청에서 드러난다(Firebase를 처음 쓸 때 초기화).
+2. 클라이언트 환경 변수(Vite, 빌드 때 번들에 들어간다. Firebase 웹 설정은 비밀이 아니지만 값은 저장소에 넣지 않는다):
+   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID` (`aicall-v2` 웹 앱 설정에서 가져온다)
+   - 비어 있으면 로그인 화면이 빠진 이름을 알려 주고 로그인 버튼이 꺼진다.
+3. 실행:
+   ```bash
+   ONCALL_V2_ALLOWED_ORIGINS=http://localhost:5173 npm run serve:v2   # API, 8081
+   npx vite --config client/vite.config.ts                             # 화면, 5173 (/api를 8081로 넘김)
+   ```
+   `http://localhost:5173`에서 로그인하면 된다. 쿠키(`__Host-onecall_session`, `__Host-csrf_token`)는 `Secure`라서 `localhost`가 아닌 `http` 주소에서는 저장되지 않고, `localhost`에서도 Chrome·Firefox만 받는다(Safari는 거부).
+4. 초대와 테스트 계정(운영자가 내부 API로 한다):
+   ```bash
+   curl -X POST http://localhost:8081/internal/beta-invites -H "X-Internal-Secret: $ONCALL_V2_INTERNAL_SECRET" -H "Content-Type: application/json" -d '{"email":"초대할 주소"}'
+   curl -X POST http://localhost:8081/internal/test-accounts -H "X-Internal-Secret: $ONCALL_V2_INTERNAL_SECRET" -H "Content-Type: application/json" -d '{"email":"테스트용 구글 계정"}'
+   ```
+   비밀이 틀리면(본문이 깨진 JSON이어도) `404`다. test 계정에는 전용 테스트 구글 계정만 쓴다. 초대 명단에 있는 이메일로는 만들 수 없고(`409`), 반대로 test 계정이 있는 이메일은 초대할 수 없다(`409`). 초대받지 않은 계정은 가입(`POST /api/account`)에서 `403 NOT_INVITED`가 된다.
+5. 아직 확정·실행되지 않은 것: `aicall-v2` Authentication의 Google 로그인 사용 설정과 초대할 이메일 등록(찬식님·EL 조치), `CONSENT_VERSION`은 `2026-12-02`(`shared/consent.ts`, `server/config/consent.ts`가 다시 내보냄).
+

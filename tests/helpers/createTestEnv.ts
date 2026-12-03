@@ -3,7 +3,9 @@ import type { AddressInfo } from 'node:net';
 import { Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { FixedClock } from '../../server/adapters/clock.js';
+import { MockAuth } from '../../server/adapters/mock/mockAuth.js';
 import { createApp } from '../../server/app.js';
+import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SEC } from '../../server/config/session.js';
 import { InMemoryDb } from '../../server/lib/inMemoryDb.js';
 import { MeteredDb, RequestMeter, createValidated } from '../../server/lib/firestore.js';
 import { kstDate } from '../../server/lib/kstDate.js';
@@ -11,12 +13,27 @@ import { AccountSchema } from '../../server/lib/schema/index.js';
 import type { Account } from '../../shared/types/entities.js';
 
 /**
- * S1-2 기본 골격(§2.3). 미래 단계의 모의 어댑터(drive, live, llm, stt, tts, push)는 도입 단계에서 하나씩 더한다.
+ * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
+ * 미래 단계의 모의 어댑터(drive, live, llm, stt, tts, push)는 도입 단계에서 하나씩 더한다.
  */
 export interface AuthedRequest {
+  baseUrl: string;
   get(path: string, init?: RequestInit): Promise<Response>;
   post(path: string, body?: unknown, init?: RequestInit): Promise<Response>;
   close(): Promise<void>;
+}
+
+export interface AuthedRequestOptions {
+  /** 세션 쿠키에 넣을 이메일. 기본은 `${uid}@example.test`. */
+  email?: string;
+  /** 기본 'valid'(쿠키와 같은 값을 헤더로). 'missing'은 헤더 생략, 그 밖의 문자열은 쿠키와 다른 헤더 값. */
+  csrf?: 'valid' | 'missing' | { header: string };
+  /** 세션 쿠키 값을 직접 지정(만료·위조 시험). */
+  sessionCookie?: string;
+  /** 세션 쿠키를 아예 보내지 않는다. */
+  noSession?: boolean;
+  /** 쓰기 요청에 붙일 Origin. 기본은 허용 Origin. `null`이면 Origin 헤더를 아예 보내지 않는다. */
+  origin?: string | null;
 }
 
 export interface TestEnv {
@@ -27,23 +44,42 @@ export interface TestEnv {
   store: InMemoryDb;
   meter: RequestMeter;
   app: Express;
+  auth: MockAuth;
+  /** 앱이 남긴 로그 줄(한 줄 JSON). */
+  logs: string[];
+  internalSecret: string;
+  allowedOrigin: string;
   seedAccount(overrides?: Partial<Account>): Promise<Account>;
-  authedRequest(uid: string): Promise<AuthedRequest>;
+  authedRequest(uid: string, options?: AuthedRequestOptions): Promise<AuthedRequest>;
+  /** 로그인 전(쿠키 없음) 클라이언트. Origin 헤더는 호출마다 직접 준다(기본으로 붙이지 않는다). */
+  anonymousRequest(): Promise<AuthedRequest>;
+  /** 요청 로그(stage=request)만 파싱해서 돌려준다. */
+  requestLogs(): Array<Record<string, unknown>>;
 }
 
 const DEFAULT_NOW = '2026-12-03T00:00:00.000Z';
 
-// TODO(S1-3): 실제 세션 쿠키·CSRF 규약이 정해지면 바꾼다. 그때까지는 서버가 인식하지 않는 자리 표시 값이다.
-const PLACEHOLDER_SESSION_COOKIE = (uid: string): string => `onecall_session=test-${uid}`;
-const PLACEHOLDER_CSRF_TOKEN = 'test-csrf';
+export const TEST_ALLOWED_ORIGIN = 'https://onecall.example.test';
+export const TEST_INTERNAL_SECRET = 'FAKE_INTERNAL_SECRET_FOR_TESTS_32_BYTES_MIN';
+export const TEST_CSRF_TOKEN = 'test-csrf-token-0123456789abcdef';
 
 export function createTestEnv(options: { now?: Date | number | string } = {}): TestEnv {
   const clock = new FixedClock(options.now ?? DEFAULT_NOW);
   const store = new InMemoryDb();
+  const auth = new MockAuth(clock);
+  const logs: string[] = [];
+  const sink = (line: string): void => {
+    logs.push(line);
+  };
   // 시딩과 일반 쓰기가 막히지 않게 POST로 시작한다. GET 차단을 확인하려면 meter.method를 바꾼다.
   const meter = new RequestMeter('POST');
   const db = new MeteredDb(store, meter);
-  const app = createApp({ version: 'test', requestMeter: { clock } });
+  const app = createApp({
+    version: 'test',
+    requestMeter: { clock, sink },
+    deps: { db: store, auth, clock, internalSecret: TEST_INTERNAL_SECRET, allowedOrigins: [TEST_ALLOWED_ORIGIN], sink },
+  });
+  const servers: Server[] = [];
   let seeded = 0;
 
   async function seedAccount(overrides: Partial<Account> = {}): Promise<Account> {
@@ -69,23 +105,41 @@ export function createTestEnv(options: { now?: Date | number | string } = {}): T
     return account;
   }
 
-  async function authedRequest(uid: string): Promise<AuthedRequest> {
+  async function listen(
+    makeCookie: () => string | undefined,
+    csrf: AuthedRequestOptions['csrf'],
+    origin: string | null,
+  ): Promise<AuthedRequest> {
     const server: Server = await new Promise((resolve, reject) => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
       listening.once('error', reject);
     });
+    servers.push(server);
     const { port } = server.address() as AddressInfo;
     const baseUrl = `http://127.0.0.1:${port}`;
-    const headers = (extra?: RequestInit['headers']): Headers => {
+    const headers = (extra?: RequestInit['headers'], mutating = false): Headers => {
       const merged = new Headers(extra);
-      merged.set('Cookie', PLACEHOLDER_SESSION_COOKIE(uid));
-      merged.set('X-CSRF-Token', PLACEHOLDER_CSRF_TOKEN);
+      const cookies: string[] = [];
+      const session = makeCookie();
+      if (session !== undefined) {
+        cookies.push(`${SESSION_COOKIE_NAME}=${session}`, `${CSRF_COOKIE_NAME}=${TEST_CSRF_TOKEN}`);
+      }
+      if (cookies.length > 0 && !merged.has('Cookie')) {
+        merged.set('Cookie', cookies.join('; '));
+      }
+      if (mutating && origin !== null && !merged.has('Origin')) {
+        merged.set('Origin', origin);
+      }
+      if (mutating && session !== undefined && csrf !== 'missing') {
+        merged.set('X-CSRF-Token', typeof csrf === 'object' ? csrf.header : TEST_CSRF_TOKEN);
+      }
       return merged;
     };
     return {
+      baseUrl,
       get: (path, init) => fetch(`${baseUrl}${path}`, { ...init, method: 'GET', headers: headers(init?.headers) }),
       post: (path, body, init) => {
-        const requestHeaders = headers(init?.headers);
+        const requestHeaders = headers(init?.headers, true);
         if (body !== undefined) {
           requestHeaders.set('Content-Type', 'application/json');
         }
@@ -103,5 +157,37 @@ export function createTestEnv(options: { now?: Date | number | string } = {}): T
     };
   }
 
-  return { clock, db, store, meter, app, seedAccount, authedRequest };
+  async function authedRequest(uid: string, requestOptions: AuthedRequestOptions = {}): Promise<AuthedRequest> {
+    const email = requestOptions.email ?? `${uid}@example.test`;
+    // 요청 시점의 Clock으로 발급한다(시간을 되감거나 앞당긴 뒤에도 같은 하네스를 쓴다).
+    const makeCookie = (): string | undefined =>
+      requestOptions.noSession
+        ? undefined
+        : (requestOptions.sessionCookie ?? auth.issueSessionCookie({ uid, email }, SESSION_MAX_AGE_SEC * 1000));
+    return listen(makeCookie, requestOptions.csrf ?? 'valid', requestOptions.origin === undefined ? TEST_ALLOWED_ORIGIN : requestOptions.origin);
+  }
+
+  async function anonymousRequest(): Promise<AuthedRequest> {
+    return listen(() => undefined, 'missing', null);
+  }
+
+  function requestLogs(): Array<Record<string, unknown>> {
+    return logs.map((line) => JSON.parse(line) as Record<string, unknown>).filter((entry) => entry.stage === 'request');
+  }
+
+  return {
+    clock,
+    db,
+    store,
+    meter,
+    app,
+    auth,
+    logs,
+    internalSecret: TEST_INTERNAL_SECRET,
+    allowedOrigin: TEST_ALLOWED_ORIGIN,
+    seedAccount,
+    authedRequest,
+    anonymousRequest,
+    requestLogs,
+  };
 }

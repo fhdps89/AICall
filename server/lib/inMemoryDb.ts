@@ -1,10 +1,13 @@
 import {
   DocumentAlreadyExistsError,
   DocumentNotFoundError,
+  type CountValue,
   type Db,
   type DbTransaction,
   type DocData,
 } from './firestore.js';
+
+const MAX_TRANSACTION_ATTEMPTS = 5;
 
 export type WriteOp = 'create' | 'set' | 'update' | 'delete';
 
@@ -48,10 +51,14 @@ function assertDocPath(path: string): void {
  * update는 최상위 필드만 병합한다(점 표기 필드 경로는 지원하지 않는다).
  * 트랜잭션은 쓰기를 모아 커밋 때 한꺼번에 적용하며, 하나라도 실패하면 아무것도 적용하지 않는다.
  * Firestore처럼 쓰기 뒤의 tx.get()은 거부한다.
+ * 트랜잭션은 낙관적 동시성도 흉내 낸다: 읽은 문서가 커밋 전에 다른 쓰기로 바뀌었으면 함수를 처음부터 다시 실행한다(최대 5회).
+ * 단, 집계(countWhere) 읽기는 이 충돌 검사에 들지 않는다(집계 상한의 동시성 보호는 에뮬레이터·실서비스에서만 확인할 수 있다).
  */
 export class InMemoryDb implements Db {
   private readonly docs = new Map<string, DocData>();
   private readonly log: WriteRecord[] = [];
+  /** 문서별 쓰기 횟수. 트랜잭션이 읽은 뒤 바뀌었는지 보는 데 쓴다. */
+  private readonly versions = new Map<string, number>();
 
   /** 성공적으로 적용된 쓰기만 순서대로 담긴다. */
   get writes(): readonly WriteRecord[] {
@@ -80,6 +87,18 @@ export class InMemoryDb implements Db {
     return total;
   }
 
+  /** 컬렉션 바로 아래 문서 중 `field === value`인 수. */
+  peekCountWhere(collectionPath: string, field: string, value: CountValue): number {
+    const prefix = `${collectionPath}/`;
+    let total = 0;
+    for (const [path, doc] of this.docs) {
+      if (path.startsWith(prefix) && !path.slice(prefix.length).includes('/') && doc[field] === value) {
+        total += 1;
+      }
+    }
+    return total;
+  }
+
   paths(): string[] {
     return [...this.docs.keys()].sort();
   }
@@ -87,6 +106,10 @@ export class InMemoryDb implements Db {
   async get(path: string): Promise<DocData | null> {
     assertDocPath(path);
     return this.peek(path);
+  }
+
+  async countWhere(collectionPath: string, field: string, value: CountValue): Promise<number> {
+    return this.peekCountWhere(collectionPath, field, value);
   }
 
   async create(path: string, data: DocData): Promise<void> {
@@ -106,27 +129,43 @@ export class InMemoryDb implements Db {
   }
 
   async runTransaction<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
-    const pending: WriteRecord[] = [];
-    const tx: DbTransaction = {
-      get: async (path) => {
-        if (pending.length > 0) {
-          throw new Error('Firestore transactions require all reads to be executed before all writes');
-        }
-        return this.get(path);
-      },
-      create: (path, data) => {
-        pending.push({ op: 'create', path, data });
-      },
-      set: (path, data) => {
-        pending.push({ op: 'set', path, data });
-      },
-      update: (path, patch) => {
-        pending.push({ op: 'update', path, data: patch });
-      },
-    };
-    const result = await fn(tx);
-    this.apply(pending);
-    return result;
+    for (let attempt = 1; ; attempt += 1) {
+      const pending: WriteRecord[] = [];
+      const readVersions = new Map<string, number>();
+      const tx: DbTransaction = {
+        get: async (path) => {
+          if (pending.length > 0) {
+            throw new Error('Firestore transactions require all reads to be executed before all writes');
+          }
+          readVersions.set(path, this.versions.get(path) ?? 0);
+          return this.get(path);
+        },
+        countWhere: async (collectionPath, field, value) => {
+          if (pending.length > 0) {
+            throw new Error('Firestore transactions require all reads to be executed before all writes');
+          }
+          return this.peekCountWhere(collectionPath, field, value);
+        },
+        create: (path, data) => {
+          pending.push({ op: 'create', path, data });
+        },
+        set: (path, data) => {
+          pending.push({ op: 'set', path, data });
+        },
+        update: (path, patch) => {
+          pending.push({ op: 'update', path, data: patch });
+        },
+      };
+      const result = await fn(tx);
+      const conflict = [...readVersions].some(([path, version]) => (this.versions.get(path) ?? 0) !== version);
+      if (!conflict) {
+        this.apply(pending);
+        return result;
+      }
+      if (attempt >= MAX_TRANSACTION_ATTEMPTS) {
+        throw new Error('transaction aborted: too much contention');
+      }
+    }
   }
 
   // 먼저 사본에 전부 적용해 보고, 끝까지 성공해야 실제 저장소와 기록에 반영한다.
@@ -164,5 +203,8 @@ export class InMemoryDb implements Db {
       this.docs.set(path, doc);
     }
     this.log.push(...applied);
+    for (const record of applied) {
+      this.versions.set(record.path, (this.versions.get(record.path) ?? 0) + 1);
+    }
   }
 }

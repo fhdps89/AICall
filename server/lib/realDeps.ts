@@ -1,0 +1,48 @@
+import { createFirebaseAuth, defaultAuthClient } from '../adapters/auth/firebaseAuth.js';
+import type { Clock } from '../adapters/clock.js';
+import type { AppDeps } from '../api/deps.js';
+import { parseAllowedOrigins } from '../config/session.js';
+import type { EnvMap } from '../config/env.js';
+import type { LogOptions } from '../logger.js';
+import { createAdminDb, initAdminFirestore, type Db } from './firestore.js';
+
+/**
+ * 운영 의존성(Firebase Admin Auth + Firestore, 내부 비밀)을 startServer 때 만든다. import 때는 호출되지 않는다.
+ * Firebase 초기화는 첫 요청이 Firestore나 Auth를 쓸 때 한 번만 일어난다(지연 초기화).
+ * 그래서 서비스 계정 JSON 형식 오류는 기동이 아니라 첫 요청에서 드러난다. 필수 비밀의 존재는 기동 때 이미 검사했다.
+ * Firestore를 먼저 초기화한다(`ignoreUndefinedProperties` 설정이 앱을 만든 쪽에서만 걸리기 때문).
+ */
+export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sink']): AppDeps {
+  const serviceAccountJson = env.FIREBASE_SERVICE_ACCOUNT_JSON ?? '';
+  const internalSecret = env.ONCALL_V2_INTERNAL_SECRET ?? '';
+
+  let inner: Db | undefined;
+  const getInner = (): Db => {
+    inner ??= createAdminDb(initAdminFirestore(serviceAccountJson));
+    return inner;
+  };
+
+  const db: Db = {
+    get: async (path) => getInner().get(path),
+    countWhere: async (collectionPath, field, value) => getInner().countWhere(collectionPath, field, value),
+    create: async (path, data) => getInner().create(path, data),
+    set: async (path, data) => getInner().set(path, data),
+    update: async (path, patch) => getInner().update(path, patch),
+    delete: async (path) => getInner().delete(path),
+    runTransaction: async (fn) => getInner().runTransaction(fn),
+  };
+
+  const auth = createFirebaseAuth(() => {
+    getInner();
+    return defaultAuthClient();
+  });
+
+  return {
+    db,
+    auth,
+    clock,
+    internalSecret,
+    allowedOrigins: parseAllowedOrigins(env),
+    ...(sink ? { sink } : {}),
+  };
+}

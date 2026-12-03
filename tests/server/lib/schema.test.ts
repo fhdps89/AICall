@@ -489,7 +489,7 @@ describe('validated write helpers', () => {
     expect(spy).not.toHaveBeenCalled();
     expect(db.writes).toHaveLength(0);
 
-    const tx = { get: vi.fn(), create: vi.fn(), set: vi.fn(), update: vi.fn() };
+    const tx = { get: vi.fn(), countWhere: vi.fn(), create: vi.fn(), set: vi.fn(), update: vi.fn() };
     expect(() => txUpdateValidated(tx, S.SystemStateSchema, sample.path, {})).toThrow(SchemaValidationError);
     expect(tx.update).not.toHaveBeenCalled();
   });
