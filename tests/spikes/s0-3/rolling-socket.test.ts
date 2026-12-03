@@ -61,10 +61,82 @@ describe('spikes/s0-3/rolling-socket', () => {
 
   it('reconnects when the cut comes before the rollover', async () => {
     const url = await cuttingServer(150);
-    const { rs } = await run(url, 5000, 700);
+    const { rs } = await run(url, 5000, 1500); // first retry waits 250ms (backoff)
     expect(rs.unexpectedCloses).toBeGreaterThanOrEqual(2);
     expect(rs.reconnects).toBeGreaterThanOrEqual(2);
     expect(rs.rollovers).toBe(0);
+  });
+
+  async function reservedPort(): Promise<number> {
+    const probe = http.createServer();
+    await new Promise<void>((r) => probe.listen(0, '127.0.0.1', () => r()));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((r) => probe.close(() => r()));
+    return port;
+  }
+
+  async function listenOn(port: number) {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => ws.send(JSON.stringify({ type: 'connected' })));
+    await new Promise<void>((r) => server.listen(port, '127.0.0.1', () => r()));
+    cleanups.push(async () => {
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+    });
+  }
+
+  it('keeps retrying through a server outage longer than the old failure count and recovers', async () => {
+    const port = await reservedPort();
+    const logs: string[] = [];
+    let finals = 0;
+    let readies = 0;
+    const rs = new RollingSocket({
+      url: `ws://127.0.0.1:${port}`,
+      headers: {},
+      rolloverMs: 60_000,
+      reconnectBudgetMs: 5000,
+      isReady: (m) => m.type === 'connected',
+      onReady: () => {
+        readies += 1;
+      },
+      onLog: (event) => logs.push(event),
+      onFinalClose: () => {
+        finals += 1;
+      },
+    });
+    rs.start();
+    await new Promise<void>((r) => setTimeout(r, 1800)); // refused at t=0, 0.25, 0.75, 1.75
+    expect(rs.unexpectedCloses).toBeGreaterThanOrEqual(3);
+    await listenOn(port);
+    for (let i = 0; i < 200 && readies === 0; i += 1) await new Promise<void>((r) => setTimeout(r, 25));
+    expect(readies).toBe(1);
+    expect(finals).toBe(0);
+    expect(logs).not.toContain('reconnect_gave_up');
+    expect(rs.isReady()).toBe(true);
+    rs.stop();
+    await new Promise<void>((r) => setTimeout(r, 50));
+    expect(finals).toBe(1);
+  });
+
+  it('gives up once the reconnect budget is spent and reports the final close once', async () => {
+    const port = await reservedPort();
+    const finals: Array<{ code: number; reason: string }> = [];
+    const rs = new RollingSocket({
+      url: `ws://127.0.0.1:${port}`,
+      headers: {},
+      rolloverMs: 60_000,
+      reconnectBudgetMs: 400,
+      isReady: (m) => m.type === 'connected',
+      onFinalClose: (info) => finals.push(info),
+    });
+    rs.start();
+    await new Promise<void>((r) => setTimeout(r, 1200));
+    expect(finals).toEqual([{ code: 1006, reason: 'reconnect_gave_up', index: -1 }]);
+    rs.stop(); // already reported: must not report a second time
+    await new Promise<void>((r) => setTimeout(r, 50));
+    expect(finals).toHaveLength(1);
   });
 
   it('stop() during a connection gap reports the final close instead of hanging', async () => {
@@ -83,7 +155,7 @@ describe('spikes/s0-3/rolling-socket', () => {
     await new Promise<void>((r) => setTimeout(r, 120)); // server cut at 100ms -> gap
     rs.stop();
     await new Promise<void>((r) => setTimeout(r, 150));
-    expect(finals).toBeGreaterThanOrEqual(1);
+    expect(finals).toBe(1);
     expect(rs.isReady()).toBe(false);
   });
 });

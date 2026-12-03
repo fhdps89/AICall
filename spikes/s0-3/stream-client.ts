@@ -8,6 +8,7 @@ import { RollingSocket } from './rolling-socket.js';
 const SAMPLE_RATE_HZ = 16_000;
 const BYTES_PER_SAMPLE = 2; // 16-bit mono
 const FRAME_DURATION_MS = 20;
+const END_WAIT_MS = 10_000; // how long to wait for `ended` after sending `end`
 const PCM_FRAME_BYTES = (SAMPLE_RATE_HZ * BYTES_PER_SAMPLE * FRAME_DURATION_MS) / 1000; // 640B
 
 function writeLine(event: string, data: Record<string, unknown> = {}): void {
@@ -60,8 +61,13 @@ async function main(): Promise<void> {
   let completedNormally = false;
   let frameTimer: ReturnType<typeof setInterval> | null = null;
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  let endTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanupTimers = (): void => {
+    if (endTimer) {
+      clearTimeout(endTimer);
+      endTimer = null;
+    }
     if (frameTimer) {
       clearInterval(frameTimer);
       frameTimer = null;
@@ -76,7 +82,7 @@ async function main(): Promise<void> {
   let gapFrames = 0; // frames that could not be sent because no socket was ready
   let goAwayResumes = 0; // Gemini-side resume signals, counted separately from socket rollovers
   let endedReceived = false;
-  let pendingEnd = false;
+  let endRequested = false;
   const pendingFrames: Buffer[] = [];
 
   const sendFrame = (frame: Buffer): void => {
@@ -92,14 +98,14 @@ async function main(): Promise<void> {
     }
   };
 
+  // The server treats `end` as idempotent, so it is re-sent on every ready until `ended` arrives
+  // (an end written to a socket that was cut right after can be lost).
   const sendEnd = (): void => {
-    if (!rolling.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }))) {
-      pendingEnd = true; // sent as soon as a socket is ready again (1006 gap)
-    }
+    rolling.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }));
   };
 
   const startStreaming = (): void => {
-    if (frameTimer) return;
+    if (frameTimer || endRequested) return; // after the target time, ready only re-sends end
     frameTimer = setInterval(() => {
       if (offset + PCM_FRAME_BYTES > pcmBuffer.length) {
         offset = 0; // Loop source PCM cleanly to sustain full 15-minute run
@@ -122,13 +128,20 @@ async function main(): Promise<void> {
     }, FRAME_DURATION_MS);
 
     stopTimer = setTimeout(() => {
-      completedNormally = true;
+      endRequested = true;
       cleanupTimers();
       writeLine('stream_target_duration_reached', {
         elapsed_ms: Date.now() - startedAtMs,
         frames_sent: seq,
       });
       sendEnd();
+      endTimer = setTimeout(() => {
+        endTimer = null;
+        if (endedReceived) return;
+        completedNormally = false;
+        writeLine('stream_end_timeout', { elapsed_ms: Date.now() - startedAtMs, timeout_ms: END_WAIT_MS });
+        rolling.stop('end_timeout');
+      }, END_WAIT_MS);
     }, targetDurationMs);
   };
 
@@ -165,21 +178,19 @@ async function main(): Promise<void> {
         duration_minutes: durationMinutes,
         pcm_bytes: pcmBuffer.length,
       });
-      ws.send(JSON.stringify({ type: 'init', call_id: callId }));
+      ws.send(JSON.stringify({ type: 'init', call_id: callId, attach_reason: info.reason }));
     },
     onReady: (info) => {
       writeLine('stream_live_ready', { elapsed_ms: Date.now() - startedAtMs, socket_index: info.index, reason: info.reason });
       startStreaming();
       flushPending();
-      if (pendingEnd) {
-        pendingEnd = false;
-        sendEnd();
-      }
+      if (endRequested && !endedReceived) sendEnd();
     },
     onMessage: (m) => {
-      if (m.type === 'resuming' || m.type === 'resumed') goAwayResumes += m.type === 'resumed' ? 1 : 0;
+      if (m.type === 'resumed') goAwayResumes += 1;
       if (m.type === 'ended') {
         endedReceived = true;
+        if (endRequested) completedNormally = true;
         rolling.stop('ended');
       }
       if (m.type === 'resuming' || m.type === 'resumed' || m.type === 'inject_text_result' || m.type === 'ended') {

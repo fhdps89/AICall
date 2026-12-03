@@ -111,7 +111,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await waitUntil(() => audio.length === 1);
 
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-handover', attach_reason: 'rollover' }));
     expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
     expect(connectCalls).toHaveLength(1); // no second Gemini Live connection
 
@@ -130,10 +130,14 @@ describe('spikes/s0-3/relay client socket handover', () => {
     expect(await b.next('audio')).toEqual({ type: 'audio', seq: 1 });
 
     const report = controller.getReport();
-    expect(report.client_socket_reconnects).toBe(1);
+    expect(report.client_socket_attaches).toBe(1);
+    expect(report.client_socket_rollovers).toBe(1);
+    expect(report.client_socket_reconnects).toBe(0);
     expect(report.go_away_count).toBe(0);
     expect(report.resumes).toHaveLength(0);
-    expect(report.events.filter((e) => e.type === 'client_socket_attached')).toHaveLength(1);
+    const attached = report.events.filter((e) => e.type === 'client_socket_attached');
+    expect(attached).toHaveLength(1);
+    expect(attached[0]?.meta).toMatchObject({ attach_count: 1, reason: 'rollover' });
 
     b.ws.close();
     await b.closed;
@@ -182,11 +186,14 @@ describe('spikes/s0-3/relay client socket handover', () => {
     await new Promise<void>((r) => setTimeout(r, 30));
     expect(controller.getReport().status).toBe('active');
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-cut', attach_reason: 'reconnect' }));
     expect(await b.next('ready')).toEqual({ type: 'ready', reattached: true });
     expect(connectCalls).toHaveLength(1);
     expect(liveClosed()).toBe(0);
-    expect(controller.getReport().client_socket_reconnects).toBe(1);
+    const r = controller.getReport();
+    expect(r.client_socket_attaches).toBe(1);
+    expect(r.client_socket_reconnects).toBe(1);
+    expect(r.client_socket_rollovers).toBe(0);
     b.ws.close();
     await b.closed;
   });
@@ -210,7 +217,7 @@ describe('spikes/s0-3/relay client socket handover', () => {
     a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
     await a.next('ready');
     const b = await connect(url);
-    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep' }));
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-sep', attach_reason: 'rollover' }));
     await b.next('ready');
     a.ws.close();
     await a.closed;
@@ -221,10 +228,68 @@ describe('spikes/s0-3/relay client socket handover', () => {
     expect(connectCalls[1]?.resumeHandle).toBe('H1');
     const r = controller.getReport();
     expect(r.go_away_count).toBe(1);
-    expect(r.client_socket_reconnects).toBe(1);
+    expect(r.client_socket_attaches).toBe(1);
+    expect(r.client_socket_rollovers).toBe(1);
+    expect(r.client_socket_reconnects).toBe(0);
     expect(r.resumes).toHaveLength(1);
     b.ws.close();
     await b.closed;
+  });
+
+  it('counts a missing or unknown attach_reason in attaches only, never as a reconnect', async () => {
+    const { url, controller } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown' }));
+    await a.next('ready');
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown', attach_reason: 'bogus' }));
+    await b.next('ready');
+    const c = await connect(url);
+    c.ws.send(JSON.stringify({ type: 'init', call_id: 'call-unknown' }));
+    await c.next('ready');
+    const r = controller.getReport();
+    expect(r.client_socket_attaches).toBe(2);
+    expect(r.client_socket_rollovers).toBe(0);
+    expect(r.client_socket_reconnects).toBe(0);
+    const reasons = r.events.filter((e) => e.type === 'client_socket_attached').map((e) => e.meta?.reason);
+    expect(reasons).toEqual(['unknown', 'unknown']);
+    a.ws.close();
+    b.ws.close();
+    c.ws.close();
+    await Promise.all([a.closed, b.closed, c.closed]);
+  });
+
+  it('rejects a re-init of an ended call_id with ended instead of creating a new session (after end)', async () => {
+    const { url, controller, connectCalls } = await setup();
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-done' }));
+    await a.next('ready');
+    a.ws.send(JSON.stringify({ type: 'end', end_reason: 'limit_reached' }));
+    await a.next('ended');
+    await a.closed;
+
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-done', attach_reason: 'reconnect' }));
+    expect(await b.next('ended')).toEqual({ type: 'ended', end_reason: 'limit_reached' });
+    expect(await b.closed).toBe(1000);
+    expect(connectCalls).toHaveLength(1);
+    expect(controller.getReport().client_socket_attaches).toBe(0);
+  });
+
+  it('rejects a re-init of an ended call_id after the grace period expired', async () => {
+    const { url, controller, connectCalls } = await setup(40);
+    const a = await connect(url);
+    a.ws.send(JSON.stringify({ type: 'init', call_id: 'call-late' }));
+    await a.next('ready');
+    a.ws.terminate();
+    await a.closed;
+    await waitUntil(() => controller.getReport().status === 'ended');
+
+    const b = await connect(url);
+    b.ws.send(JSON.stringify({ type: 'init', call_id: 'call-late', attach_reason: 'reconnect' }));
+    expect(await b.next('ended')).toEqual({ type: 'ended', end_reason: 'ws_closed' });
+    expect(await b.closed).toBe(1000);
+    expect(connectCalls).toHaveLength(1);
   });
 
   it('ignores init with an empty call_id', async () => {
