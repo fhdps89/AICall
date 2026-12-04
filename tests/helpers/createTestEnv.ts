@@ -11,6 +11,11 @@ import { MockDriveStore } from '../../server/adapters/mock/mockDriveStore.js';
 import { MockLiveEngine, type MockLiveEngineOptions } from '../../server/adapters/mock/mockLiveEngine.js';
 import { MockLlm } from '../../server/adapters/mock/mockLlm.js';
 import { MockStt } from '../../server/adapters/mock/mockStt.js';
+import { MockTts } from '../../server/adapters/mock/mockTts.js';
+import { lectureRunnerDeps } from '../../server/api/lectureDeps.js';
+import type { LectureEngineDeps } from '../../server/api/deps.js';
+import type { LectureRunnerDeps } from '../../server/modules/lecture/runner.js';
+import { makeLectureLlm } from './lectureFixtures.js';
 import { endProcessorFor } from '../../server/api/endProcessor.js';
 import { AudioBufferStore } from '../../server/modules/call/audioBuffer.js';
 import type { EndProcessor } from '../../server/modules/call/endCall.js';
@@ -30,7 +35,7 @@ import type { Account } from '../../shared/types/entities.js';
 
 /**
  * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
- * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의). stt, tts, push는 도입 단계에서 하나씩 더한다.
+ * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의), stt(S3-1), tts·강의 llm(S4-1). push는 도입 단계에서 더한다.
  */
 export interface AuthedRequest {
   baseUrl: string;
@@ -75,6 +80,12 @@ export interface TestEnv {
   stt: MockStt;
   /** 서버 PCM 임시 버퍼(S3-1). 시험마다 새 임시 폴더. */
   audio: AudioBufferStore;
+  /** 모의 TTS(S4-1). 기본 길이는 글자 수 / 10초, `configure`로 바꾼다. */
+  tts: MockTts;
+  /** 강의 대본·퀴즈 모의 LLM(S4-1). 기본은 입력 항목마다 정상 형식 응답. */
+  lectureLlm: MockLlm;
+  /** 강의 실행기 의존성(같은 db·clock·tts·drive). 모듈 함수를 바로 부를 때 쓴다. */
+  lectureDeps(): LectureRunnerDeps;
   /** 종료 처리기(S3-1). 앱·통화 서비스·`reviews/run`이 같은 인스턴스를 쓴다. */
   endProcessor: EndProcessor;
   /** 임시 폴더를 지운다(`afterEach`에서 부른다). */
@@ -119,6 +130,8 @@ export interface TestEnvOptions {
   endTuning?: NonNullable<AppDeps['endTuning']>;
   /** `GET /api/metrics` 열람 허용 이메일(S3-3). 없으면 미설정(전원 403). */
   metricsAdminEmails?: readonly string[];
+  /** 강의 엔진 조절값(S4-1): 시간 예산·동기 예산·크기 상한·인코더. */
+  lecture?: Partial<Omit<LectureEngineDeps, 'llm' | 'tts' | 'audioDir'>>;
 }
 
 export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
@@ -141,6 +154,9 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
   const stt = new MockStt();
   const audioDir = mkdtempSync(path.join(tmpdir(), 'onecall-test-pcm-'));
   const audio = new AudioBufferStore(audioDir);
+  const tts = new MockTts();
+  const lectureLlm = makeLectureLlm();
+  const lectureAudioDir = mkdtempSync(path.join(tmpdir(), 'onecall-test-lecture-'));
   const liveEngines: MockLiveEngine[] = [];
   const liveScripts: Array<Omit<MockLiveEngineOptions, 'clock'>> = [];
   const appDeps: AppDeps = {
@@ -154,6 +170,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     audio,
     stt,
     reviewLlm: llm,
+    lecture: { llm: lectureLlm, tts, audioDir: lectureAudioDir, ...(options.lecture ?? {}) },
     ...(options.endTuning ? { endTuning: options.endTuning } : {}),
     ...(options.metricsAdminEmails ? { metricsAdminEmails: options.metricsAdminEmails } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
@@ -320,7 +337,13 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     stt,
     audio,
     endProcessor: endProcessorFor(appDeps) as EndProcessor,
-    dispose: () => rmSync(audioDir, { recursive: true, force: true }),
+    tts,
+    lectureLlm,
+    lectureDeps: () => lectureRunnerDeps(appDeps, store) as LectureRunnerDeps,
+    dispose: () => {
+      rmSync(audioDir, { recursive: true, force: true });
+      rmSync(lectureAudioDir, { recursive: true, force: true });
+    },
     calls,
     liveEngines,
     queueLiveScripts: (...scripts) => {

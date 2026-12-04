@@ -12,3 +12,18 @@ export interface Llm {
   /** 지시서 토큰 수. 수신 판정(0.9배)의 기준이라 서버가 모델 쪽 토큰 계산을 거친다(오프라인 추정 금지). */
   countTokens(req: { role: 'live'; text: string }): Promise<number>;
 }
+
+/**
+ * LLM 일시 실패 분류(S4-1 강의 대본·퀴즈). `AbortError`·`TimeoutError`는 `STEP_TIMEOUT`, HTTP 429는 `RATE_LIMITED`, 나머지는 null.
+ * 어댑터가 감싼 오류는 `cause`를 따라가 원래 오류를 본다.
+ */
+export function classifyLlmTransient(error: unknown): 'STEP_TIMEOUT' | 'RATE_LIMITED' | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth += 1) {
+    const value = current as { name?: unknown; status?: unknown; code?: unknown; cause?: unknown };
+    if (value.name === 'AbortError' || value.name === 'TimeoutError') return 'STEP_TIMEOUT';
+    if (value.status === 429 || value.code === 429) return 'RATE_LIMITED';
+    current = value.cause;
+  }
+  return null;
+}

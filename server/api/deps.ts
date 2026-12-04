@@ -4,6 +4,7 @@ import type { DriveStore } from '../adapters/drive/types.js';
 import type { Llm } from '../adapters/llm.js';
 import type { LiveEngine } from '../adapters/liveEngine.js';
 import type { Stt } from '../adapters/stt.js';
+import type { Tts } from '../adapters/tts.js';
 import type { EncodeOptions } from '../lib/audio/encodeMp3.js';
 import type { AudioBufferStore } from '../modules/call/audioBuffer.js';
 import type { Db } from '../lib/firestore.js';
@@ -48,6 +49,11 @@ export interface AppDeps {
   stt?: Stt;
   /** 복기 LLM(S3-2, `generateJson(role='review')`). 운영 Gemini 텍스트 모델, 시험 모의. 없으면 실수 탐지를 하지 않는다. */
   reviewLlm?: Pick<Llm, 'generateJson'>;
+  /**
+   * 강의 엔진(S4-1). 없으면 API-24·API-40이 503 `MAINTENANCE`다.
+   * 운영은 Gemini 텍스트(`lecture_script`·`lecture_quiz`) + Gemini TTS, 시험은 모의.
+   */
+  lecture?: LectureEngineDeps;
   /** 종료 처리 시험용 조절값: 인코더 선택, 마감 대기, 동기 처리 예산(ms). */
   endTuning?: { encode?: EncodeOptions; graceWait?: (ms: number) => Promise<void>; syncBudgetMs?: number };
   /** 오류 로그를 가로채는 테스트용 출력. */
@@ -59,4 +65,18 @@ export interface CallEngineDeps {
   createLiveEngine: () => LiveEngine;
   /** `CallSession.engine_name`(모델 이름은 `adapters/models.ts`만 안다). */
   engineName: string;
+}
+
+export interface LectureEngineDeps {
+  llm: Pick<Llm, 'generateJson'>;
+  tts: Tts;
+  /** 업로드 전 최종 MP3 로컬 보관 폴더. 없으면 `/tmp/onecall-lecture`. */
+  audioDir?: string;
+  encode?: EncodeOptions;
+  /** 업로드 전 크기 상한(기본 15MB). 시험이 낮출 때만 준다. */
+  maxAudioBytes?: number;
+  /** `lectures/run` 시간 예산(ms). 없으면 240초. */
+  runBudgetMs?: number;
+  /** API-24 동기 대기 예산(ms). 없으면 240초. */
+  regenSyncBudgetMs?: number;
 }

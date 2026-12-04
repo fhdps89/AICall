@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S3-3 반영)
+# 원콜 V2 아키텍처 (S4-1 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -225,3 +225,32 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **알려진 한계**: 교정률 분모는 LLM이 「유도했다」고 낸 항목이라, `live_fallback` 전사나 VERBATIM 증거가 없어 서버가 판정하지 않은 시도도 분모에 남는다(보수적으로 낮게 나온다). 실수 이력은 최근 20건만 남으므로 오래된 실수의 창 시작 상태는 이력이 잘린 만큼 부정확할 수 있다. 읽기 수는 real 계정 수에 비례한다(계정마다 통화·실수 질의 2회).
 - **클라이언트**: `/metrics`(`Metrics.tsx`): 기간 선택, 행별 값·분자/분모, 분모 0은 「—」.
 - **시험**: `tests/server/metrics/metrics.test.ts`(고정 데이터 기대값, test 계정 0건 반영, 서버가 앵무새로 막은 self_correct는 분자 0, 쓰기 0·직계 컬렉션 질의만, 미설정·미일치 403, 자정 걸친 통화·가입 당일 통화·분모 0).
+
+## 14. 강의 엔진: 잡 상태 머신·파이프라인 (S4-1)
+
+- **위치**: `server/modules/lecture/`(LectureModule). 쓰기는 `lecture_jobs/*` 전체, 강의 문서의 비미디어 필드, 실수의 `status`·`last_lecture_date`, 사용량의 `lecture_success`·`tts_sec_success`·`tts_sec_failed`. 강의 문서의 `playable`·`drive_*`·`drive_verified_at`·`expires_at`은 MediaModule 함수(`lectureMediaFields`·`writeLectureMedia`)로만 쓰고, 업로드·검증·삭제는 `uploadMedia`·`deleteDriveFile`만 거친다. 시간 기다림(`setTimeout`)은 모듈에 없다: Flex 20초·조각 90초는 어댑터(`adapters/tts.ts`)의 `AbortSignal`로 끊는다.
+- **잡 생성**(`jobCreate.ts`·`select.ts`): API-40 `lectures/run`만 만든다(복기는 만들지 않는다). 04:00(KST) 전 실행은 아무것도 읽지 않는다. 재료는 그날 04:00 스냅샷의 `status=due_lecture && origin=normal_call`이고, `due_lecture`에 들어온 시각(또는 `review_promote`)이 04:00보다 늦으면 다음 날로 넘긴다. 우선순위 재발(`review_repeat`) > 다시 말해 보기 실패(`retrieval_fail`) > 신규, 같은 종류는 오래된 순, 최대 4개. 0건이면 잡을 만들지 않는다(중단 통화 실수만 있으면 잡 없음). 키 `lecture_jobs/{uid}_{date}` 하나라 같은 날 두 번 불러도 멱등이다.
+- **잡 상태 머신(SM-3)**:
+
+| 전이 | 조건 |
+| :--- | :--- |
+| (없음) → `pending` | 04:00 이후 실행, 재료 ≥ 1 |
+| `pending` → `generating` | 트랜잭션으로 `lease_until=지금+150초`, `lease_epoch+1` |
+| `generating` → `generating` | 리스가 비었거나(반납·쿨다운 뒤) 150초 지남 → 다른 실행자가 `lease_epoch+1`로 인수 |
+| `generating` → `ready` | ready 커밋(아래) |
+| `generating` → `failed` | `stage_attempts_exhausted`·`upload_attempts_exhausted`·`AUDIO_TOO_LARGE`·`TTS_FAILED_CAP`, 매번 `LECTURE_FAILED` 경보(같은 날·코드 1건) |
+| `ready` → `generating` | 수동 재생성(`trigger=manual_regen`, `attempt_no=2`, 당일만). 대본부터 새로 |
+| `failed` → `generating` | 수동 재시도. 저장된 대본·퀴즈를 두고 실패한 단계부터, 시도 수 0부터 |
+
+- **펜싱**(`lease.ts`): 모든 단계 저장·실패 전이·실패 합성 초 기록·ready 커밋은 트랜잭션 안에서 `status=generating && lease_epoch==내 epoch`를 다시 읽고 쓴다. 어긋나면 `LeaseLostError`로 아무것도 쓰지 않는다. 연장은 단계 저장과 TTS 조각 사이 하트비트(60초)로 한다. 업로드 뒤 커밋에서 리스를 잃으면 방금 올린 파일을 바로 지운다.
+- **파이프라인**(`runner.ts`):
+  1. `script`(`script.ts`): 모델(`lecture_script`)은 인사·이유·대화·따라 말하기·마무리 칸만 JSON으로 채우고, 서버가 고정 순서(아침 인사 > 지난 통화에서 틀린 표현 > 어색한 이유와 알맞은 표현 정정 > 두 사람 예문 dialogue > 따라 말하기 > 다음 틀린 표현부터 반복 > 마무리)로 조립한다. 첫 항목은 「지난 통화에서 틀린 표현」, 다음부터 「다음 틀린 표현」으로 시작하고 틀린·알맞은 표현 문장은 실수 문서 값을 그대로 읽는다. 재료 1개면 대화·따라 말하기 2세트. 괄호·대괄호·별표 연출, 화자 머리말, 줄바꿈은 지우고 「어제 통화」는 「지난 통화」로 바꾼다. `script_text`는 `화자: 말` 한 줄씩.
+  2. `quiz`(`quiz.ts`): 인출 확인 1~3문항. 정답 `expected_phrase`는 서버가 `natural_phrase`로 채운다. 업로드보다 먼저라 퀴즈 실패로 파일만 남는 일이 없다.
+  3. `tts`(`tts.ts`·`lengthFit.ts`·`audioStore.ts`): 같은 화자의 줄을 600자 이하 조각으로 묶어 합성(스타일·화자는 `speechMetadata`만). 조각이 대본 기반 예상(초당 10자 [추정])의 50% 미만이면 `NO_AUDIO`. 조각 합 + 300ms 간격으로 길이를 재서 360~370초면 그대로, 352~360초면 마무리 뒤 무음(≤8초)을 붙여 360초, 그 밖이면 대본만 길이 보정(`length_correction`)해 **1회만** 다시 합성한다(이 재합성도 `stage_attempts`에 센다). 보정본 합성도 범위 밖이면(조각 합 판정이든 인코딩 뒤 길이든) 커밋하지 않고 더 보정·합성하지 않은 채 `failed(stage_attempts_exhausted)`. 보정 여부는 스키마 필드를 늘리지 않고 `last_error` 앞머리 표시(`LENGTH_CORRECTED`, 형식 `표시;오류코드`)로 남기며, 다른 오류가 `last_error`를 덮어써도 표시는 보존된다(로컬 파일은 표시로 쓰지 않는다). 보정 LLM이 일시 실패(429·타임아웃)면 `LENGTH_PENDING=<초>` 표시로 10분 쿨다운하고 다시 시작하면 보정부터 한다. 그 밖의 보정 실패는 `failed(LENGTH_CORRECTION_FAILED)`. 어느 쪽이든 수정 전 대본을 다시 합성하지 않는다. 표시는 ready 커밋·재생성(`last_error=null`)에서 지워진다. 24kHz → 44.1kHz 선형 리샘플 → `encodeMp3`(192k CBR 모노). 15MB를 넘으면 `failed(AUDIO_TOO_LARGE)`. 최종 mp3와 `.json`(바이트·SHA-256·길이·대본 해시)을 로컬(`/tmp/onecall-lecture/`)에 두고 업로드한다. 업로드 재시도 때 파일이 없거나 대본 해시가 다르면 저장된 `script_text`로 TTS부터 다시 한다. 업로드를 이미 시도한 잡(`upload_attempts > 0`)의 이 재합성 초는 `tts_sec_failed`에 더한다(600초에 닿으면 `failed(TTS_FAILED_CAP)`). 같은 합성을 뒤에 길이·크기로 버려도 두 번 더하지 않고, 커밋되면 최종 초는 `tts_sec_success`에도 들어간다. 수동 재생성은 `upload_attempts`를 0으로 되돌리므로 손실로 보지 않는다.
+  4. 업로드·검증(`uploadMedia`): `{date}_v{n}.mp3`. `deferred`(드라이브 429·403)는 그 시각, 그 밖의 실패(검증 실패 파일은 MediaModule이 바로 지움)는 10분 뒤 다시. 15회째 실패 뒤, 또는 자동 잡이 06:30(KST)을 넘겨 재시도하면 `failed(upload_attempts_exhausted)`.
+  5. ready 커밋(`readyCommit.ts`, 트랜잭션 1회): 강의 문서(대본·퀴즈·오디오 메타·`version_no` + MediaModule 필드 6개), 그날 첫 ready면 재료 실수 `due_lecture → due_call` + `last_lecture_date`(SM-2, 재생성은 실수를 건드리지 않음), `lecture_success +1`·`tts_sec_success += 최종 길이`, 잡 `ready`·`stage=done`·리스 반납. 커밋 뒤에만 옛 본 mp3를 지운다.
+- **시도·실패 규칙**: `stage_attempts`는 지금 단계의 시도 수(첫 시도 포함 최대 3, 단계를 넘기면 0). 단계 실패는 같은 실행 안에서 바로 다음 시도로 간다. 일시 실패(`STEP_TIMEOUT`·429)는 시도에 넣지 않고 리스를 반납하며 `next_retry_at=+10분`. TTS뿐 아니라 대본·퀴즈·길이 보정 LLM도 같다: `classifyLlmTransient`(`adapters/llm.ts`)가 `AbortError`·`TimeoutError`를 `STEP_TIMEOUT`, HTTP 429를 `RATE_LIMITED`로 가려내고(`GeminiLlmError`는 원래 오류를 `cause`로 보존), 강의 LLM은 안쪽 재호출 없이 바로 쿨다운한다. 형식·조립 거부는 그대로 단계 실패다. 복기 등 다른 LLM 호출의 동작은 바꾸지 않았다. 예산(240초)은 단계 경계에서만 본다(넘으면 리스를 반납하고 멈춘다).
+- **상한**: 성공 강의 real 2회·test 5회, 성공 합성 real 1,200초·test 3,000초(재생성 요청 때 `tts_sec_success + 370 > 상한`이면 `429 CAP_TTS`), 실패 합성 하루 600초(둘 다). 실패·폐기 합성 초(실패한 시도에서 받은 조각, 길이 보정으로 버린 합성, 크기 초과로 버린 합성)는 `tts_sec_failed`에만 더하고, 600초에 닿으면 그날 TTS를 멈추고 `failed(TTS_FAILED_CAP)`.
+- **API**: API-40 `POST /internal/jobs/lectures/run` `{}` → `{remaining, processed}`(잡 생성 → 당일 실행 가능 잡을 예산 안에서 하나씩). API-24 `POST /api/lectures/:date/regenerate` `{confirm:true}` → 240초 안 ready면 `200 {status:'ready'}`, 아니면 `202 {status:'generating'}`(쿨다운·양보·건너뜀·리스 상실 포함). 동기 실행이 failed로 끝나면 `503 INTERNAL`(표준 오류 본문 `{error, message_ko}`, `status:'failed'` 응답 없음). `409 NOT_TODAY`·`NOT_READY`(생성 중), `404`, `429 CAP_LECTURE`·`CAP_TTS`, 엔진 없으면 `503 MAINTENANCE`. GET은 생성을 시작하지 않는다.
+- **알려진 한계**: 커밋과 옛 본 삭제 사이에 프로세스가 죽으면 옛 mp3가 고아로 남는다(만료·고아 점검이 잡는다). 낭독 속도 계수는 실측 전 [추정]이다. 실제 Gemini TTS로는 아직 돌려 보지 않았다.
+- **시험**: `tests/server/lecture/`(잡 생성 경계 03:59·04:00·04:01, 재시작 지점·일시 실패, 길이 경계 351·352·359·360·370·371·ffprobe, 길이 보정 1회(250초 두 번 → 보정 1·합성 2·failed, 보정 일시 실패 쿨다운·비일시 실패), 로컬 파일 손실 재합성의 실패 초·상한, 대본·퀴즈 LLM 429·타임아웃 쿨다운, API-24 failed → 503, 커밋 원자성·퀴즈 실패·검증 실패, 재생성, Flex 대체, 리스 인수·펜싱·이중 저장 0, 실패 합성 경계 599·600·601).
