@@ -18,6 +18,7 @@ import { isLiveStuck, isSetupStuck } from '../../modules/call/heartbeat.js';
 import type { EndProcessor } from '../../modules/call/endCall.js';
 import { endProcessorFor } from '../../api/endProcessor.js';
 import { callDocPath, callsCollectionPath } from '../../modules/call/paths.js';
+import { checkDailyCostCap } from '../../modules/cost/costAlert.js';
 
 /** 각 run POST의 시간 예산(제안치, Part3 §6 공통). */
 export const REVIEWS_RUN_BUDGET_MS = 240_000;
@@ -183,6 +184,12 @@ export async function runReviewsJob(deps: ReviewsRunDeps, budgetMs: number = REV
         }
       }
     }
+  }
+  // S5-3: 끝에서 real 하루 원가가 $25를 넘었는지 본다(경보만, 차단 없음). 실패해도 잡 결과는 그대로다.
+  try {
+    await checkDailyCostCap({ db: deps.db, clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) });
+  } catch (error) {
+    log({ stage: 'cost_cap_check', status: 'error', extra: { error_name: error instanceof Error ? error.name : 'unknown' } }, logOptions);
   }
   log(
     {

@@ -137,6 +137,8 @@ export class EndProcessor {
         tracks: cached.info.tracks,
       };
     }
+    // 통화 중 쌓인 쓰기 대기열(폴더 생성 포함)이 끝나기 전에 폴더 유무를 보면 소리가 없다고 잘못 판정한다.
+    await buffer.flush();
     if (!(await buffer.exists())) return null;
     const material = await buffer.load();
     const built = await buildRecording(material, this.deps.encode);

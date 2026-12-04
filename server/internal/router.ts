@@ -13,6 +13,7 @@ import { reviewsRunHandler } from './jobs/reviewsRun.js';
 import { raiseOpsAlert } from './opsAlerts.js';
 import { alertsHandler } from './alerts.js';
 import { statusHandler } from './status.js';
+import { summaryHandler } from './summary.js';
 import { requestDb } from '../api/context.js';
 import { markInternalRun } from '../modules/lecture/systemState.js';
 import { testAccountsHandler } from './testAccounts.js';
@@ -87,6 +88,8 @@ export function createInternalRouter(deps: AppDeps): Router {
   // API-45·46(S4-2): 폴러·독립 감시용 읽기 전용 조회(쓰기 0건).
   router.get('/status', wrap(statusHandler(deps)));
   router.get('/alerts', wrap(alertsHandler(deps)));
+  // API-51(S5-3): 일일 요약(통화 수·상한 429 건수·구독 없음·인출 누락·원가). 읽기 전용.
+  router.get('/summary', wrap(summaryHandler(deps)));
   // 비밀이 맞아도 없는 경로는 같은 형식의 404.
   router.use((_req, _res, next) => next(notFound()));
   return router;

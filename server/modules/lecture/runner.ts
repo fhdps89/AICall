@@ -5,7 +5,6 @@ import type { Clock } from '../../adapters/clock.js';
 import type { Llm } from '../../adapters/llm.js';
 import type { Tts } from '../../adapters/tts.js';
 import {
-  DAILY_TTS_FAILED_SEC_LIMIT,
   LECTURE_RETRY_DELAY_MS,
   LECTURE_STAGE_ATTEMPTS_MAX,
   LECTURE_TARGET_SEC,
@@ -21,6 +20,7 @@ import { AccountSchema, MistakeSchema } from '../../lib/schema/index.js';
 import { log, type LogOptions } from '../../logger.js';
 import { accountDocPath } from '../account/paths.js';
 import { readUsage, txReadUsage } from '../call/dailyLimit.js';
+import { ttsFailedCapReached } from '../caps/limits.js';
 import { MediaError } from '../media/errors.js';
 import { MAX_AUDIO_BYTES } from '../media/paths.js';
 import { deleteDriveFile } from '../media/remove.js';
@@ -209,7 +209,7 @@ class JobRun {
       if (sec <= 0) return usage?.tts_sec_failed ?? 0;
       return txIncrementLectureUsage(tx, usage, { uid, date, accountKind: this.kind, now: this.deps.clock.now(), ttsSecFailed: sec }).tts_sec_failed;
     });
-    if (total >= DAILY_TTS_FAILED_SEC_LIMIT[this.kind]) await this.fail('TTS_FAILED_CAP');
+    if (ttsFailedCapReached(this.kind, total)) await this.fail('TTS_FAILED_CAP');
   }
 
   // --- 단계 -----------------------------------------------------------------
@@ -282,7 +282,7 @@ class JobRun {
       lostFileHandled = true;
 
       const usage = await readUsage(this.deps.db, uid, date);
-      if ((usage?.tts_sec_failed ?? 0) >= DAILY_TTS_FAILED_SEC_LIMIT[this.kind]) await this.fail('TTS_FAILED_CAP');
+      if (ttsFailedCapReached(this.kind, usage?.tts_sec_failed ?? 0)) await this.fail('TTS_FAILED_CAP');
       await this.beginAttempt();
       const synthesized = await this.synthesizeOnce(scriptText);
       if (synthesized === null) continue;

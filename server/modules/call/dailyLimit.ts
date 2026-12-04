@@ -4,12 +4,13 @@ import type { UsageDaily } from '../../../shared/types/entities.js';
 import { CALL_MIN_START_REMAINING_SEC, CALL_WRAP_UP_REMAINING_SEC, DAILY_CALL_SEC_LIMIT } from '../../config/caps.js';
 import { assertOwnedKeys, txCreateValidated, txUpdateValidated, type Db, type DbTransaction } from '../../lib/firestore.js';
 import { UsageDailySchema } from '../../lib/schema/index.js';
+import { netCallSec } from '../caps/limits.js';
 import { usageDailyDocPath } from './paths.js';
 
 /**
  * 하루 통화 상한. 남은 상한 = 상한 - (사용분 - 보상분). 자정을 걸친 통화는 `started_at`의 KST 날짜에 귀속한다.
  * 시작할 때 남은 상한이 60초 미만이면 시작을 거부하고, 통화 중 남은 60초에 마무리 유도, 0초에 `limit_reached`로 끝낸다([제안치]).
- * 통화 시작 횟수 8회 상한(429)은 S5-3에서 건다.
+ * 통화 시작 횟수 8회 상한(429 `CAP_CALL_STARTS`)과 시작 판정 전체는 `modules/caps/limits.ts`(S5-3)가 한다.
  */
 
 const USAGE_CALL_FIELDS = ['call_sec_used', 'call_sec_refunded', 'call_starts', 'updated_at'] as const;
@@ -18,13 +19,12 @@ export function dailyCallLimitSec(kind: AccountKind): number {
   return DAILY_CALL_SEC_LIMIT[kind];
 }
 
-/** 남은 상한(초, 0 이상). 사용 기록이 없으면 상한 전체. */
+/** 남은 상한(초, 0 이상). 사용 기록이 없으면 상한 전체. 보상분이 사용분보다 커도 순사용은 0 아래로 내려가지 않는다(S5-3). */
 export function remainingCallSec(
   limitSec: number,
   usage: Pick<UsageDaily, 'call_sec_used' | 'call_sec_refunded'> | null,
 ): number {
-  const net = usage ? usage.call_sec_used - usage.call_sec_refunded : 0;
-  return Math.max(0, limitSec - net);
+  return Math.max(0, limitSec - netCallSec(usage));
 }
 
 /** 시작 가능: 남은 상한이 60초 이상(59초 거부, 60초 허용). */

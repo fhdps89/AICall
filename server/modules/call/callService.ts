@@ -28,7 +28,10 @@ import {
   txReadUsage,
 } from './dailyLimit.js';
 import { resolveEndTransition, resolveSetupFailure, usageDelta } from './endMapping.js';
-import { callSecCapReached, CallStartError, maintenanceMode } from './errors.js';
+import { callSecCapReached, callStartsCapReached, CallStartError, maintenanceMode, type CallError } from './errors.js';
+import { capBucketOf } from '../caps/buckets.js';
+import { noteCap429 } from '../caps/cap429.js';
+import { callStartCap, type CapCode } from '../caps/limits.js';
 import type { AudioBufferStore, CallAudioBuffer } from './audioBuffer.js';
 import { HeartbeatTracker, writeHeartbeat } from './heartbeat.js';
 import { buildInstruction } from './instructionBuilder.js';
@@ -38,7 +41,7 @@ import { loadRetrievalTargets, loadTargetsByIds } from './retrievalTargets.js';
 
 /**
  * CallModule 본체(S2-2). 통화 한 건의 수명:
- *   POST /api/calls(API-10): 동의 → 유지보수(503) → 하루 상한(429) → 대상 선택 → 지시서 → `created` 문서 + `call_starts` +1 (쓰기 2)
+ *   POST /api/calls(API-10): 동의 → 유지보수(503) → 하루 상한(429 `CAP_CALL_SEC`·`CAP_CALL_STARTS`, 건수는 `cap_429_count`) → 대상 선택 → 지시서 → `created` 문서 + `call_starts` +1 (쓰기 2)
  *   WS init(API-11): 소유·상태·동의·상한 재확인 → `connecting`(쓰기 1) → 엔진 연결 → `live`(쓰기 1, 첫 하트비트 포함)
  *   통화 중: 받은 프레임·이벤트 시각으로 하트비트·인출 유도·마무리 유도·상한 종료를 판정(타이머 없음)
  *   종료: 사유 → 상태(§3.2)·상한 차감/보상을 트랜잭션 하나로(쓰기 2: 통화 + usage_daily)
@@ -98,6 +101,11 @@ function logOptions(deps: Pick<CallDeps, 'clock' | 'sink'>): LogOptions {
   return { clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) };
 }
 
+/** 통화 시작 상한 코드 → 429 오류. */
+function callCapError(code: CapCode): CallError {
+  return code === 'CAP_CALL_STARTS' ? callStartsCapReached() : callSecCapReached();
+}
+
 /** 클라이언트가 1000으로 닫으면 사용자 끊기, 그 밖은 네트워크 끊김. */
 export function endReasonForClientClose(code: number): EndReason {
   return code === CALL_WS_CLOSE.NORMAL ? 'user_hangup' : 'network_drop';
@@ -133,10 +141,13 @@ export class CallService {
     }
     const now = this.deps.clock.now();
     const date = kstDate(now);
-    const limitSec = dailyCallLimitSec(account.kind);
+    const bucket = capBucketOf(account.kind);
+    const capTarget = { uid: account.uid, accountKind: account.kind, date };
     // 지시서(countTokens 호출)를 만들기 전에 한 번 거른다. 확정 판정은 아래 트랜잭션이 다시 한다.
-    if (!canStartCall(remainingCallSec(limitSec, await readUsage(db, account.uid, date)))) {
-      throw callSecCapReached();
+    const precheck = callStartCap(bucket, await readUsage(db, account.uid, date));
+    if (precheck !== null) {
+      await noteCap429(db, this.deps.clock, { ...capTarget, code: precheck }, this.deps.sink);
+      throw callCapError(precheck);
     }
 
     const targets = await loadRetrievalTargets(db, account.uid, now);
@@ -169,14 +180,19 @@ export class CallService {
       cost_usd: null,
       created_at: ts,
     };
-    await db.runTransaction(async (tx) => {
+    // 같은 순간 두 시작이 와도 트랜잭션 재시도가 카운터를 다시 읽어 9번째는 통과하지 못한다.
+    const rejected = await db.runTransaction(async (tx): Promise<CapCode | null> => {
       const usage = await txReadUsage(tx, account.uid, date);
-      if (!canStartCall(remainingCallSec(limitSec, usage))) {
-        throw callSecCapReached();
-      }
+      const cap = callStartCap(bucket, usage);
+      if (cap !== null) return cap;
       txCreateValidated(tx, CallSessionSchema, callDocPath(account.uid, callId), session);
       txIncrementCallUsage(tx, usage, { uid: account.uid, date, accountKind: account.kind, now, callStarts: 1 });
+      return null;
     });
+    if (rejected !== null) {
+      await noteCap429(db, this.deps.clock, { ...capTarget, code: rejected }, this.deps.sink);
+      throw callCapError(rejected);
+    }
 
     this.rememberPrepared(callId, { uid: account.uid, instruction, targets, preparedMs: now.getTime() });
     log(
