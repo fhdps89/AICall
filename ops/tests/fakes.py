@@ -48,6 +48,7 @@ class FakeServer:
         self.jobs: Dict[str, Dict[str, int]] = {}  # date -> counts
         self.playable: Dict[str, int] = {}
         self.preflight: Dict[str, Dict[str, int]] = {}
+        self.preflight_by_kind: Dict[str, Dict[str, Dict[str, int]]] = {"real": {}, "test": {}}
         self.not_playable_by_kind: Dict[str, int] = {"real": 0, "test": 0}
         self.not_delivered_by_kind: Dict[str, int] = {"real": 0, "test": 0}
         self.maintenance = False
@@ -102,6 +103,16 @@ class FakeServer:
             return ok({"remaining": 0, "processed": max(fresh, 0), "failed": 0})
         return ok({"remaining": 0, "processed": 0})
 
+    def _preflight(self, date: str, kind: Optional[str]) -> Dict[str, int]:
+        """종류를 지정하면 그 종류의 결과. 종류별 값이 없으면, 예전 날짜별 값은 real에만 둔다."""
+        if kind in ("real", "test"):
+            specific = self.preflight_by_kind.get(kind, {}).get(date)
+            if specific is not None:
+                return dict(specific)
+            if kind == "test":
+                return {"ok": 0, "fail": 0}
+        return dict(self.preflight.get(date, {"ok": 0, "fail": 0}))
+
     def get_status(self, date: str, kind: Optional[str] = None) -> HttpResult:
         self.calls.append((self._hhmm(), "GET", "/internal/status", {"date": date, **({"kind": kind} if kind else {})}))
         counts = self.jobs.get(date, {"pending": 0, "generating": 0, "ready": 0, "failed": 0})
@@ -113,7 +124,7 @@ class FakeServer:
                 "maintenance": self.maintenance,
                 "last_internal_run_at": self.last_run.isoformat() if self.last_run else None,
                 "lectures": {"targets": targets, **counts, "playable": self.playable.get(date, 0)},
-                "preflight": dict(self.preflight.get(date, {"ok": 0, "fail": 0})),
+                "preflight": self._preflight(date, kind),
                 "deliveries": {
                     "delivered": 0,
                     "skipped_no_subscription": 0,

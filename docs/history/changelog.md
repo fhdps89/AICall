@@ -77,6 +77,7 @@
 
 ## 2026-12-04 KST (S4-2)
 - 2026-12-04 S4-2: 독립 1차 심사(Neon medium 9/10, merge_blocking false)가 짚은 감시 결함을 고쳤다. `ops/watcher/run.py`의 06:45 프리플라이트 실패 알림과 07:15 점검 알림은, 전송이 실패하면 당일 점검 플래그(`preflight_checked`, `delivery_checked_{kind}`)를 남기지 않는다. 다음 10분 틱이 같은 알림을 다시 시도한다. 이미 보낸 알림은 `sent`에 남아 다시 보내지 않는다. 시험 `ops/tests/test_watcher.py`에 두 경우를 더했다.
+- 2026-12-04 S4-2: 06:45 프리플라이트 실패 알림도 `GET /internal/status?kind=`로 real·test를 따로 본다. test 계정만 실패하면 「[TEST]」를 붙인다. 당일 점검 플래그는 `preflight_checked_{kind}`다. 시험 `test_0645_test_only_preflight_failure_uses_test_prefix`.
 - 2026-12-04 S4-2: 내부 잡 공통 `internalJob`(`server/internal/router.ts`): `/internal/jobs/*` 호출마다 `markInternalRun`(`server/modules/lecture/systemState.ts`)이 `system_state/main.last_internal_run_at`을 갱신(없으면 `maintenance=false`로 생성)하고, 유지보수면 `503 MAINTENANCE`. `lectures/run`의 240초 예산·`remaining`은 S4-1 동작 그대로이고 주석만 고쳤다.
 - 2026-12-04 S4-2: API-41 `POST /internal/jobs/lectures/preflight {date?}`(`server/internal/jobs/preflight.ts`, `server/modules/media/preflight.ts`): 쿼터 확인 뒤 그날 `playable=true`이고 오늘 감사가 없는 파일마다 휴지통·크기·SHA-256·Range 16KB 재확인, 같은 요청에서 3회까지, `MediaAudit(preflight)` 1건, 최종 실패면 `playable=false` + `DRIVE_VERIFY_FAILED`(파일 삭제 없음), 인증 거부는 `DRIVE_AUTH_FAILED`만. 응답 `{remaining, processed, failed}`.
 - 2026-12-04 S4-2: API-45 `GET /internal/status?date=&kind=`(`server/internal/status.ts`, 쓰기 0건, `kind`는 선택 질의), API-46 `GET /internal/alerts?since=`(`server/internal/alerts.ts`, 쓰기 0건, 경보마다 `key`·ISO `created_at`). `TEST_ALERTS_ENABLED=true`(`server/config/caps.ts`, `raiseOpsAlert`가 따른다).

@@ -232,11 +232,26 @@ class LivenessAndBoundaryTest(unittest.TestCase):
         h.run()
         self.assertEqual(h.notifier.sent, [])
         state = DayState.load(h.state_path)
-        self.assertFalse(state.flag("preflight_checked"))
+        self.assertFalse(state.flag("preflight_checked_real"))
         h.run(hhmm="06:55")
         self.assertEqual(len([text for text in h.notifier.sent if "프리플라이트 실패 1건" in text]), 1)
         state = DayState.load(h.state_path)
-        self.assertTrue(state.flag("preflight_checked"))
+        self.assertTrue(state.flag("preflight_checked_real"))
+        self.assertTrue(state.flag("preflight_checked_test"))
+        h.close()
+
+    def test_0645_test_only_preflight_failure_uses_test_prefix(self) -> None:
+        h = Harness(hhmm="06:45")
+        h.server.preflight_by_kind["test"][DATE] = {"ok": 0, "fail": 1}
+        h.run()
+        fails = [text for text in h.notifier.sent if "프리플라이트 실패 1건" in text]
+        self.assertEqual(len(fails), 1)
+        self.assertTrue(fails[0].startswith("[TEST] "))
+        state = DayState.load(h.state_path)
+        self.assertTrue(state.flag("preflight_checked_real"))
+        self.assertTrue(state.flag("preflight_checked_test"))
+        h.run(hhmm="06:55")
+        self.assertEqual(len([text for text in h.notifier.sent if "프리플라이트 실패 1건" in text]), 1)
         h.close()
 
 

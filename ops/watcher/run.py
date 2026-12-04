@@ -4,7 +4,7 @@
   1. 경보: `GET /internal/alerts?since=어제` → 아직 보내지 않은 경보만 보낸다. 보낸 키는 로컬 상태 파일에 남겨 같은 경보를 두 번 보내지 않는다.
      test 계정 경보는 「[TEST]」 머리말.
   2. 폴러 생존: 04:30 이후 `last_internal_run_at`이 30분 넘게 멈췄으면 날짜당 1회 알린다(폴러가 죽어 경보까지 멈추는 단일 실패점 방지).
-  3. 06:45 이후 프리플라이트 결과: 실패가 있으면 날짜당 1회 알리고, 결과를 본 뒤 당일 점검 종료.
+  3. 06:45 이후 프리플라이트 결과: real·test를 따로 보고, 실패가 있으면 날짜당 1회 알린다(test는 「[TEST]」). 결과를 본 뒤 그 종류의 당일 점검 종료.
   4. 07:15 이후 미발송·재생 불가: real·test를 따로 보고, 있으면 날짜당 1회 알린다(test는 「[TEST]」). 보고 나면 정상이든 아니든 당일 점검 종료.
      구독이 없어 건너뛴 사용자는 빼고, 미발송은 S5-1 발송이 생긴 뒤(설정 `deliveries_enabled`)에만 센다.
   5. 서버 응답 실패가 연속 3번의 실행에서 이어지면 날짜당 1회 알린다.
@@ -116,16 +116,29 @@ def check(now: datetime, client: Client, state: DayState, notifier: Notifier, lo
             log.emit("poller_stale", last_internal_run_at=last.isoformat() if last else None)
             _notify_once(state, notifier, log, "poller_stale", with_prefix(f"폴러 멈춤 의심: 마지막 내부 잡 호출이 30분 넘게 없음 ({date})", "real"))
 
-    # 06:45 프리플라이트 결과. 알림이 필요한데 전송이 실패하면 당일 점검 플래그를 남기지 않아 다음 틱에서 다시 시도한다.
-    if at_or_after(now, PREFLIGHT_CHECK_FROM) and not state.flag("preflight_checked"):
-        preflight = _section(status, "preflight")
-        failed = int(preflight.get("fail", 0))
-        delivered = True
-        if failed > 0:
-            delivered = _notify_once(state, notifier, log, "preflight_fail", with_prefix(f"06:30 프리플라이트 실패 {failed}건 → 재생 불가 처리 ({date})", "real"))
-        if delivered:
-            state.set_flag("preflight_checked")
-            log.emit("preflight_checked", ok=int(preflight.get("ok", 0)), fail=failed)
+    # 06:45 프리플라이트 결과(종류별). 알림이 필요한데 전송이 실패하면 그 종류의 당일 점검 플래그를 남기지 않아 다음 틱에서 다시 시도한다.
+    if at_or_after(now, PREFLIGHT_CHECK_FROM):
+        for kind in ACCOUNT_KINDS:
+            flag = f"preflight_checked_{kind}"
+            if state.flag(flag):
+                continue
+            by_kind = client.get_status(date, kind)
+            if not _server_reachable(state, notifier, log, by_kind):
+                return
+            preflight = _section(by_kind, "preflight")
+            failed = int(preflight.get("fail", 0))
+            delivered = True
+            if failed > 0:
+                delivered = _notify_once(
+                    state,
+                    notifier,
+                    log,
+                    f"preflight_fail_{kind}",
+                    with_prefix(f"06:30 프리플라이트 실패 {failed}건 → 재생 불가 처리 ({date})", kind),
+                )
+            if delivered:
+                state.set_flag(flag)
+                log.emit("preflight_checked", kind=kind, ok=int(preflight.get("ok", 0)), fail=failed)
 
     # 07:15 미발송·재생 불가(종류별)
     if at_or_after(now, DELIVERY_CHECK_AT):

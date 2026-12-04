@@ -285,6 +285,7 @@ REHEARSAL_EXPECTED = [
     ("07:15", "watcher", "day_start", None),
     ("07:15", "watcher", "alerts_checked", None),
     ("07:15", "watcher", "preflight_checked", None),
+    ("07:15", "watcher", "preflight_checked", None),
     ("07:15", "watcher", "check_0715", None),
     ("07:15", "watcher", "check_0715", None),
 ]
