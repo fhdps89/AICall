@@ -4,7 +4,7 @@ import { COACH_TOOL_DECLARATIONS } from '../../../server/adapters/llm/gemini.js'
 import { kstDate } from '../../../server/lib/kstDate.js';
 import { capBucketOf, capLimit } from '../../../server/modules/caps/buckets.js';
 import { usageDailyDocPath } from '../../../server/modules/call/paths.js';
-import { ADD_TOPIC_REPLY, SWITCH_LIST_REPLY } from '../../../server/modules/plan/coachChat.js';
+import { SWITCH_LIST_REPLY } from '../../../server/modules/plan/coachChat.js';
 import type { AccountKind } from '../../../shared/types/common.js';
 import { seedCounters } from '../../helpers/capFixtures.js';
 import { createTestEnv, type AuthedRequest, type TestEnv } from '../../helpers/createTestEnv.js';
@@ -52,13 +52,19 @@ describe('acceptance 5: coach message cap, cost, no switch_curriculum', () => {
     expect(usageOf(env)?.coach_cost_usd).toBeCloseTo(0.0024, 10);
   });
 
-  it('no switch_curriculum intent exists; a model asking for it gets a settings pointer, no card, no write', async () => {
+  it('no switch_curriculum intent exists; propose_plan_change includes add_topic and a model asking for switch_curriculum gets a settings pointer', async () => {
     const { env, client } = await setup();
     const declared = COACH_TOOL_DECLARATIONS.propose_progress_adjust.parametersJsonSchema as { properties: { intent: { enum: string[] } } };
     expect(declared.properties.intent.enum).not.toContain('switch_curriculum');
-    const planDecl = COACH_TOOL_DECLARATIONS.propose_plan_change.parametersJsonSchema as { properties: { intent: { enum: string[] } } };
+    expect(declared.properties.intent.enum).not.toContain('add_topic');
+    const planDecl = COACH_TOOL_DECLARATIONS.propose_plan_change.parametersJsonSchema as {
+      properties: { intent: { enum: string[] }; title_en?: unknown; goal_en?: unknown; key_phrases_en?: unknown };
+    };
     expect(planDecl.properties.intent.enum).not.toContain('switch_curriculum');
-    expect(planDecl.properties.intent.enum).not.toContain('add_topic');
+    expect(planDecl.properties.intent.enum).toContain('add_topic');
+    expect(planDecl.properties.title_en).toBeDefined();
+    expect(planDecl.properties.goal_en).toBeDefined();
+    expect(planDecl.properties.key_phrases_en).toBeDefined();
 
     env.store.resetWrites();
     scriptTool(env, 'propose_plan_change', { intent: 'switch_curriculum', curriculum_id: 'opic' });
@@ -77,13 +83,22 @@ describe('acceptance 5: coach message cap, cost, no switch_curriculum', () => {
     expect((env.store.peek(`accounts/${COACH_UID}`) as { active_curriculum: string }).active_curriculum).toBe('opic');
   });
 
-  it('add_topic is not built in S5b-1: reply only, no card, no custom_topics write', async () => {
+  it('add_topic creates a proposal card for a valid draft without touching Plan, and rejects incomplete drafts without a card', async () => {
     const { env, client } = await setup();
     const planBefore = planOf(env);
-    scriptTool(env, 'propose_plan_change', { intent: 'add_topic', title: 'hotel' });
-    const { body } = await chat(client, '호텔 주제 넣어줘');
-    expect(body.reply).toBe(ADD_TOPIC_REPLY);
-    expect(body.card).toBeUndefined();
+    scriptTool(env, 'propose_plan_change', { intent: 'add_topic', title_en: 'hotel' });
+    const bad = await chat(client, '호텔 주제 넣어줘');
+    expect(bad.body.card).toBeUndefined();
+    expect(planOf(env)).toEqual(planBefore);
+
+    scriptTool(env, 'propose_plan_change', {
+      intent: 'add_topic',
+      title_en: 'Hotel check-in problem',
+      goal_en: 'Explain a room issue politely at the front desk',
+      key_phrases_en: ['There seems to be a problem with my room.'],
+    });
+    const good = await chat(client, '호텔 문제 주제 넣어줘');
+    expect(good.body.card?.kind).toBe('proposal');
     expect(planOf(env)).toEqual(planBefore);
   });
 

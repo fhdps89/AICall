@@ -93,15 +93,37 @@ export function Coach() {
   function renderCard(card: CoachCard) {
     if (card.kind === 'proposal') {
       const isOpen = openIds.has(card.change.change_id);
+      const topic = card.topic ?? card.change.topic;
+      const approvedTopic =
+        card.change.intent === 'add_topic'
+          ? (state?.custom_topics ?? []).find((t) => t.change_id === card.change.change_id)
+          : undefined;
       return (
         <div role="group" aria-label="제안 카드" style={{ border: '1px solid #ccc', padding: 8, margin: '4px 0' }}>
           <p>{card.change.summary_ko}</p>
+          {topic && (
+            <div style={{ margin: '6px 0', padding: 6, background: '#f9f9f9' }}>
+              <p style={{ margin: 0 }}><strong>{topic.title_en}</strong></p>
+              <p style={{ margin: '2px 0' }}>{topic.goal_en}</p>
+              <ul style={{ margin: '4px 0', paddingLeft: 18 }}>
+                {topic.key_phrases_en.map((phrase, idx) => (
+                  <li key={idx}>{phrase}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {isOpen ? (
             <>
               <button type="button" disabled={busy} onClick={() => void decide(card.change, 'approve')}>승인</button>{' '}
               <button type="button" disabled={busy} onClick={() => void decide(card.change, 'reject')}>거절</button>
               <p style={{ fontSize: 12 }}>10분 안에 승인하거나 「응」이라고 답해 주세요.</p>
             </>
+          ) : approvedTopic ? (
+            approvedTopic.revertable ? (
+              <button type="button" disabled={busy} onClick={() => void revert(card.change.change_id)}>되돌리기</button>
+            ) : (
+              <p style={{ fontSize: 12 }}>이미 지난 토픽이에요. 학습 기록으로 남아요.</p>
+            )
           ) : (
             <p style={{ fontSize: 12 }}>처리됐거나 만료된 제안이에요.</p>
           )}
@@ -165,6 +187,28 @@ export function Coach() {
         <input aria-label="메시지" value={text} maxLength={1000} disabled={busy} onChange={(e) => setText(e.target.value)} placeholder="예: 2과 당겨줘, 통화당 2과로 바꿔줘" />
         <button type="submit" disabled={busy || text.trim().length === 0}>보내기</button>
       </form>
+      <h2>직접 추가한 토픽</h2>
+      {(state?.custom_topics ?? []).length === 0 ? (
+        <p>아직 없어요. 목록에 없는 주제를 추가하고 싶을 때 코치에게 말해 보세요.</p>
+      ) : (
+        <ul>
+          {(state?.custom_topics ?? []).map((t) => (
+            <li key={t.change_id}>
+              <strong>{t.lesson_number}과 · {t.title_en}</strong> — {t.goal_en}{' '}
+              {t.revertable ? (
+                <button type="button" disabled={busy} onClick={() => void revert(t.change_id)}>되돌리기</button>
+              ) : (
+                <span style={{ fontSize: 12 }}>(이미 지난 토픽)</span>
+              )}
+              <ul>
+                {t.key_phrases_en.map((phrase, idx) => (
+                  <li key={idx}>{phrase}</li>
+                ))}
+              </ul>
+            </li>
+          ))}
+        </ul>
+      )}
       <h2>코치가 기억하는 것</h2>
       {(state?.memories ?? []).length === 0 ? (
         <p>아직 없어요. 「…기억해 줘」라고 말하면 남겨요.</p>

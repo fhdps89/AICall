@@ -98,7 +98,7 @@ const CASES: Case[] = [
     schema: S.CustomTopicSchema,
     path: 'x/custom_topic',
     valid: () => ({ ...customTopic }),
-    outOfRange: [['topic_id', 'not-a-ulid'], ['key_phrases_en', ['1', '2', '3', '4', '5', '6']], ['insert_after_index', -1]],
+    outOfRange: [['topic_id', 'not-a-ulid'], ['key_phrases_en', ['1', '2', '3', '4', '5', '6']], ['insert_after_index', -2]],
   },
   {
     name: 'E-05 Plan',
@@ -376,9 +376,11 @@ describe('Plan edge cases', () => {
     }
   });
 
-  it('allows exactly three custom topics and an empty key_phrases_en', () => {
+  it('allows exactly three custom topics, insert_after_index >= -1, and an empty key_phrases_en', () => {
     const three = [customTopic, { ...customTopic, topic_id: ULID_B }, { ...customTopic, topic_id: ULID_C }];
     expect(S.PlanSchema.safeParse({ ...plan, custom_topics: three }).success).toBe(true);
+    expect(S.CustomTopicSchema.safeParse({ ...customTopic, insert_after_index: -1 }).success).toBe(true);
+    expect(S.CustomTopicSchema.safeParse({ ...customTopic, insert_after_index: 1.5 }).success).toBe(false);
     expect(S.CustomTopicSchema.safeParse({ ...customTopic, key_phrases_en: [] }).success).toBe(true);
     expect(S.CustomTopicSchema.safeParse({ ...customTopic, key_phrases_en: ['1', '2', '3', '4', '5'] }).success).toBe(true);
   });

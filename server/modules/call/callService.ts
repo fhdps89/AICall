@@ -1,14 +1,15 @@
 import { Timestamp } from 'firebase-admin/firestore';
 import type { AccountKind, CurriculumId, KstDate } from '../../../shared/types/common.js';
 import type { PrepareCallResponse } from '../../../shared/types/api.js';
-import type { Account, CallSession, CallStatus, EndReason, Mistake } from '../../../shared/types/entities.js';
+import type { Account, CallSession, CallStatus, CurriculumFile, EndReason, Mistake } from '../../../shared/types/entities.js';
 import { CALL_WS_CLOSE, type ClientWsEvent } from '../../../shared/types/ws.js';
 import type { Clock } from '../../adapters/clock.js';
 import type { Llm } from '../../adapters/llm.js';
 import type { BuiltInstruction, LiveEngine, LiveEvent, LiveStreamHandle } from '../../adapters/liveEngine.js';
 import { CALL_REMAINING_NOTICE_SEC } from '../../config/caps.js';
+import type { EffectiveLesson } from '../../domain/coach/effectiveLessons.js';
 import { loadCurriculum } from '../../domain/curricula.js';
-import { nextLessonIndex } from '../../domain/lessonPace.js';
+import { nextEffectiveLesson } from '../../domain/lessonPace.js';
 import { assertTransition, InvalidTransitionError } from '../../domain/stateMachines.js';
 import { raiseOpsAlert } from '../../internal/opsAlerts.js';
 import { assertOwnedKeys, txCreateValidated, txUpdateValidated, type Db, type DbTransaction } from '../../lib/firestore.js';
@@ -39,7 +40,7 @@ import { HeartbeatTracker, writeHeartbeat } from './heartbeat.js';
 import { buildInstruction, type InstructionLesson } from './instructionBuilder.js';
 import { buildNudgeText, buildWrapUpText, NudgeSchedule } from './nudgeSchedule.js';
 import { callDocPath, SYSTEM_STATE_MAIN_PATH } from './paths.js';
-import { PrepareCache, prepareCacheKey, retrievalTargetsHash, type PrepareKeyParts, type PrepareLookup } from './prepareCache.js';
+import { PrepareCache, lessonContentHash, prepareCacheKey, retrievalTargetsHash, type PrepareKeyParts, type PrepareLookup } from './prepareCache.js';
 import { loadRetrievalTargets, loadTargetsByIds } from './retrievalTargets.js';
 
 /**
@@ -122,6 +123,15 @@ function logOptions(deps: Pick<CallDeps, 'clock' | 'sink'>): LogOptions {
 /** 통화 시작 상한 코드 → 429 오류. */
 function callCapError(code: CapCode): CallError {
   return code === 'CAP_CALL_STARTS' ? callStartsCapReached() : callSecCapReached();
+}
+
+function toCurriculumLessons(lessons: readonly EffectiveLesson[]): CurriculumFile {
+  return lessons.map(({ index, title_en, goal_en, key_phrases_en }) => ({
+    index,
+    title_en,
+    goal_en,
+    key_phrases_en: [...key_phrases_en],
+  }));
 }
 
 /** 클라이언트가 1000으로 닫으면 사용자 끊기, 그 밖은 네트워크 끊김. */
@@ -386,14 +396,14 @@ export class CallService {
     ]);
     const plan = PlanSchema.parse(planDoc);
     const progress = ProgressSchema.parse(progressDoc);
-    // TODO(S5b-1): 끼워 넣은 사용자 주제(custom_topics)를 합친 유효 목록. 그 전에는 custom_topics가 항상 비어 있어 기본 목록과 같다.
-    const lessons = loadCurriculum(curriculumId);
-    const pace = nextLessonIndex(plan, progress, Math.max(1, lessons.length));
+    const eff = nextEffectiveLesson(plan, progress, loadCurriculum(curriculumId));
+    const lessons = toCurriculumLessons(eff.lessons);
     const parts: PrepareKeyParts = {
       curriculum_id: curriculumId,
-      next_lesson_index: pace.index,
-      lesson_completed: pace.completed,
+      next_lesson_index: eff.index,
+      lesson_completed: eff.completed,
       lesson_count: lessons.length,
+      lesson_hash: lessonContentHash(eff.lesson),
       anchor_lesson_index: plan.anchor_lesson_index,
       anchor_completed_calls: plan.anchor_completed_calls,
       lessons_per_call: plan.lessons_per_call,
@@ -417,8 +427,10 @@ export class CallService {
 
   private async buildFor(db: Pick<Db, 'get'>, uid: string, curriculumId: CurriculumId, targets: Mistake[]): Promise<BuiltInstruction> {
     const [planDoc, progressDoc] = await Promise.all([db.get(planDocPath(uid, curriculumId)), db.get(progressDocPath(uid, curriculumId))]);
-    // TODO(S5b-1): 유효 목록(custom_topics 포함). 위 loadInputs와 같다.
-    return this.buildFromInputs({ lessons: loadCurriculum(curriculumId), plan: PlanSchema.parse(planDoc), progress: ProgressSchema.parse(progressDoc), targets });
+    const plan = PlanSchema.parse(planDoc);
+    const progress = ProgressSchema.parse(progressDoc);
+    const eff = nextEffectiveLesson(plan, progress, loadCurriculum(curriculumId));
+    return this.buildFromInputs({ lessons: toCurriculumLessons(eff.lessons), plan, progress, targets });
   }
 
   private rememberPrepared(callId: string, prepared: PreparedCall): void {

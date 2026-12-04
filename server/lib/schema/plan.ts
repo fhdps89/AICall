@@ -32,7 +32,8 @@ export const CustomTopicSchema = z
     title_en: NonEmptyString,
     goal_en: z.string(),
     key_phrases_en: z.array(NonEmptyString).max(MAX_KEY_PHRASES),
-    insert_after_index: NonNegativeInt,
+    // -1은 유효 목록 맨 앞 삽입(curIdx = 0일 때 curIdx - 1).
+    insert_after_index: z.number().int().min(-1),
     change_id: UlidSchema,
     added_at: TimestampSchema,
   })

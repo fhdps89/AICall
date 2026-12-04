@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { loadCurriculum } from '../domain/curricula.js';
-import { effectiveLessonCount, nextLessonIndex } from '../domain/lessonPace.js';
+import { nextEffectiveLesson } from '../domain/lessonPace.js';
 import type { RequestLogLocals } from '../lib/firestore.js';
 import { PlanSchema, ProgressSchema } from '../lib/schema/index.js';
 import { hasConsent } from '../modules/account/consent.js';
@@ -39,23 +39,20 @@ export function createHomeRouter(deps: Pick<AppDeps, 'db' | 'clock'>): Router {
       const plan = PlanSchema.parse(planDoc);
       const progress = ProgressSchema.parse(progressDoc);
 
-      const lessons = loadCurriculum(curriculumId);
-      const pace = nextLessonIndex(plan, progress, effectiveLessonCount(lessons.length, plan.custom_topics));
-      // TODO(S5b-1): 끼워 넣은 사용자 주제(custom_topics)가 있으면 유효 과 목록(effectiveLessons)에서 제목을 찾는다.
-      //   add_topic이 생기기 전(S1-3)에는 custom_topics가 항상 비어 있어 기본 목록 제목만 쓴다.
-      const title = pace.completed || plan.custom_topics.length > 0 ? null : (lessons[pace.index]?.title_en ?? null);
+      const eff = nextEffectiveLesson(plan, progress, loadCurriculum(curriculumId));
+      const title = eff.completed ? null : eff.lesson.title_en;
 
       const body: HomeResponse = {
         account: toAccountView(account),
         active_curriculum: curriculumId,
-        next_lesson_index: pace.index,
+        next_lesson_index: eff.index,
         lesson_title_en: title,
         // 홈 lecture_today 연결은 S4-3 범위 밖이다. 연결하기 전까지 null.
         lecture_today: null,
         // S2-2 하루 통화 상한: 상한 - (사용분 - 보상분). 시작 횟수 상한은 S5-3.
         usage_remaining_sec: remainingCallSec(dailyCallLimitSec(account.kind), usage),
         consent_required: !hasConsent(account),
-        curriculum_done: pace.completed,
+        curriculum_done: eff.completed,
       };
       res.status(200).json(body);
     }),

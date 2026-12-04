@@ -8,6 +8,7 @@ import { hashInstruction } from '../../../server/modules/call/instructionBuilder
 import {
   PREPARE_CACHE_TTL_MS,
   PrepareCache,
+  lessonContentHash,
   prepareCacheKey,
   retrievalTargetsHash,
   type PrepareKeyParts,
@@ -15,7 +16,8 @@ import {
 import { createDefaultPlan, planDocPath } from '../../../server/modules/plan/defaults.js';
 import { createEmptyProgress, progressDocPath } from '../../../server/modules/review/progressDefaults.js';
 import type { PrepareCallResponse } from '../../../shared/types/api.js';
-import type { Account } from '../../../shared/types/entities.js';
+import { newUlid } from '../../../server/lib/ulid.js';
+import type { Account, CustomTopic } from '../../../shared/types/entities.js';
 import { createTestEnv, type AuthedRequest, type TestEnv } from '../../helpers/createTestEnv.js';
 import { readCall, seedCallReadyAccount, seedLecture, seedMistake, seedUsage } from '../../helpers/callFixtures.js';
 
@@ -33,6 +35,7 @@ const BASE_PARTS: PrepareKeyParts = {
   next_lesson_index: 0,
   lesson_completed: false,
   lesson_count: 13,
+  lesson_hash: lessonContentHash({ title_en: 'T', goal_en: 'G', key_phrases_en: ['P'] }),
   anchor_lesson_index: 0,
   anchor_completed_calls: 0,
   lessons_per_call: 1,
@@ -54,6 +57,7 @@ describe('prepareCache unit: key and hash', () => {
       { next_lesson_index: 1 },
       { lesson_completed: true },
       { lesson_count: 14 },
+      { lesson_hash: lessonContentHash({ title_en: 'T2', goal_en: 'G', key_phrases_en: ['P'] }) },
       { anchor_lesson_index: 1 },
       { anchor_completed_calls: 1 },
       { lessons_per_call: 2 },
@@ -135,7 +139,11 @@ async function startCall(client: AuthedRequest): Promise<string> {
   return ((await response.json()) as { call_id: string }).call_id;
 }
 
-async function setPlan(env: TestEnv, account: Account, patch: { anchor_lesson_index?: number; anchor_completed_calls?: number; lessons_per_call?: 1 | 2 | 3 }) {
+async function setPlan(
+  env: TestEnv,
+  account: Account,
+  patch: { anchor_lesson_index?: number; anchor_completed_calls?: number; lessons_per_call?: 1 | 2 | 3; custom_topics?: CustomTopic[] },
+) {
   const plan = { ...createDefaultPlan(account.uid, account.active_curriculum, env.clock), ...patch };
   await setValidated(env.store, PlanSchema, planDocPath(account.uid, account.active_curriculum), plan);
 }
@@ -343,5 +351,35 @@ describe('edge cases', () => {
     await startCall(client);
     expect(env.llm.countTokensCalls).toHaveLength(1);
     expect(createdLog(env)?.prepare_cache).toBe('miss');
+  });
+
+  it('replacing a custom topic at the same index invalidates the cache (same index and count, different lesson content hash)', async () => {
+    const { env, account, client } = await setup();
+    const makeTopic = (title_en: string, goal_en: string, phrase: string): CustomTopic => ({
+      topic_id: newUlid(env.clock),
+      title_en,
+      goal_en,
+      key_phrases_en: [phrase],
+      insert_after_index: -1,
+      change_id: newUlid(env.clock),
+      added_at: Timestamp.fromDate(env.clock.now()),
+    });
+    await setPlan(env, account, {
+      custom_topics: [makeTopic('Restaurant reservations', 'Book a dinner table', 'I would like to book a table.')],
+    });
+    const first = await prepare(client);
+    expect(env.llm.countTokensCalls[0]?.text).toContain('Lesson 1 of 14: Restaurant reservations');
+
+    // 토픽을 되돌리고 같은 자리(index 0, 전체 14과)에 다른 토픽을 넣으면 캐시 키가 달라진다.
+    await setPlan(env, account, {
+      custom_topics: [makeTopic('Pharmacy visit', 'Buy cold medicine', 'Do you have anything for a sore throat?')],
+    });
+    const second = await prepare(client);
+    expect(second.cache_key).not.toBe(first.cache_key);
+    expect(env.llm.countTokensCalls).toHaveLength(2);
+    await startCall(client);
+    expect(createdLog(env)?.prepare_cache).toBe('hit');
+    expect(env.llm.countTokensCalls[1]?.text).toContain('Lesson 1 of 14: Pharmacy visit');
+    expect(env.llm.countTokensCalls[1]?.text).toContain('Do you have anything for a sore throat?');
   });
 });
