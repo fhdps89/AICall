@@ -167,7 +167,7 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 새 API: `POST /internal/jobs/lectures/run` `{}`(`X-Internal-Secret`, 04:00 KST 이후 그날 잡 생성 + 240초 안 실행 → `{remaining, processed}`), `POST /api/lectures/:date/regenerate` `{confirm:true}`(오늘만, 240초 안 끝나면 `200 {status:'ready'}`, 아니면 `202 {status:'generating'}`, 동기 실행이 실패로 끝나면 `503 INTERNAL`).
 - 로컬 mp3는 업로드 전까지 `/tmp/onecall-lecture/`에 둡니다. mp3 인코딩은 통화 녹음과 같은 ffmpeg → lamejs 순서이고, 둘 다 없으면 서버가 기동하지 않습니다.
 - `npm test`는 모의 TTS·모의 LLM만 씁니다(네트워크 없음). ffprobe가 있어야 44.1kHz·192k 확인 시험이 돕니다.
-- `lectures/run`을 부르는 박스 폴러 코드는 S4-2에서 `ops/`에 들어왔지만 루틴은 아직 등록하지 않았습니다. 웹 푸시는 S5-1, 강의 페이지·재생은 S4-3입니다.
+- `lectures/run`을 부르는 박스 폴러 코드는 S4-2에서 `ops/`에 들어왔지만 루틴은 아직 등록하지 않았습니다. 웹 푸시는 S5-1, 강의 페이지·재생은 S4-3(아래)입니다.
 
 ## S4-2 내부 잡·폴러·감시
 
@@ -182,3 +182,14 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 ```
 
+## S4-3 강의 페이지·재생
+
+강의 페이지 `/lecture/:date`와 재생 프록시입니다. 구조는 `docs/ARCHITECTURE.md` §16입니다.
+
+- 새 API(세션 쿠키, 쓰기 요청은 CSRF): `GET /api/lectures/:date` → `{status, playable, script_text?, quiz_items, version_no}`(쓰기 0, 생성 시작 없음), `GET /api/lectures/:date/audio`(Range 206, 없으면 200 전체, `Cache-Control: private, no-store`, 드라이브 장애 503), `POST /api/lectures/:date/{open,play,complete,download}` `{}` → 204(첫 시각만 기록).
+- 브라우저에는 드라이브 주소·파일 ID·토큰을 내려 주지 않습니다. 재생·다운로드는 모두 서버 프록시를 거칩니다.
+- 시험 명령:
+
+```bash
+npm run typecheck && npm run lint && npm test
+```

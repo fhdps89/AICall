@@ -186,3 +186,26 @@ export interface LectureRegenerateResponse {
   /** 200 ready, 202 generating. 동기 실행이 failed로 끝나면 이 본문 대신 503 INTERNAL 표준 오류. */
   status: 'ready' | 'generating';
 }
+
+// API-22 GET /api/lectures/:date (S4-3)
+/**
+ * 강의가 없으면 `none`(잡도 없음·실패) 또는 `pending`(잡이 대기·생성 중)만. 강의가 있으면 `ready`, 재생성 중이면 `generating`(옛 본은 그대로 재생).
+ * 드라이브 파일 ID·경로·토큰은 싣지 않는다. 재생은 `GET /api/lectures/:date/audio`(세션 쿠키 프록시)만.
+ */
+export type LectureViewStatus = 'none' | 'pending' | 'generating' | 'ready';
+export interface LectureQuizItemView {
+  prompt_ko: string;
+  expected_phrase: string;
+}
+export interface LectureViewResponse {
+  status: LectureViewStatus;
+  playable: boolean;
+  /** 강의가 있을 때만. 파일이 만료돼도 대본은 남는다. */
+  script_text?: string;
+  quiz_items: LectureQuizItemView[];
+  /** 강의가 없으면 0. */
+  version_no: number;
+}
+
+/** API-25~28 열람 이벤트 4종. */
+export type LectureEventKind = 'open' | 'play' | 'complete' | 'download';
