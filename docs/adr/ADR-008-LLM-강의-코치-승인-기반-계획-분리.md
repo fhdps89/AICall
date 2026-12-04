@@ -21,7 +21,7 @@
 7. **구글 캘린더 호출 0건.** 코치 문구에는 「구글 캘린더 「영어 코치」 일정은 바뀌지 않습니다」(`CALENDAR_INVARIANT`)를 싣는다. 캘린더 API 참조는 정적 시험이 막는다.
 8. **기억.** 사용자가 「…기억해 줘」라고 말한 내용만 남긴다(모델에 쓰기 권한 없음, 계정당 20개 [제안치]). 다음 채팅 프롬프트는 남은 문서만 읽으므로 API-35로 지운 항목은 바로 빠진다.
 9. **레벨은 참고만.** `levelEstimate.ts`가 최근 30일 실수(사용자가 지운 것 제외)의 유형별 건수·졸업률로 `A2 | B1_low | B1_high | B2`를 계산한다. 값은 `get_mistake_stats` 결과에만 들어간다. Firestore 저장, 화면 표시, 진도 연동은 모두 0건이다. 기준값(30일, 표본 5건, 막힘 비율 0.5·0.25, B2 졸업률 0.5·「너무 단순」 0.5)은 [제안치]다.
-10. **상한·원가.** 모든 코치 메시지는 LLM 앞에서 `admitCoachMessage`(S5-3, 40건 [제안치], 429 `CAP_COACH`)를 거친다. 모델 원가는 같은 날 `usage_daily.coach_cost_usd`에 더한다.
+10. **상한·원가.** 코치 의존성이 있는 서버에서 모든 코치 메시지는 LLM 앞에서 `admitCoachMessage`(S5-3, 40건 [제안치], 429 `CAP_COACH`)를 거친다. 모델 원가는 같은 날 `usage_daily.coach_cost_usd`에 더한다.
 11. **`Plan.weekly_pattern` 형식 확정.** 7개 요일 키(`mon`…`sun`) 불리언 객체(strict) 또는 `null`(매일)이다. 표시·다음 수업일 안내에만 쓰고 진도 계산에는 쓰지 않는다.
 12. **`CoachState.greeting` 추가.** §3.4 `CoachState`에 `greeting{kind: none | absent_2d | sunday_review, text_ko}`를 더했다. 마지막 정상 통화가 KST로 2일 이상 전이면 결석 인사, 아니면 일요일(KST)에 주간 리뷰 인사를 낸다. 쓰기는 0이다.
 
@@ -30,4 +30,4 @@
 - 모델이 잘못 판단해도 계획은 사용자가 승인한 카드로만 바뀐다. 진도 계산 원천은 Plan 기준점과 Progress `completed_calls` 두 값으로 남는다.
 - 정상 통화 복기와 승인이 겹치면 STALE로 다시 묻는다. 사용자는 이때 한 번 더 요청해야 한다.
 - 레벨 기준값은 PR 보고서의 고정 입력 결과표를 찬식님이 확인한 뒤 정한다.
-- 남은 일: `add_topic`·`custom_topics`(S5b-2), 실제 Gemini 함수 호출 품질 실측(EL·찬식님 test 계정), 실Firestore 에뮬레이터 경합 시험(`npm run test:emu`, 이번 단계에서는 InMemoryDb 재시도 흉내로 확인).
+- 남은 일: `add_topic`·`custom_topics`(S5b-2), 실제 Gemini 함수 호출 품질 실측(EL·찬식님 test 계정), Firestore 에뮬레이터 경합 시험은 `tests/emu/coachApprove.emu.test.ts`(동시 승인·승인과 복기 경합)로 확인했다.

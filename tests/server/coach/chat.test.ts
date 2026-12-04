@@ -87,14 +87,15 @@ describe('acceptance 5: coach message cap, cost, no switch_curriculum', () => {
     expect(planOf(env)).toEqual(planBefore);
   });
 
-  it('without coach deps the chat is 503 MAINTENANCE (message still counted)', async () => {
-    const { client } = await setup({ noCoach: true });
+  it('without coach deps the chat is 503 MAINTENANCE before the cap: the message is not counted', async () => {
+    const { env, client } = await setup({ noCoach: true });
     const { status, body } = await chat(client, '안녕하세요');
     expect(status).toBe(503);
     expect(body.error).toBe('MAINTENANCE');
+    expect(usageOf(env)?.coach_msgs ?? 0).toBe(0);
   });
 
-  it('LLM failure is 503 and writes no messages', async () => {
+  it('LLM failure is 503, writes no messages and still counts the message', async () => {
     const { env, client } = await setup();
     env.llm.setChatWithTools(() => {
       throw new Error('boom');
@@ -103,6 +104,8 @@ describe('acceptance 5: coach message cap, cost, no switch_curriculum', () => {
     const { status } = await chat(client, '안녕하세요');
     expect(status).toBe(503);
     expect(writesUnder(env, '/coach_messages/')).toBe(0);
+    // 상한은 LLM 앞에서 센다(S5-3 설계): 모델이 실패해도 1건으로 남는다.
+    expect(usageOf(env)?.coach_msgs).toBe(1);
   });
 
   it('rejects bad bodies with 400', async () => {
