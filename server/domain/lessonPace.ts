@@ -1,7 +1,17 @@
-import type { CustomTopic, Plan, Progress } from '../../shared/types/entities.js';
+import type { CurriculumFile, CustomTopic, Plan, Progress } from '../../shared/types/entities.js';
+import { effectiveLessons, type EffectiveLesson } from './coach/effectiveLessons.js';
 
 export type LessonPaceInput = Pick<Plan, 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call'>;
 export type LessonPaceProgress = Pick<Progress, 'completed_calls'>;
+export type EffectiveLessonPlanInput = LessonPaceInput & Pick<Plan, 'custom_topics'>;
+
+export interface EffectiveLessonState {
+  index: number;
+  completed: boolean;
+  raw: number;
+  lessons: EffectiveLesson[];
+  lesson: EffectiveLesson;
+}
 
 function assertNonNegativeInt(name: string, value: number): void {
   if (!Number.isInteger(value) || value < 0) {
@@ -41,4 +51,25 @@ export function nextLessonIndex(
     plan.anchor_lesson_index +
     Math.max(0, progress.completed_calls - plan.anchor_completed_calls) * plan.lessons_per_call;
   return { index: Math.min(raw, effectiveCount - 1), completed: raw >= effectiveCount };
+}
+
+/**
+ * 정적 목록에 `custom_topics`를 끼운 유효 목록으로 다음 수업 위치와 해당 과를 함께 계산한다(§3.5-2).
+ * 정적 목록이 비면 `nextLessonIndex`와 같이 `RangeError`를 던진다.
+ */
+export function nextEffectiveLesson(
+  plan: EffectiveLessonPlanInput,
+  progress: LessonPaceProgress,
+  base: CurriculumFile,
+): EffectiveLessonState {
+  if (base.length === 0) {
+    throw new RangeError('nextEffectiveLesson: effectiveCount must be an integer >= 1');
+  }
+  const lessons = effectiveLessons(base, plan.custom_topics);
+  const { index, completed } = nextLessonIndex(plan, progress, lessons.length);
+  const raw =
+    plan.anchor_lesson_index +
+    Math.max(0, progress.completed_calls - plan.anchor_completed_calls) * plan.lessons_per_call;
+  const lesson = lessons[index] as EffectiveLesson;
+  return { index, completed, raw, lessons, lesson };
 }

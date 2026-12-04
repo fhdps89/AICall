@@ -2,7 +2,10 @@ import { Timestamp } from 'firebase-admin/firestore';
 import type { CurriculumId } from '../../../shared/types/common.js';
 import type { Plan, PlanChange, Progress } from '../../../shared/types/entities.js';
 import type { Clock } from '../../adapters/clock.js';
+import { shiftForRemove, topicEffectiveIndex } from '../../domain/coach/effectiveLessons.js';
 import { pickUndoTarget, type PickUndoResult } from '../../domain/coach/progressAdjust.js';
+import { loadCurriculum } from '../../domain/curricula.js';
+import { nextEffectiveLesson } from '../../domain/lessonPace.js';
 import { assertOwnedKeys, txUpdateValidated, type Db } from '../../lib/firestore.js';
 import { PlanChangeSchema, PlanSchema } from '../../lib/schema/index.js';
 import { planDocPath } from './defaults.js';
@@ -13,6 +16,8 @@ import { planChangesCollectionPath } from './paths.js';
 import { toUndoCandidate } from './views.js';
 
 export const PLAN_CHANGE_REVERT_FIELDS = ['status', 'reverted_at'] as const;
+/** `add_topic` 되돌리기가 쓰는 Plan 필드(`custom_topics`와 갱신 시각만; 기준점은 건드리지 않는다). */
+export const PLAN_ADD_TOPIC_REVERT_FIELDS = ['custom_topics', 'updated_at'] as const;
 
 /** 한 목록의 승인된 변경 목록(되돌리기 후보). 단일 필드 동등 질의. */
 export async function listApprovedChanges(db: Pick<Db, 'list'>, uid: string, curriculumId: CurriculumId): Promise<PlanChange[]> {
@@ -37,12 +42,37 @@ export async function revertPlanChangeOnServer(
   changeId: string,
 ): Promise<{ change: PlanChange; plan: Plan; progress: Progress }> {
   const pre = await deps.db.get(`${planChangesCollectionPath(uid)}/${changeId}`);
-  const curriculumId = pre === null ? null : (PlanChangeSchema.parse(pre) as PlanChange).curriculum_id;
-  const approved = curriculumId === null ? [] : await listApprovedChanges(deps.db, uid, curriculumId);
+  const preChange = pre === null ? null : (PlanChangeSchema.parse(pre) as PlanChange);
+  const approved = preChange === null || preChange.intent === 'add_topic' ? [] : await listApprovedChanges(deps.db, uid, preChange.curriculum_id);
   return deps.db.runTransaction(async (tx) => {
     const { change, plan, progress } = await txReadChangeContext(tx, uid, changeId);
     if (change.status !== 'approved' || change.reverted_at !== null) {
       throw new CoachError('INVALID_TRANSITION', '승인된 변경만 되돌릴 수 있어요.');
+    }
+    if (change.intent === 'add_topic') {
+      const target = plan.custom_topics.find((t) => t.change_id === change.change_id);
+      if (!target) {
+        throw new CoachError('INVALID_TRANSITION', '이 토픽은 이미 목록에 없어요.');
+      }
+      const base = loadCurriculum(change.curriculum_id);
+      const eff = nextEffectiveLesson(plan, progress, base);
+      const topicEffIdx = topicEffectiveIndex(base, plan.custom_topics, target.topic_id);
+      if (topicEffIdx === null) {
+        throw new CoachError('INVALID_TRANSITION', '이 토픽은 이미 목록에 없어요.');
+      }
+      const curIdx = Math.min(eff.raw, eff.lessons.length);
+      if (curIdx > topicEffIdx) {
+        throw new CoachError('STALE', '이미 지난 토픽은 학습 기록 보존을 위해 되돌릴 수 없어요.');
+      }
+      const nextTopics = shiftForRemove(plan.custom_topics, target.topic_id);
+      const now = Timestamp.fromDate(deps.clock.now());
+      const planPatch = { custom_topics: nextTopics, updated_at: now };
+      assertOwnedKeys(planPatch, PLAN_ADD_TOPIC_REVERT_FIELDS);
+      txUpdateValidated(tx, PlanSchema, planDocPath(uid, change.curriculum_id), planPatch);
+      const changePatch = { status: 'reverted' as const, reverted_at: now };
+      assertOwnedKeys(changePatch, PLAN_CHANGE_REVERT_FIELDS);
+      txUpdateValidated(tx, PlanChangeSchema, `${planChangesCollectionPath(uid)}/${changeId}`, changePatch);
+      return { change: { ...change, ...changePatch }, plan: { ...plan, ...planPatch }, progress };
     }
     const candidates = approved.filter((c) => c.change_id !== changeId).concat([change]);
     const pick = previewUndo(candidates, plan, progress);

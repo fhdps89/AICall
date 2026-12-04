@@ -17,18 +17,26 @@ export const PREPARE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export interface PrepareKeyParts {
   curriculum_id: CurriculumId;
-  /** `lessonPace.nextLessonIndex`가 계산한 이번 통화 과 위치. */
+  /** `lessonPace.nextEffectiveLesson`이 계산한 이번 통화 과 위치. */
   next_lesson_index: number;
-  /** 마지막 과까지 마쳤는지(`nextLessonIndex().completed`). 지시서 문구가 달라진다. */
+  /** 마지막 과까지 마쳤는지(`nextEffectiveLesson().completed`). 지시서 문구가 달라진다. */
   lesson_completed: boolean;
   /** 유효 과 수(목록이 바뀌면 지시서의 「n과 중 m과」가 달라진다). */
   lesson_count: number;
+  /** 이번 통화 과 내용 해시(`title_en`·`goal_en`·`key_phrases_en`). 같은 자리에 다른 토픽이 들어오면 키가 바뀐다. */
+  lesson_hash: string;
   anchor_lesson_index: number;
   anchor_completed_calls: number;
   lessons_per_call: number;
   completed_calls: number;
   /** `retrievalTargetsHash` 값. */
   targets_hash: string;
+}
+
+/** 이번 과 내용 해시. 토픽을 되돌리고 같은 자리에 다른 토픽을 넣었을 때 캐시를 무효화한다. */
+export function lessonContentHash(lesson: { title_en: string; goal_en: string; key_phrases_en: readonly string[] }): string {
+  const canonical = JSON.stringify([lesson.title_en, lesson.goal_en, lesson.key_phrases_en]);
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
 /** 인출 대상 해시. 순서·id·지시서에 들어가는 영어 표현이 같으면 같은 값이다. 대상이 없으면 빈 목록의 해시. */
@@ -44,6 +52,7 @@ export function prepareCacheKey(parts: PrepareKeyParts): string {
     parts.next_lesson_index,
     parts.lesson_completed,
     parts.lesson_count,
+    parts.lesson_hash,
     parts.anchor_lesson_index,
     parts.anchor_completed_calls,
     parts.lessons_per_call,

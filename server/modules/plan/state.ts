@@ -1,14 +1,16 @@
-import type { CoachState } from '../../../shared/types/api.js';
+import type { CoachState, CustomTopicView } from '../../../shared/types/api.js';
 import type { Account, PlanChange, Progress } from '../../../shared/types/entities.js';
 import type { Clock } from '../../adapters/clock.js';
 import { isOpenCard } from '../../domain/coach/proposalGate.js';
 import { weekdayKey } from '../../domain/coach/progressAdjust.js';
+import { loadCurriculum } from '../../domain/curricula.js';
+import { nextEffectiveLesson } from '../../domain/lessonPace.js';
 import type { Db } from '../../lib/firestore.js';
 import { kstDate } from '../../lib/kstDate.js';
 import { PlanChangeSchema, PlanSchema, ProgressSchema } from '../../lib/schema/index.js';
 import { progressDocPath } from '../review/progressDefaults.js';
 import { planDocPath } from './defaults.js';
-import { CURRICULUM_LABEL_KO, liveProgressOf } from './live.js';
+import { CURRICULUM_LABEL_KO } from './live.js';
 import { listMemories } from './memory.js';
 import { planChangesCollectionPath } from './paths.js';
 import { toCoachMemoryView, toGateChange, toPlanChangeView } from './views.js';
@@ -55,8 +57,23 @@ export async function readCoachState(db: Pick<Db, 'get' | 'list'>, clock: Clock,
     .map((d) => PlanChangeSchema.parse(d.data) as PlanChange)
     .filter((c) => c.curriculum_id === curriculumId && isOpenCard(toGateChange(c), now.getTime()))
     .sort((a, b) => a.proposed_at.toMillis() - b.proposed_at.toMillis());
-  const live = liveProgressOf(plan, progress);
-  const banner: CoachState['banner'] = live.completed
+  const eff = nextEffectiveLesson(plan, progress, loadCurriculum(curriculumId));
+  const curIdx = Math.min(eff.raw, eff.lessons.length);
+  const customTopics: CustomTopicView[] = eff.lessons
+    .filter((lesson) => lesson.source === 'custom' && lesson.topic_id !== null)
+    .map((lesson) => {
+      const topic = plan.custom_topics.find((t) => t.topic_id === lesson.topic_id);
+      return {
+        change_id: topic?.change_id ?? '',
+        title_en: lesson.title_en,
+        goal_en: lesson.goal_en,
+        key_phrases_en: [...lesson.key_phrases_en],
+        lesson_number: lesson.index + 1,
+        revertable: curIdx <= lesson.index,
+      };
+    })
+    .filter((t) => t.change_id !== '');
+  const banner: CoachState['banner'] = eff.completed
     ? { kind: 'list_completed', text_ko: `${CURRICULUM_LABEL_KO[curriculumId]} 목록을 모두 마쳤어요. 설정에서 다른 목록으로 바꿀 수 있어요.` }
     : open.length > 0
       ? { kind: 'pending_card', text_ko: `승인을 기다리는 제안이 ${open.length}개 있어요.` }
@@ -64,6 +81,7 @@ export async function readCoachState(db: Pick<Db, 'get' | 'list'>, clock: Clock,
   return {
     open_cards: open.map(toPlanChangeView),
     memories: memories.map(toCoachMemoryView),
+    custom_topics: customTopics,
     banner,
     greeting: coachGreeting(progress, now),
   };

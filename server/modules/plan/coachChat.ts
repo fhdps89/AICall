@@ -3,20 +3,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Timestamp } from 'firebase-admin/firestore';
 import type { CoachCard, CoachChatResponse } from '../../../shared/types/api.js';
-import type { Account, CoachMemory, CoachMessage, Mistake, Plan, PlanChange, Progress } from '../../../shared/types/entities.js';
+import type { Account, CoachMemory, CoachMessage, CustomTopic, Mistake, Plan, PlanChange, Progress } from '../../../shared/types/entities.js';
 import type { Clock } from '../../adapters/clock.js';
 import { COACH_TOOLS, type CoachToolName, type CoachToolResult, type Llm } from '../../adapters/llm.js';
+import { shiftForInsert, topicEffectiveIndex } from '../../domain/coach/effectiveLessons.js';
 import { buildMistakeStats, estimateLevel } from '../../domain/coach/levelEstimate.js';
 import {
+  APPROVE_HINT,
   buildProgressProposal,
+  CALENDAR_INVARIANT,
   classifyQuickReply,
   formatAppliedReply,
   type ProgressArgs,
 } from '../../domain/coach/progressAdjust.js';
 import { EXPIRED_REPLY, selectQuickReplyTarget } from '../../domain/coach/proposalGate.js';
+import { validateTopicDraft } from '../../domain/coach/topicDraft.js';
+import { loadCurriculum } from '../../domain/curricula.js';
+import { nextEffectiveLesson } from '../../domain/lessonPace.js';
 import { txCreateValidated, type Db } from '../../lib/firestore.js';
 import { kstDate } from '../../lib/kstDate.js';
-import { CoachMessageSchema, MistakeSchema, PlanChangeSchema, PlanSchema, ProgressSchema } from '../../lib/schema/index.js';
+import { CoachMessageSchema, MAX_CUSTOM_TOPICS, MistakeSchema, PlanChangeSchema, PlanSchema, ProgressSchema } from '../../lib/schema/index.js';
 import { isUlid, newUlid } from '../../lib/ulid.js';
 import type { LogOptions } from '../../logger.js';
 import { admitCoachMessage } from '../caps/coach.js';
@@ -40,8 +46,9 @@ export const MAX_COACH_TEXT_CHARS = 1000;
 export const COACH_HISTORY_LIMIT = 10;
 /** 읽기 도구 결과를 돌려준 뒤 다시 부르는 최대 횟수(무한 반복 방지). */
 export const COACH_MAX_TOOL_ROUNDS = 2;
+/** 활성 목록당 추가 토픽 최대 개수(schema MAX_CUSTOM_TOPICS 재사용). */
+export const CUSTOM_TOPICS_MAX = MAX_CUSTOM_TOPICS;
 
-export const ADD_TOPIC_REPLY = '목록에 없는 주제 추가는 아직 준비 중이에요. 지금은 「미국 여행」·「OPIC」 목록 안에서 진도를 조정할 수 있어요.';
 export const SWITCH_LIST_REPLY = '수업 목록 바꾸기는 설정 화면에서 할 수 있어요.';
 const FALLBACK_REPLY = '무엇을 도와드릴까요? 진도 앞당기기, 특정 과로 이동, 한 번에 몇 과씩 할지 바꾸기를 제안해 드릴 수 있어요.';
 
@@ -84,8 +91,9 @@ export function buildCoachSystemPrompt(plan: Plan, progress: Progress, memories:
   const live = liveProgressOf(plan, progress);
   const state = [
     `목록: ${CURRICULUM_LABEL_KO[plan.curriculum_id]}`,
-    live.completed ? `진도: ${live.lesson_count}과 모두 완료` : `다음 수업: ${live.index + 1}과 / 전체 ${live.lesson_count}과`,
+    live.completed ? `진도: ${live.lesson_count}과 모두 완료` : `다음 수업: ${live.index + 1}과 (${live.lesson_title_en}) / 전체 ${live.lesson_count}과`,
     `한 통화에 ${plan.lessons_per_call}과씩`,
+    `추가한 토픽: ${plan.custom_topics.length}/${CUSTOM_TOPICS_MAX}개`,
     `완료한 정상 통화: ${progress.completed_calls}회`,
     `오늘(KST): ${todayKst}`,
   ];
@@ -162,7 +170,17 @@ export async function handleCoachChat(deps: CoachChatDeps, account: Account, inp
     if (pick.kind === 'one') {
       try {
         const res = await approvePlanChange(deps, uid, pick.change.change_id, { viaQuickReply: true, sessionId });
-        out = { reply: formatAppliedReply(label, res.plan, res.change.intent), costUsd: 0 };
+        if (res.change.intent === 'add_topic') {
+          const live = liveProgressOf(res.plan, res.progress);
+          const added = res.plan.custom_topics.find((t) => t.change_id === res.change.change_id);
+          const title = added?.title_en ?? '';
+          out = {
+            reply: `적용했어요. '${title}' 토픽을 다음 수업(${live.index + 1}과)으로 넣었어요. ${CALENDAR_INVARIANT}.`,
+            costUsd: 0,
+          };
+        } else {
+          out = { reply: formatAppliedReply(label, res.plan, res.change.intent), costUsd: 0 };
+        }
       } catch (error) {
         if (!(error instanceof CoachError)) throw error;
         out = { reply: error.messageKo, costUsd: 0 };
@@ -224,6 +242,28 @@ export async function handleCoachChat(deps: CoachChatDeps, account: Account, inp
 
 async function undoReply(db: Db, uid: string, plan: Plan, progress: Progress): Promise<{ reply: string; card?: CoachCard }> {
   const approved = await listApprovedChanges(db, uid, plan.curriculum_id);
+  const activeApproved = approved.filter((c) => c.status === 'approved' && c.reverted_at === null);
+  let latest: PlanChange | null = null;
+  for (const c of activeApproved) {
+    if (latest === null || (c.decided_at?.toMillis() ?? 0) > (latest.decided_at?.toMillis() ?? 0)) {
+      latest = c;
+    }
+  }
+  if (latest !== null && latest.intent === 'add_topic') {
+    const topic = plan.custom_topics.find((t) => t.change_id === latest.change_id);
+    if (!topic) {
+      return { reply: '방금 추가한 토픽을 찾을 수 없어요.' };
+    }
+    const base = loadCurriculum(plan.curriculum_id);
+    const eff = nextEffectiveLesson(plan, progress, base);
+    const topicEffIdx = topicEffectiveIndex(base, plan.custom_topics, topic.topic_id);
+    const curIdx = Math.min(eff.raw, eff.lessons.length);
+    if (topicEffIdx === null || curIdx > topicEffIdx) {
+      return { reply: `'${topic.title_en}' 토픽은 이미 지나서 되돌릴 수 없어요. 학습 기록으로 남아요.` };
+    }
+    const textKo = `'${topic.title_en}' 토픽 추가를 되돌릴까요? (${CURRICULUM_LABEL_KO[plan.curriculum_id]} ${topicEffIdx + 1}과에서 빼기) ${CALENDAR_INVARIANT}`;
+    return { reply: textKo, card: { kind: 'undo', change_id: latest.change_id, text_ko: textKo } };
+  }
   const pick = previewUndo(approved, plan, progress);
   if (!pick.ok) return { reply: pick.reply };
   return { reply: pick.text_ko, card: { kind: 'undo', change_id: pick.change_id, text_ko: pick.text_ko } };
@@ -276,6 +316,7 @@ async function llmTurn(
           result: {
             list: CURRICULUM_LABEL_KO[ctx.plan.curriculum_id],
             next_lesson_number: live.completed ? null : live.index + 1,
+            next_lesson_title_en: live.completed ? null : live.lesson_title_en,
             total_lessons: live.lesson_count,
             lessons_per_call: ctx.plan.lessons_per_call,
             completed_calls: ctx.progress.completed_calls,
@@ -294,7 +335,7 @@ async function llmTurn(
   if (proposal === undefined) return { reply: modelText, costUsd };
 
   const args = argsObject(proposal.args);
-  if (args.intent === 'add_topic') return { reply: ADD_TOPIC_REPLY, costUsd };
+  if (args.intent === 'add_topic') return buildAddTopicReply(deps, ctx, args, costUsd);
   if (args.intent === 'switch_curriculum') return { reply: SWITCH_LIST_REPLY, costUsd };
   const built = buildProgressProposal(args as ProgressArgs, progressContextOf(ctx.plan, ctx.progress, ctx.today, ctx.text));
   if (built.type === 'proposal') {
@@ -320,4 +361,61 @@ async function llmTurn(
   }
   if (built.type === 'undo_request') return { ...(await undoReply(deps.db, ctx.uid, ctx.plan, ctx.progress)), costUsd };
   return { reply: built.reply, costUsd };
+}
+
+function buildAddTopicReply(
+  deps: Pick<CoachChatDeps, 'clock'>,
+  ctx: { uid: string; plan: Plan; progress: Progress; sessionId: string },
+  args: Record<string, unknown>,
+  costUsd: number,
+): PendingWrite {
+  if (ctx.plan.custom_topics.length >= CUSTOM_TOPICS_MAX) {
+    return {
+      reply: `이 목록에는 직접 추가한 토픽이 이미 ${CUSTOM_TOPICS_MAX}개 있어요. 하나를 되돌린 뒤 추가할 수 있어요.`,
+      costUsd,
+    };
+  }
+  const validated = validateTopicDraft(args);
+  if (!validated.ok) {
+    return {
+      reply: '토픽 초안이 완성되지 않았어요. 영어 제목, 영어 목표, 영어 핵심 표현 1~5개가 모두 필요해요. 연습하고 싶은 주제를 다시 알려 주세요.',
+      costUsd,
+    };
+  }
+  const eff = nextEffectiveLesson(ctx.plan, ctx.progress, loadCurriculum(ctx.plan.curriculum_id));
+  const curIdx = Math.min(eff.raw, eff.lessons.length);
+  const ts = Timestamp.fromDate(deps.clock.now());
+  const changeId = newUlid(deps.clock);
+  const topicId = newUlid(deps.clock);
+  const newTopic: CustomTopic = {
+    topic_id: topicId,
+    title_en: validated.draft.title_en,
+    goal_en: validated.draft.goal_en,
+    key_phrases_en: validated.draft.key_phrases_en,
+    insert_after_index: curIdx - 1,
+    change_id: changeId,
+    added_at: ts,
+  };
+  const previewTopics = [...shiftForInsert(ctx.plan.custom_topics, curIdx), newTopic];
+  const change: PlanChange = {
+    change_id: changeId,
+    uid: ctx.uid,
+    curriculum_id: ctx.plan.curriculum_id,
+    intent: 'add_topic',
+    status: 'proposed',
+    before: { custom_topics: ctx.plan.custom_topics },
+    after: { custom_topics: previewTopics },
+    summary_ko: `'${validated.draft.title_en}' 토픽을 바로 다음 과로 넣어요.`,
+    coach_session_id: ctx.sessionId,
+    proposed_at: ts,
+    decided_at: null,
+    reverted_at: null,
+  };
+  const view = toPlanChangeView(change);
+  return {
+    reply: `'${validated.draft.title_en}' 토픽을 바로 다음 과로 넣는 안을 준비했어요. ${CALENDAR_INVARIANT}. ${APPROVE_HINT}`,
+    card: { kind: 'proposal', change: view, ...(view.topic !== undefined ? { topic: view.topic } : {}) },
+    change,
+    costUsd,
+  };
 }

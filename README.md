@@ -248,3 +248,15 @@ npm run typecheck && npm test
 ```bash
 npm run typecheck && npm test
 ```
+
+## S5b-2 코치 토픽 추가(`add_topic`)
+
+코치가 목록에 없는 새 영어 주제를 카드로 제안하고, 사용자가 승인하면 활성 목록의 바로 다음 과로 끼워 넣는 단계입니다. 구조는 `docs/ARCHITECTURE.md` §21, 결정은 `docs/adr/ADR-009-코치-토픽-추가-사용자별-과.md`입니다.
+
+- "레스토랑 예약 토픽 추가해줘"처럼 요청하면 `propose_plan_change(intent='add_topic')`가 영어 제목·목표·핵심 표현(1~5개) 미리보기 카드를 만듭니다. 승인 전에는 계획이 바뀌지 않습니다.
+- 활성 목록(`Plan`)마다 최대 3개까지 추가할 수 있습니다(`us_travel`과 `opic`은 따로 셉니다).
+- 승인된 토픽은 정적 커리큘럼을 고치지 않고 유효 목록 계산(`effectiveLessons`·`nextEffectiveLesson`)으로 홈·코치·통화 지시서에 바로 반영됩니다. 아직 지나지 않은 토픽만 되돌릴 수 있습니다.
+
+```bash
+npm run typecheck && npm test && npm run lint && npm run build && npm run build:client && npm run smoke
+```

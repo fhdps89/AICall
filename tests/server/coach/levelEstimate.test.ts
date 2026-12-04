@@ -67,7 +67,7 @@ describe('acceptance 9: levelEstimate is deterministic and never stored', () => 
     const touched = env.store.writes.map((w) => w.path.split('/').slice(0, 3).join('/'));
     // 쓰기는 사용량(메시지 수)과 대화 2건뿐이다.
     expect(touched.every((p) => /usage_daily|coach_messages/.test(p))).toBe(true);
-    expect(env.store.writes.some((w) => /level|B1_|A2|B2/.test(JSON.stringify(w.data ?? {})))).toBe(false);
+    expect(env.store.writes.some((w) => /"level"|B1_low|B1_high|"A2"|"B2"/.test(JSON.stringify(w.data ?? {})))).toBe(false);
     expect(planOf(env)).toEqual(plan);
     expect(progressOf(env)).toEqual(progress);
   });

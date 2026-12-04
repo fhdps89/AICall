@@ -18,6 +18,7 @@ export class GeminiLlmError extends Error {
 }
 
 const PROGRESS_INTENT_ENUM = ['postpone', 'pull_forward', 'set_lesson', 'set_pace', 'undo'];
+const PLAN_INTENT_ENUM = [...PROGRESS_INTENT_ENUM, 'add_topic'];
 const PROPOSAL_PARAMETERS = {
   type: 'object',
   properties: {
@@ -27,15 +28,35 @@ const PROPOSAL_PARAMETERS = {
   },
   required: ['intent'],
 };
+const PLAN_CHANGE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    intent: {
+      type: 'string',
+      enum: PLAN_INTENT_ENUM,
+      description: 'postpone | pull_forward(1-7 lessons once) | set_lesson | set_pace(1-3 per call) | undo | add_topic',
+    },
+    days: { type: 'integer', description: 'pull_forward: lessons to skip ahead once (1-7). set_pace: lessons per call (1-3).' },
+    lesson_number: { type: 'integer', description: 'set_lesson: 1-based lesson number shown to the user.' },
+    title_en: { type: 'string', description: 'add_topic: short English title for the custom topic (no Hangul).' },
+    goal_en: { type: 'string', description: 'add_topic: concise English lesson goal (no Hangul).' },
+    key_phrases_en: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'add_topic: 1 to 5 English key phrases for the learner to practice (no Hangul).',
+    },
+  },
+  required: ['intent'],
+};
 
 /**
  * 코치 도구 선언(제안·읽기 전용 4개). 쓰기 도구는 선언하지 않는다. 인자는 구조화 값만이고 적용 값·문구는 서버가 계산한다.
- * S5b-1에서는 두 제안 도구 모두 진도 의도 5가지만 받는다(`add_topic`은 S5b-2).
+ * `propose_plan_change`는 `add_topic`과 진도 의도를, `propose_progress_adjust`는 진도 의도 5가지를 받는다.
  */
 export const COACH_TOOL_DECLARATIONS: Readonly<Record<CoachToolName, { description: string; parametersJsonSchema: unknown }>> = {
   propose_plan_change: {
-    description: 'Propose a change to the learner plan. Only creates a card; the user must approve it. Never applies anything.',
-    parametersJsonSchema: PROPOSAL_PARAMETERS,
+    description: 'Propose a change to the learner plan (including add_topic). Only creates a card; the user must approve it. Never applies anything.',
+    parametersJsonSchema: PLAN_CHANGE_PARAMETERS,
   },
   propose_progress_adjust: {
     description: 'Propose a progress adjustment (postpone, pull forward, set lesson, set pace, undo). Only creates a card.',

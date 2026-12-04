@@ -64,6 +64,23 @@ export interface MetricsResponse {
   rows: Array<{ metric: string; value: number | null; numerator: number; denominator: number }>;
 }
 
+/** 응답에 싣는 토픽 미리보기(내부 uid·topic_id·change_id 없음). */
+export interface TopicPreview {
+  title_en: string;
+  goal_en: string;
+  key_phrases_en: string[];
+}
+
+/** 응답에 싣는 승인된 사용자 토픽 요약(CoachState용). */
+export interface CustomTopicView {
+  change_id: string;
+  title_en: string;
+  goal_en: string;
+  key_phrases_en: string[];
+  lesson_number: number;
+  revertable: boolean;
+}
+
 /** 응답에 싣는 PlanChange(E-06). 시각은 ISO 8601, 내부 식별자(uid)는 싣지 않는다. */
 export interface PlanChangeView {
   change_id: string;
@@ -72,6 +89,7 @@ export interface PlanChangeView {
   status: PlanChange['status'];
   before: Partial<Pick<PlanChange['before'], 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call'>>;
   after: Partial<Pick<PlanChange['after'], 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call'>>;
+  topic?: TopicPreview | null;
   summary_ko: string;
   coach_session_id: string;
   proposed_at: string;
@@ -102,13 +120,14 @@ export interface CoachPlanView {
 export interface CoachState {
   open_cards: PlanChangeView[];
   memories: CoachMemoryView[];
+  custom_topics?: CustomTopicView[];
   banner: { kind: 'none' | 'list_completed' | 'pending_card'; text_ko: string };
   greeting: { kind: 'none' | 'absent_2d' | 'sunday_review'; text_ko: string };
 }
 
 /** API-31 응답의 카드. 제안 카드는 승인·거절 버튼, 안내 카드는 데이터 변경 없음, 되돌리기 카드는 API-34 버튼. */
 export type CoachCard =
-  | { kind: 'proposal'; change: PlanChangeView }
+  | { kind: 'proposal'; change: PlanChangeView; topic?: TopicPreview | null }
   | { kind: 'info'; title_ko: string; lines_ko: string[] }
   | { kind: 'undo'; change_id: string; text_ko: string };
 
