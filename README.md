@@ -233,3 +233,18 @@ npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 ```bash
 npm run typecheck && npm test
 ```
+
+## S5b-1 LLM 강의 코치: 승인 기반 계획 변경
+
+코치가 진도 조정을 제안하고, 사용자가 한 번 눌러 승인할 때만 계획(Plan)이 바뀌는 단계입니다. 구조는 `docs/ARCHITECTURE.md` §20, 결정은 `docs/adr/ADR-008-LLM-강의-코치-승인-기반-계획-분리.md`입니다.
+
+- 화면 `/coach`(홈의 「코치」 링크): "2과 당겨줘", "통화당 2과로 바꿔줘", "5과로 가줘", "오늘은 미뤄줘", "되돌려"처럼 말하면 카드가 뜹니다. [승인] 또는 10분 안에 「응」으로 적용하고, [거절]로 닫습니다.
+- API: `POST /api/coach/chat`, `POST /api/coach/changes/:id/{approve,reject,revert}`, `DELETE /api/coach/memory/:id`, `GET /api/coach/state`.
+- 코치는 하루 40건까지입니다([제안치], 초과 429 `CAP_COACH`). 원가는 `usage_daily.coach_cost_usd`에 쌓입니다.
+- 수업 목록 바꾸기는 설정 화면에서만 합니다. 구글 캘린더 「영어 코치」 일정은 코치가 바꾸지 않습니다.
+- 「…기억해 줘」라고 말한 내용만 코치가 기억하고, 코치 화면에서 지울 수 있습니다.
+- 내부 레벨(A2~B2)은 코치 답의 톤을 맞추는 참고값이라 저장하거나 화면에 보여 주지 않습니다.
+
+```bash
+npm run typecheck && npm test
+```

@@ -57,7 +57,6 @@ export * from './system.js';
 
 // 컴파일 타임 단언: 스키마 출력 타입과 shared/types 타입이 서로 어긋나면 typecheck가 실패한다.
 type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-type Assignable<A, B> = [A] extends [B] ? true : false;
 type Expect<T extends true> = T;
 type Out<S extends z.ZodTypeAny> = z.output<S>;
 
@@ -67,8 +66,7 @@ export type SchemaTypeChecks = [
   Expect<Equal<Out<typeof PushSubscriptionSchema>, PushSubscription>>,
   Expect<Equal<Out<typeof ProgressSchema>, Progress>>,
   Expect<Equal<Out<typeof CustomTopicSchema>, CustomTopic>>,
-  // weekly_pattern이 shared에서 unknown이라 양방향 동일성은 성립하지 않는다. 출력 → 공용 타입 방향만 단언한다.
-  Expect<Assignable<Out<typeof PlanSchema>, Plan>>,
+  Expect<Equal<Out<typeof PlanSchema>, Plan>>,
   Expect<Equal<Out<typeof PlanChangeSchema>, PlanChange>>,
   Expect<Equal<Out<typeof CoachMemorySchema>, CoachMemory>>,
   Expect<Equal<Out<typeof CoachMessageSchema>, CoachMessage>>,

@@ -340,3 +340,22 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **마이크 8초 안내**(`client/src/call/micPermission.ts` `requestMicWithNotice`): `getUserMedia`가 8초(`MIC_PERMISSION_NOTICE_MS`, §6.3) 안에 허용·거부되지 않으면 정각 8초에 안내를 띄운다(7.9초까지 없음). 끝나면 안내를 내리고 타이머를 지운다. 브라우저 타이머다(서버 타이머 금지 규칙과 무관). 통화 화면은 버튼을 누른 순간 권한 요청을 시작해 서버 연결 대기와 겹친다(`audioCapture.ts`가 받아 둔 스트림을 쓴다). `AbortSignal`로 끊으면(통화 요청 실패·소켓 닫힘·화면 떠남) 타이머를 지우고 안내·해제 콜백을 더 부르지 않는다. 권한을 기다리는 사이 통화가 끝났거나 새 통화가 시작됐으면 `CallScreen.startMic`는 늦게 받은 트랙을 닫고 캡처를 열지 않는다(캡처가 열린 뒤 끝난 걸 알면 그 캡처를 닫는다).
 - **`t_first_audio_ms`**(E-09, `callService.ts` `CallRuntime`): 통화 발급(API-10 `started_at`, 버튼을 누른 직후 서버가 받은 시각)부터 첫 AI 음성을 클라이언트로 보낸 서버 시각까지(ms). 종료 트랜잭션(쓰기 수 그대로)이 모든 통화에 이 필드를 쓰고, 첫 음성 전에 끝난 통화는 `null`. 계측 훅으로 첫 음성 때 `call_first_audio` 로그(값 포함)를 남긴다. 버튼 클릭부터의 체감 3초 대조는 EL·찬식님 실측이다(이 단계에서 측정하지 않음).
 - **시험**: `tests/server/call/prepareCache.test.ts`(수용 1, 키·만료 경계·목록 전환·대상 해시만 바뀜·쓰기 0·403/429), `tests/server/call/wsProxy.test.ts`(수용 2, 실제 소켓과 종료 사유 6종·첫 음성 전 null), `tests/client/call/micPermission.test.ts`(수용 3·4).
+
+## 20. LLM 강의 코치: Plan/Progress 분리와 승인 기반 계획 변경 (S5b-1, ADR-008)
+
+- **Plan / Progress 분리**: `Plan`(PlanModule, `accounts/{uid}/plan/{curriculum}`)은 기준점 `anchor_lesson_index`·`anchor_completed_calls`와 속도 `lessons_per_call`, 표시용 `weekly_pattern`(7요일 불리언 또는 `null`)·`lesson_time`을 둔다. `Progress`(ReviewModule)는 `completed_calls`·`last_normal_call_at`을 둔다. 다음 과는 `lessonPace.nextLessonIndex`로 계산만 한다. 코치 경로의 Progress 쓰기는 0이다.
+- **코치 경로**:
+  1. `POST /api/coach/chat`(API-31, `server/api/coach.ts` → `modules/plan/coachChat.ts`): 본문 `{coach_session_id?, text(1..1000)}`. 먼저 `admitCoachMessage`(40건 [제안치], 429 `CAP_COACH`)로 센다.
+  2. 같은 대화에 대기 카드가 있고 짧은 답(「응」·「아니」·「되돌려」)이면 LLM 없이 처리한다(빠른 승인은 10분·같은 대화만).
+  3. 그 밖에는 `Llm.chatWithTools`(역할 `coach`, 시스템 = `prompts/coach_chat.md` + 현재 상태 + 기억, 같은 대화 최근 10개 메시지, 도구 4개). 읽기 도구(`get_progress`, `get_mistake_stats` = 통계 + 레벨)는 서버가 실행해 다시 넘긴다(최대 2회).
+  4. 제안 도구 → `domain/coach/progressAdjust.buildProgressProposal`이 한국어 단서로 의도를 고치고(`reconcileProgressIntent`) `before`(제안 순간 위치를 기준점으로 쓴 값)·`after`·안내 문구를 계산한다. 결과: 제안 카드(`PlanChange proposed`), 안내 카드(`postpone`, 쓰기 없음), 되돌리기 카드, 또는 문구만(마지막 과 `pull_forward`, 없는 과 번호 등).
+  5. 마지막 트랜잭션: 사용자·코치 메시지 2건, 제안(있으면), 기억(「기억해 줘」면), `coach_cost_usd`.
+- **승인 API-32**(`modules/plan/approve.ts`): 트랜잭션에서 제안·Plan·Progress를 읽고 `proposalGate.canApplyPendingProposal`(대기·10분·빠른 답이면 같은 대화) → `planChangeApply.planApplyOutcome`(`sanitizePlanPatch`, `isStaleProgressChange`) → Plan 기준점·속도 + PlanChange `approved{before, after, decided_at}`. 쓰기 2건. 404 / 409 `INVALID_TRANSITION`·`EXPIRED`·`STALE`. 응답 `{plan: {curriculum_id, next_lesson_index, lessons_per_call, curriculum_done}}`.
+- **거절 API-33**(`reject.ts`): PlanChange `rejected{decided_at}`만 쓴다(1건). 대기가 아니면 409.
+- **되돌리기 API-34**(`revert.ts`): 승인 목록에서 `pickUndoTarget`이 고른 가장 최근 변경만, 그 변경의 항목만 복원한다. PlanChange `reverted{reverted_at}`. 위치 변경 뒤 통화가 있었으면 409 `STALE`.
+- **기억 삭제 API-35**(`memory.ts`): `DELETE /api/coach/memory/:id` → 204(쓰기 1), 없거나 남의 것 404. CSRF·Origin 검사는 POST와 같다.
+- **상태 API-36**(`state.ts`): `GET /api/coach/state` → `{open_cards(대기 + 10분 안), memories, banner(list_completed > pending_card > none), greeting(absent_2d > sunday_review > none)}`. 쓰기 0.
+- **레벨**(`domain/coach/levelEstimate.ts`): 최근 30일·사용자가 지운 실수 제외. 5건 미만이면 `B1_low`(표본 부족). 막힘+한국어 비율 ≥0.5면 `A2`, ≥0.25면 `B1_low`. 졸업률 ≥0.5이고 「너무 단순」 ≥0.5면 `B2`. 나머지는 `B1_high`. 기준값은 모두 [제안치]다. `get_mistake_stats` 결과에만 싣고 저장·표시하지 않는다.
+- **이식 출처**: `server/domain/coach/*`는 AICall last-V1 `b167296`의 `src/data/{progressAdjust(1,356줄), coachProposalGate, planChangeApply, lessonPace, planValidation}.ts`(전달 사본과 md5 일치)에서 단일 목록·기준점 모델로 옮겼다. 다수 트랙, QA 미리보기·시스템 제안 분기, 클라이언트 직접 쓰기, 캘린더 연동은 지웠다.
+- **화면**: `client/src/pages/Coach.tsx`(`/coach`, 홈 링크). 채팅, 제안 카드 [승인]·[거절], 10분 안내, 되돌리기 카드, 기억 목록·삭제, 결석·일요일 인사, 목록 완료 배너(설정 링크). 목록 전환은 설정 화면에만 있다.
+- **시험**: `tests/server/coach/{approve, gate, memory, chat, levelEstimate}.test.ts`, `tests/server/plan/{coachReject, coachState}.test.ts`, `tests/server/domain/coachProgressAdjust.test.ts`, `tests/server/adapters/geminiLive.test.ts`(chatWithTools 어댑터).

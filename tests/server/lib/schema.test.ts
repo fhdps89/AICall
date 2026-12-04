@@ -109,8 +109,11 @@ const CASES: Case[] = [
       ['curriculum_id', 'ielts'], ['lessons_per_call', 4], ['lessons_per_call', 0], ['minutes_per_day', 4], ['minutes_per_day', 11],
       ['minutes_per_day', 7.5], ['lesson_time', '25:00'], ['custom_topics', [customTopic, customTopic, customTopic, customTopic]],
       ['anchor_lesson_index', -1],
+      // S5b-1: weekly_pattern은 요일 7개 → boolean(현행 트랙 id 배열 형식과 빠진 요일은 거부).
+      ['weekly_pattern', { mon: ['travel'] }],
+      ['weekly_pattern', { mon: true, tue: true, wed: true, thu: true, fri: true, sat: true }],
+      ['weekly_pattern', { mon: true, tue: true, wed: true, thu: true, fri: true, sat: true, sun: false, holiday: true }],
     ],
-    anyValue: ['weekly_pattern'],
   },
   {
     name: 'E-06 PlanChange',

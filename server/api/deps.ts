@@ -60,12 +60,21 @@ export interface AppDeps {
    * `deliveries/run`이 503 `MAINTENANCE`다(API-29·30 구독 저장·해지는 어댑터와 무관하게 동작한다). 새 서버 기동은 VAPID 3개가 없으면 이미 거부한다.
    */
   push?: PushDeps;
+  /**
+   * LLM 강의 코치(S5b-1, `Llm.chatWithTools`). 운영은 Gemini 텍스트 모델, 시험은 모의. 없으면 `POST /api/coach/chat`이 503 `MAINTENANCE`다
+   * (승인·거절·되돌리기·기억 삭제·상태 조회는 LLM과 무관하게 동작한다).
+   */
+  coach?: CoachDeps;
   /** `deliveries/run` 시간 예산(ms). 없으면 240초. 시험이 짧게 줄일 때만 준다. */
   deliveriesRunBudgetMs?: number;
   /** 종료 처리 시험용 조절값: 인코더 선택, 마감 대기, 동기 처리 예산(ms). */
   endTuning?: { encode?: EncodeOptions; graceWait?: (ms: number) => Promise<void>; syncBudgetMs?: number };
   /** 오류 로그를 가로채는 테스트용 출력. */
   sink?: LogOptions['sink'];
+}
+
+export interface CoachDeps {
+  llm: Pick<Llm, 'chatWithTools'>;
 }
 
 export interface CallEngineDeps {

@@ -1,11 +1,16 @@
-import type { Plan } from '../../shared/types/entities.js';
+import type { DayKey, Plan, WeeklyPattern } from '../../shared/types/entities.js';
 // 주의: 이 plan 스키마 모듈은 firebase-admin을 불러온다(Timestamp 때문에).
-import { LessonTimeSchema, LessonsPerCallSchema, MinutesPerDaySchema } from '../lib/schema/plan.js';
+import { DAY_KEYS, LessonTimeSchema, LessonsPerCallSchema, MinutesPerDaySchema, WeeklyPatternSchema } from '../lib/schema/plan.js';
+
+export { DAY_KEYS };
 
 export const MIN_LESSONS_PER_CALL = 1;
 export const MAX_LESSONS_PER_CALL = 3;
 
-/** 코치 제안이 바꿀 수 있는 Plan 필드. weekly_pattern은 S5b-1이 형식을 정하므로 건드리지 않는다. */
+/**
+ * 코치 제안이 바꿀 수 있는 Plan 필드. weekly_pattern 형식은 S5b-1에서 확정했지만(`WeeklyPatternSchema`),
+ * 이 단계의 코치 의도 5가지는 요일 패턴을 바꾸지 않으므로 패치에 넣지 않는다.
+ */
 export type PlanPatch = Partial<
   Pick<Plan, 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call' | 'minutes_per_day' | 'lesson_time'>
 >;
@@ -77,4 +82,17 @@ export function sanitizePlanPatch(after: unknown, options: { lessonCount: number
 /** 쓸 만한 값이 하나도 남지 않았으면 true(변경이 아무 일도 하지 않는다). */
 export function isEmptyPlanPatch(patch: PlanPatch): boolean {
   return Object.keys(patch).length === 0;
+}
+
+/** `weekly_pattern`: null(미설정) 또는 일곱 요일 키가 모두 있는 요일 → boolean. */
+export function validateWeeklyPattern(value: unknown): value is WeeklyPattern | null {
+  return value === null || WeeklyPatternSchema.safeParse(value).success;
+}
+
+/**
+ * 그 요일에 수업이 있는지. 패턴이 null(미설정)이면 매일 수업으로 본다.
+ * 현행 `nextLessonDate`가 쓰던 「요일에 그 트랙이 배정됐는가」를 단일 목록으로 줄인 판정이다.
+ */
+export function isLessonDay(pattern: WeeklyPattern | null, day: DayKey): boolean {
+  return pattern === null ? true : pattern[day] === true;
 }

@@ -1,5 +1,5 @@
 import type { GoogleGenAI } from '@google/genai';
-import type { Llm } from '../llm.js';
+import type { CoachToolName, Llm } from '../llm.js';
 import { COUNT_TOKENS_MODEL_ID, PRICING_RATES, modelIdForRole } from '../models.js';
 
 /** 시험에서 가짜로 갈아 끼울 수 있게 SDK의 쓰는 부분만 좁힌 모양. */
@@ -8,7 +8,7 @@ export type GeminiModelsClient = Pick<GoogleGenAI, 'models'>;
 export class GeminiLlmError extends Error {
   constructor(
     message: string,
-    readonly code: 'LLM_COUNT_TOKENS_FAILED' | 'LLM_GENERATE_FAILED' | 'LLM_INVALID_JSON' = 'LLM_COUNT_TOKENS_FAILED',
+    readonly code: 'LLM_COUNT_TOKENS_FAILED' | 'LLM_GENERATE_FAILED' | 'LLM_INVALID_JSON' | 'LLM_CHAT_FAILED' = 'LLM_COUNT_TOKENS_FAILED',
     options?: { cause?: unknown },
   ) {
     // 원래 오류는 `cause`로만 보존한다(메시지에는 오류 이름만, 프롬프트·응답 본문 없음). 강의 단계가 429·타임아웃을 가려낸다.
@@ -17,7 +17,41 @@ export class GeminiLlmError extends Error {
   }
 }
 
-/** countTokens(S2-1)와 generateJson(S3-2, 복기). chatWithTools는 코치 단계에서 채운다. */
+const PROGRESS_INTENT_ENUM = ['postpone', 'pull_forward', 'set_lesson', 'set_pace', 'undo'];
+const PROPOSAL_PARAMETERS = {
+  type: 'object',
+  properties: {
+    intent: { type: 'string', enum: PROGRESS_INTENT_ENUM, description: 'postpone | pull_forward(1-7 lessons once) | set_lesson | set_pace(1-3 per call) | undo' },
+    days: { type: 'integer', description: 'pull_forward: lessons to skip ahead once (1-7). set_pace: lessons per call (1-3).' },
+    lesson_number: { type: 'integer', description: 'set_lesson: 1-based lesson number shown to the user.' },
+  },
+  required: ['intent'],
+};
+
+/**
+ * 코치 도구 선언(제안·읽기 전용 4개). 쓰기 도구는 선언하지 않는다. 인자는 구조화 값만이고 적용 값·문구는 서버가 계산한다.
+ * S5b-1에서는 두 제안 도구 모두 진도 의도 5가지만 받는다(`add_topic`은 S5b-2).
+ */
+export const COACH_TOOL_DECLARATIONS: Readonly<Record<CoachToolName, { description: string; parametersJsonSchema: unknown }>> = {
+  propose_plan_change: {
+    description: 'Propose a change to the learner plan. Only creates a card; the user must approve it. Never applies anything.',
+    parametersJsonSchema: PROPOSAL_PARAMETERS,
+  },
+  propose_progress_adjust: {
+    description: 'Propose a progress adjustment (postpone, pull forward, set lesson, set pace, undo). Only creates a card.',
+    parametersJsonSchema: PROPOSAL_PARAMETERS,
+  },
+  get_progress: {
+    description: 'Read the active list progress: next lesson number, lessons per call, completed calls.',
+    parametersJsonSchema: { type: 'object', properties: {} },
+  },
+  get_mistake_stats: {
+    description: 'Read last-30-day mistake counts by type, graduation rate and an internal reference level (not shown to the user).',
+    parametersJsonSchema: { type: 'object', properties: {} },
+  },
+};
+
+/** countTokens(S2-1)·generateJson(S3-2, 복기)·chatWithTools(S5b-1, 코치). */
 export class GeminiLlm implements Llm {
   constructor(private readonly ai: GeminiModelsClient) {}
 
@@ -49,8 +83,43 @@ export class GeminiLlm implements Llm {
     return { data: data as T, cost_usd: cost };
   }
 
-  chatWithTools(_req: Parameters<Llm['chatWithTools']>[0]): ReturnType<Llm['chatWithTools']> {
-    return Promise.reject(new Error('not implemented in S2-1'));
+  /**
+   * 코치 함수 호출 한 번(역할 `coach`). 도구는 요청한 이름만 선언한다. 앞 회차 읽기 도구 결과(`toolResults`)는
+   * 모델의 functionCall과 우리 functionResponse 쌍으로 대화 끝에 붙인다. 프롬프트·응답 본문은 오류 메시지에 싣지 않는다.
+   */
+  async chatWithTools(req: Parameters<Llm['chatWithTools']>[0]): ReturnType<Llm['chatWithTools']> {
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = req.messages.map((m) => ({
+      role: m.role === 'coach' ? 'model' : 'user',
+      parts: [{ text: m.text }],
+    }));
+    if (req.toolResults && req.toolResults.length > 0) {
+      contents.push({ role: 'model', parts: req.toolResults.map((r) => ({ functionCall: { name: r.name, args: r.args ?? {} } })) });
+      contents.push({ role: 'user', parts: req.toolResults.map((r) => ({ functionResponse: { name: r.name, response: { result: r.result } } })) });
+    }
+    let response;
+    try {
+      response = await this.ai.models.generateContent({
+        model: modelIdForRole(req.role),
+        contents,
+        config: {
+          temperature: 0.3,
+          ...(req.system ? { systemInstruction: req.system } : {}),
+          tools: [{ functionDeclarations: req.tools.map((name) => ({ name, ...COACH_TOOL_DECLARATIONS[name] })) }],
+          abortSignal: AbortSignal.timeout(30_000),
+        },
+      });
+    } catch (error) {
+      throw new GeminiLlmError(`chatWithTools request failed: ${error instanceof Error ? error.name : 'unknown'}`, 'LLM_CHAT_FAILED', { cause: error });
+    }
+    const usage = response.usageMetadata;
+    const inTokens = usage?.promptTokenCount ?? 0;
+    const outTokens = (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0);
+    const cost = (inTokens * PRICING_RATES.textInPer1M + outTokens * PRICING_RATES.textOutPer1M) / 1_000_000;
+    const allowed = new Set<string>(req.tools);
+    const toolCalls = (response.functionCalls ?? [])
+      .filter((call) => typeof call.name === 'string' && allowed.has(call.name))
+      .map((call) => ({ name: call.name as CoachToolName, args: call.args ?? {} }));
+    return { text: response.text ?? '', toolCalls, cost_usd: cost };
   }
 
   async countTokens(req: { role: 'live'; text: string }): Promise<number> {

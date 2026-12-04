@@ -43,6 +43,13 @@ export interface Progress {
 }
 
 // E-05 accounts/{uid}/plan/{curriculum_id}
+/** 요일 키(현행 planValidation.ts DAY_KEYS 계승). */
+export type DayKey = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+/**
+ * 요일 패턴(S5b-1 확정). 현행 `weeklyPattern`(요일 → 트랙 id 배열)을 단일 목록 Plan에 맞춰 요일 → 수업 여부로 줄였다.
+ * 일곱 요일 키가 모두 있어야 한다. Plan 값이 null이면 미설정(매일 수업으로 본다).
+ */
+export type WeeklyPattern = Record<DayKey, boolean>;
 export interface CustomTopic {
   topic_id: Ulid;
   title_en: string;
@@ -58,7 +65,7 @@ export interface Plan {
   anchor_lesson_index: number; // 기본 0
   anchor_completed_calls: number; // 기본 0
   lessons_per_call: 1 | 2 | 3; // 기본 1
-  weekly_pattern: unknown | null; // 현행 planValidation.ts 계승(S5b-1에서 형식 확정)
+  weekly_pattern: WeeklyPattern | null; // S5b-1 확정: 요일 → 수업 여부, null = 미설정(매일)
   minutes_per_day: number | null; // 5..10
   lesson_time: string | null; // 표시 전용, 발송 시각에 영향 없음
   custom_topics: CustomTopic[]; // 기본 []. 활성 목록당 최대 3개 (TG 4512 6-2)

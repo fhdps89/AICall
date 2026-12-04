@@ -55,6 +55,7 @@ export function Settings() {
     <main>
       <h1>설정</h1>
       <h2>수업 목록</h2>
+      <p style={{ fontSize: 12 }}>수업 목록은 여기서만 바꿀 수 있어요(코치는 목록을 바꾸지 않아요). 바꿔도 각 목록의 진도는 그대로 남아요.</p>
       {(Object.keys(CURRICULUM_LABELS) as CurriculumId[]).map((id) => (
         <label key={id} style={{ display: 'block' }}>
           <input
