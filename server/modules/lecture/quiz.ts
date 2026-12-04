@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import type { Mistake, QuizItem } from '../../../shared/types/entities.js';
-import type { Llm } from '../../adapters/llm.js';
+import { classifyLlmTransient, type Llm } from '../../adapters/llm.js';
 import { LECTURE_QUIZ_MAX } from '../../config/caps.js';
-import { LectureLlmError, loadLecturePrompt, sanitizeSpoken } from './prompts.js';
+import { LectureLlmError, LectureLlmTransientError, loadLecturePrompt, sanitizeSpoken } from './prompts.js';
 import { LECTURE_LLM_ATTEMPTS, LECTURE_LLM_TIMEOUT_MS } from './script.js';
 
 /**
@@ -53,6 +53,8 @@ export async function generateQuiz(llm: Pick<Llm, 'generateJson'>, mistakes: rea
     try {
       response = await llm.generateJson<unknown>({ role: 'lecture_quiz', prompt, schema: LectureQuizOutputSchema, timeoutMs: LECTURE_LLM_TIMEOUT_MS });
     } catch (error) {
+      const transient = classifyLlmTransient(error);
+      if (transient !== null) throw new LectureLlmTransientError(transient);
       lastFailure = error instanceof Error ? error.name : 'unknown';
       continue;
     }

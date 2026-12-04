@@ -183,5 +183,6 @@ export interface AskedPhrasesResponse {
 
 // API-24 POST /api/lectures/:date/regenerate (S4-1)
 export interface LectureRegenerateResponse {
-  status: 'ready' | 'generating' | 'failed';
+  /** 200 ready, 202 generating. 동기 실행이 failed로 끝나면 이 본문 대신 503 INTERNAL 표준 오류. */
+  status: 'ready' | 'generating';
 }

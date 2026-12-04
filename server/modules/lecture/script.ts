@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import type { Mistake } from '../../../shared/types/entities.js';
-import type { Llm } from '../../adapters/llm.js';
+import { classifyLlmTransient, type Llm } from '../../adapters/llm.js';
 import { LECTURE_SEGMENT_GAP_MS, LECTURE_TARGET_SEC, TTS_CHARS_PER_SEC } from '../../config/caps.js';
-import { LectureLlmError, loadLecturePrompt, sanitizeSpoken } from './prompts.js';
+import { LectureLlmError, LectureLlmTransientError, loadLecturePrompt, sanitizeSpoken } from './prompts.js';
 
 /**
  * 대본 단계(설계서 §8). 순서는 서버가 고정 조립한다:
@@ -149,7 +149,10 @@ export interface ScriptResult {
   cost_usd: number;
 }
 
-/** 대본 생성. 형식·조립 거부면 한 번 더 부른다. 그래도 안 되면 LectureLlmError('SCRIPT_FAILED'). 프롬프트·응답 본문은 오류에 싣지 않는다. */
+/**
+ * 대본 생성. 형식·조립 거부면 한 번 더 부른다. 그래도 안 되면 LectureLlmError('SCRIPT_FAILED').
+ * 429·타임아웃은 다시 부르지 않고 LectureLlmTransientError로 올린다. 프롬프트·응답 본문은 오류에 싣지 않는다.
+ */
 export async function generateScript(
   llm: Pick<Llm, 'generateJson'>,
   mistakes: readonly Mistake[],
@@ -163,6 +166,8 @@ export async function generateScript(
     try {
       response = await llm.generateJson<unknown>({ role: 'lecture_script', prompt, schema: LectureScriptOutputSchema, timeoutMs: LECTURE_LLM_TIMEOUT_MS });
     } catch (error) {
+      const transient = classifyLlmTransient(error);
+      if (transient !== null) throw new LectureLlmTransientError(transient);
       lastFailure = error instanceof Error ? error.name : 'unknown';
       continue;
     }

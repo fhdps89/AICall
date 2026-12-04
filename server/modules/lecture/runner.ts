@@ -30,6 +30,8 @@ import { LectureAudioStore, type StoredLectureAudio } from './audioStore.js';
 import { LeaseLostError, acquireLease, fencedUpdate, heartbeat, releaseLease, txAssertLease, type Lease } from './lease.js';
 import { buildLectureAudio, decideLength, timelineDurationSec, withinLectureRange } from './lengthFit.js';
 import { mistakeDocPath } from './paths.js';
+import { LENGTH_CORRECTED, errorCodeOf, lengthStateOf, withLengthState, type LengthState } from './lengthMark.js';
+import { LectureLlmTransientError } from './prompts.js';
 import { generateQuiz } from './quiz.js';
 import { commitReady, nextVersionNo } from './readyCommit.js';
 import { generateScript } from './script.js';
@@ -142,9 +144,19 @@ class JobRun {
 
   // --- 공통 -----------------------------------------------------------------
 
+  /** `last_error`에 쓸 값: 오류 코드 앞에 길이 보정 표시를 보존한다(`state`를 주면 그 표시로 바꾼다). */
+  private lastErrorFor(code: string | null, state: LengthState = lengthStateOf(this.job.last_error)): string | null {
+    return withLengthState(state, code);
+  }
+
   private async fail(reason: FailureReason, lastError: string = reason): Promise<never> {
     assertTransition('SM-3', 'generating', 'failed', { failure_reason: reason });
-    await releaseLease(this.deps, this.lease, { status: 'failed', last_error: lastError, next_retry_at: null, cost_usd: this.costSoFar() });
+    await releaseLease(this.deps, this.lease, {
+      status: 'failed',
+      last_error: this.lastErrorFor(lastError),
+      next_retry_at: null,
+      cost_usd: this.costSoFar(),
+    });
     await this.deps.audioStore.remove(this.lease.uid, this.lease.date).catch(() => undefined);
     await raiseOpsAlert(this.deps.db, this.deps.clock, 'LECTURE_FAILED', this.kind, `lecture job failed reason=${reason}`).catch(() => undefined);
     log({ stage: 'lecture_job', status: 'failed', extra: { reason, last_error: lastError } }, this.logOptions());
@@ -158,11 +170,11 @@ class JobRun {
   }
 
   /** 일시 실패: 이번 시도를 세지 않고 10분 쿨다운. */
-  private async retryLater(lastError: string, undoAttempt: boolean, at?: Date): Promise<never> {
+  private async retryLater(lastError: string, undoAttempt: boolean, at?: Date, state?: LengthState): Promise<never> {
     const nextRetry = at ?? new Date(this.nowMs() + LECTURE_RETRY_DELAY_MS);
     await releaseLease(this.deps, this.lease, {
       ...(undoAttempt ? { stage_attempts: Math.max(0, this.job.stage_attempts - 1) } : {}),
-      last_error: lastError,
+      last_error: this.lastErrorFor(lastError, state),
       next_retry_at: Timestamp.fromDate(nextRetry),
       cost_usd: this.costSoFar(),
     });
@@ -172,13 +184,13 @@ class JobRun {
   /** 지금 단계 시도를 하나 시작한다. 이미 3회면 failed(stage_attempts_exhausted). */
   private async beginAttempt(): Promise<void> {
     if (this.job.stage_attempts >= LECTURE_STAGE_ATTEMPTS_MAX) {
-      await this.fail('stage_attempts_exhausted', this.job.last_error ?? 'stage_attempts_exhausted');
+      await this.fail('stage_attempts_exhausted', errorCodeOf(this.job.last_error) ?? 'stage_attempts_exhausted');
     }
     await fencedUpdate(this.deps, this.lease, { stage_attempts: this.job.stage_attempts + 1, next_retry_at: null });
   }
 
   private async stageFailed(code: string): Promise<void> {
-    await fencedUpdate(this.deps, this.lease, { last_error: code, cost_usd: this.costSoFar() });
+    await fencedUpdate(this.deps, this.lease, { last_error: this.lastErrorFor(code), cost_usd: this.costSoFar() });
     log({ stage: 'lecture_job', status: 'stage_failed', extra: { stage: this.job.stage, attempts: this.job.stage_attempts, error: code } }, this.logOptions());
   }
 
@@ -217,6 +229,7 @@ class JobRun {
       });
     } catch (error) {
       if (error instanceof LeaseLostError || error instanceof Stop) throw error;
+      if (error instanceof LectureLlmTransientError) await this.retryLater(error.code, true);
       await this.stageFailed(error instanceof Error && 'code' in error ? String((error as { code: unknown }).code) : 'SCRIPT_FAILED');
     }
   }
@@ -236,13 +249,20 @@ class JobRun {
       });
     } catch (error) {
       if (error instanceof LeaseLostError || error instanceof Stop) throw error;
+      if (error instanceof LectureLlmTransientError) await this.retryLater(error.code, true);
       await this.stageFailed(error instanceof Error && 'code' in error ? String((error as { code: unknown }).code) : 'QUIZ_FAILED');
     }
   }
 
-  /** TTS 단계: 로컬 MP3가 있으면 업로드만, 없으면 저장된 `script_text`로 합성부터. */
+  /**
+   * TTS 단계: 로컬 MP3가 있으면 업로드만, 없으면 저장된 `script_text`로 합성부터.
+   *  - 업로드를 이미 시도한 잡(`upload_attempts > 0`)에서 로컬 파일이 없어 다시 합성하면, 그 재합성 초는 실패 합성으로 보고
+   *    `tts_sec_failed`에 더한다(설계서 TG 4512 2-3). 같은 합성을 또 버려도 두 번 더하지 않는다.
+   *  - 길이가 범위 밖이면 대본만 길이 보정해 **1회만** 다시 합성한다(`LENGTH_CORRECTED` 표시). 보정본도 범위 밖이면 커밋하지 않고 failed.
+   */
   private async ttsStage(): Promise<RunOutcome | 'continue'> {
     const { uid, date } = this.lease;
+    let lostFileHandled = false;
     for (;;) {
       const scriptText = this.job.script_text;
       if (scriptText === null) {
@@ -250,36 +270,67 @@ class JobRun {
         await fencedUpdate(this.deps, this.lease, { stage: 'script', stage_attempts: 0 });
         return 'continue';
       }
+      const lengthState = lengthStateOf(this.job.last_error);
+      if (lengthState.kind === 'pending') {
+        // 미뤄진 길이 보정을 먼저 한다(수정 전 대본을 다시 합성하지 않는다).
+        await this.correctLength(scriptText, lengthState.measuredSec);
+        continue;
+      }
       const stored = await this.deps.audioStore.load(uid, date, scriptText);
       if (stored !== null) return this.uploadStage(stored);
+      const lostFileResynth = !lostFileHandled && this.job.upload_attempts > 0;
+      lostFileHandled = true;
 
       const usage = await readUsage(this.deps.db, uid, date);
       if ((usage?.tts_sec_failed ?? 0) >= DAILY_TTS_FAILED_SEC_LIMIT[this.kind]) await this.fail('TTS_FAILED_CAP');
       await this.beginAttempt();
       const synthesized = await this.synthesizeOnce(scriptText);
       if (synthesized === null) continue;
+      let counted = false;
+      if (lostFileResynth) {
+        await this.addFailedSec(synthesized.synthesizedSec);
+        counted = true;
+      }
+      const discard = async (): Promise<void> => {
+        if (!counted) await this.addFailedSec(synthesized.synthesizedSec);
+        counted = true;
+      };
       const { segments, durationSec } = synthesized;
       const decision = decideLength(durationSec);
       if (decision.kind === 'resynth') {
-        // 범위 밖: 이 합성은 버린다(폐기 초). 시도가 남았으면 대본만 길이 보정해 다시 합성한다.
-        await this.addFailedSec(synthesized.synthesizedSec);
-        await this.stageFailed(`LENGTH_OUT_OF_RANGE:${Math.round(durationSec)}`);
-        if (this.job.stage_attempts >= LECTURE_STAGE_ATTEMPTS_MAX) await this.fail('stage_attempts_exhausted', this.job.last_error ?? 'LENGTH_OUT_OF_RANGE');
-        await this.correctLength(scriptText, durationSec);
+        await discard();
+        await this.lengthOutOfRange(scriptText, durationSec);
         continue;
       }
       const audio = await buildLectureAudio(segments, decision.padSec, this.deps.encode ?? {});
       const maxBytes = this.deps.maxAudioBytes ?? MAX_AUDIO_BYTES.lecture;
-      if (!withinLectureRange(audio.durationSec) || audio.mp3.length > maxBytes) {
-        await this.addFailedSec(synthesized.synthesizedSec);
-        if (audio.mp3.length > maxBytes) await this.fail('AUDIO_TOO_LARGE');
-        await this.stageFailed(`LENGTH_OUT_OF_RANGE:${Math.round(audio.durationSec)}`);
+      if (audio.mp3.length > maxBytes) {
+        await discard();
+        await this.fail('AUDIO_TOO_LARGE');
+      }
+      if (!withinLectureRange(audio.durationSec)) {
+        await discard();
+        await this.lengthOutOfRange(scriptText, audio.durationSec);
         continue;
       }
       const saved = await this.deps.audioStore.save(uid, date, audio.mp3, audio.durationSec, scriptText);
       await heartbeat(this.deps, this.lease);
       return this.uploadStage(saved);
     }
+  }
+
+  /**
+   * 합성 길이가 범위 밖일 때. 이미 보정본이면 failed(추가 보정·합성 없음).
+   * 아니면 대본만 길이 보정한다(성공하면 `LENGTH_CORRECTED`, 다음 반복이 1회 재합성).
+   */
+  private async lengthOutOfRange(scriptText: string, durationSec: number): Promise<void> {
+    const code = `LENGTH_OUT_OF_RANGE:${Math.round(durationSec)}`;
+    if (lengthStateOf(this.job.last_error).kind === 'corrected') {
+      await this.fail('stage_attempts_exhausted', code);
+    }
+    await this.stageFailed(code);
+    if (this.job.stage_attempts >= LECTURE_STAGE_ATTEMPTS_MAX) await this.fail('stage_attempts_exhausted', code);
+    await this.correctLength(scriptText, durationSec);
   }
 
   /** 한 번 합성한다. 일시 실패면 쿨다운을 걸고 멈춘다. 단계 실패면 null(다음 시도). */
@@ -303,23 +354,30 @@ class JobRun {
     }
   }
 
-  /** 대본만 길이 보정한다(퀴즈·재료는 그대로). 보정 실패는 단계 실패로 센다. */
+  /**
+   * 대본만 길이 보정한다(퀴즈·재료는 그대로). 성공하면 새 대본과 `LENGTH_CORRECTED`를 저장한다.
+   * 일시 실패(429·타임아웃)면 `LENGTH_PENDING` 표시로 10분 쿨다운(다시 시작하면 보정부터), 그 밖의 실패면 failed.
+   * 어느 쪽이든 수정 전 대본을 다시 합성하지 않는다.
+   */
   private async correctLength(previousScript: string, measuredSec: number): Promise<void> {
     const materials = await this.materials();
     try {
       const result = await generateScript(this.deps.llm, materials, { measured_sec: measuredSec, target_sec: LECTURE_TARGET_SEC, previous_script: previousScript });
       this.extraCost += result.cost_usd;
-      await fencedUpdate(this.deps, this.lease, { script_text: result.script_text, cost_usd: this.costSoFar() });
+      await fencedUpdate(this.deps, this.lease, { script_text: result.script_text, last_error: LENGTH_CORRECTED, cost_usd: this.costSoFar() });
     } catch (error) {
       if (error instanceof LeaseLostError || error instanceof Stop) throw error;
-      await this.stageFailed('LENGTH_CORRECTION_FAILED');
+      if (error instanceof LectureLlmTransientError) {
+        await this.retryLater(error.code, false, undefined, { kind: 'pending', measuredSec });
+      }
+      await this.fail('stage_attempts_exhausted', 'LENGTH_CORRECTION_FAILED');
     }
   }
 
   private async uploadStage(stored: StoredLectureAudio): Promise<RunOutcome> {
     const { uid, date } = this.lease;
     const job = this.job;
-    if (job.upload_attempts >= LECTURE_UPLOAD_ATTEMPTS_MAX) await this.fail('upload_attempts_exhausted', job.last_error ?? 'upload_attempts_exhausted');
+    if (job.upload_attempts >= LECTURE_UPLOAD_ATTEMPTS_MAX) await this.fail('upload_attempts_exhausted', errorCodeOf(job.last_error) ?? 'upload_attempts_exhausted');
     if (job.trigger === 'auto' && job.upload_attempts > 0 && this.nowMs() > kstAt(date, LECTURE_UPLOAD_DEADLINE_KST).getTime()) {
       await this.fail('upload_attempts_exhausted', 'UPLOAD_DEADLINE_PASSED');
     }
@@ -398,7 +456,7 @@ export async function runLectureJob(deps: LectureRunnerDeps, uid: string, date: 
   } catch (error) {
     if (error instanceof LeaseLostError) return { outcome: 'lease_lost', job: null };
     // 예상하지 못한 오류: 리스를 반납하고 10분 뒤 다시 잡게 한다(단계 시도 수는 이미 올라가 있다).
-    await releaseLease(deps, lease, { last_error: 'INTERNAL', next_retry_at: Timestamp.fromMillis(deps.clock.now().getTime() + LECTURE_RETRY_DELAY_MS) }).catch(() => undefined);
+    await releaseLease(deps, lease, { last_error: withLengthState(lengthStateOf(lease.job.last_error), 'INTERNAL'), next_retry_at: Timestamp.fromMillis(deps.clock.now().getTime() + LECTURE_RETRY_DELAY_MS) }).catch(() => undefined);
     throw error;
   }
 }

@@ -9,8 +9,10 @@ export class GeminiLlmError extends Error {
   constructor(
     message: string,
     readonly code: 'LLM_COUNT_TOKENS_FAILED' | 'LLM_GENERATE_FAILED' | 'LLM_INVALID_JSON' = 'LLM_COUNT_TOKENS_FAILED',
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    // 원래 오류는 `cause`로만 보존한다(메시지에는 오류 이름만, 프롬프트·응답 본문 없음). 강의 단계가 429·타임아웃을 가려낸다.
+    super(message, options);
     this.name = 'GeminiLlmError';
   }
 }
@@ -32,7 +34,7 @@ export class GeminiLlm implements Llm {
         config: { responseMimeType: 'application/json', temperature: 0, abortSignal: AbortSignal.timeout(req.timeoutMs) },
       });
     } catch (error) {
-      throw new GeminiLlmError(`generateJson request failed: ${error instanceof Error ? error.name : 'unknown'}`, 'LLM_GENERATE_FAILED');
+      throw new GeminiLlmError(`generateJson request failed: ${error instanceof Error ? error.name : 'unknown'}`, 'LLM_GENERATE_FAILED', { cause: error });
     }
     const usage = response.usageMetadata;
     const inTokens = usage?.promptTokenCount ?? 0;

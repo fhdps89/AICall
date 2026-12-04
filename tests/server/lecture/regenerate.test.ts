@@ -90,6 +90,30 @@ describe('S4-1 manual regeneration (acceptance 5, API-24)', () => {
     expect(lectureDoc(e, uid, DATE)).toMatchObject({ version_no: 2 });
   }, 30_000);
 
+  it('a sync run that ends failed answers 503 INTERNAL with the standard error body (never status:failed)', async () => {
+    const { e, uid } = await readyLecture();
+    e.lectureLlm.setGenerateJson(() => {
+      throw new Error('model down');
+    });
+    const response = await postRegenerate(e, uid, DATE);
+    expect(response.status).toBe(503);
+    expect(response.json).toEqual({ error: 'INTERNAL', message_ko: expect.any(String) });
+    expect(response.json).not.toHaveProperty('status');
+    expect(jobDoc(e, uid, DATE)).toMatchObject({ status: 'failed', trigger: 'manual_regen' });
+    // 옛 본은 그대로 재생된다.
+    expect(lectureDoc(e, uid, DATE)).toMatchObject({ version_no: 1, playable: true });
+  }, 30_000);
+
+  it('a sync run that cools down (LLM 429) answers 202 {status:generating}', async () => {
+    const { e, uid } = await readyLecture();
+    e.lectureLlm.setGenerateJson((req) => {
+      if (req.role === 'lecture_script') throw Object.assign(new Error('quota'), { status: 429 });
+      return defaultLectureGenerate(req);
+    });
+    expect(await postRegenerate(e, uid, DATE)).toEqual({ status: 202, json: { status: 'generating' } });
+    expect(jobDoc(e, uid, DATE)).toMatchObject({ status: 'generating', stage_attempts: 0, last_error: 'RATE_LIMITED' });
+  }, 30_000);
+
   it('rejects a date that is not today with 409 NOT_TODAY (edge)', async () => {
     const { e, uid } = await readyLecture();
     const response = await postRegenerate(e, uid, '2026-12-03');

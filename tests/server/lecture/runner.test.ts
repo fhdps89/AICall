@@ -6,11 +6,13 @@ import { runLectureJob } from '../../../server/modules/lecture/runner.js';
 import { createTestEnv, type TestEnv } from '../../helpers/createTestEnv.js';
 import {
   FlakyUploadDrive,
+  defaultLectureGenerate,
   fitTtsLength,
   jobDoc,
   lectureDoc,
   opsAlertDocs,
   seedMaterials,
+  seedUsage,
   setKst,
   usageDoc,
 } from '../../helpers/lectureFixtures.js';
@@ -88,6 +90,7 @@ describe('S4-1 runner: idempotent resume (acceptance 2)', () => {
     expect(jobDoc(env, uid, DATE)).toMatchObject({ stage: 'tts', upload_attempts: 1, last_error: 'UPLOAD_upload_error' });
     const savedScript = jobDoc(env, uid, DATE).script_text;
     const ttsCallsBefore = env.tts.calls.length;
+    const failedBefore = Number(usageDoc(env, uid, DATE)?.tts_sec_failed ?? 0);
     // 로컬 파일을 지운다(박스 재시작 등).
     const dir = env.lectureDeps().audioStore.dir;
     for (const name of readdirSync(dir)) rmSync(`${dir}/${name}`);
@@ -97,6 +100,29 @@ describe('S4-1 runner: idempotent resume (acceptance 2)', () => {
     expect(scriptCalls()).toBe(1);
     expect(lectureDoc(env, uid, DATE)?.script_text).toBe(savedScript);
     expect(jobDoc(env, uid, DATE).upload_attempts).toBe(2);
+    // 잃은 파일을 다시 합성한 초(조각 합, 무음 제외 ≈ 365초보다 조금 적다)는 실패 합성 초에 한 번만 더한다.
+    const resynthSec = Number(usageDoc(env, uid, DATE)?.tts_sec_failed) - failedBefore;
+    expect(resynthSec).toBeGreaterThan(355);
+    expect(resynthSec).toBeLessThanOrEqual(365);
+    // 커밋된 최종 초는 성공 초에도 들어간다(정상).
+    expect(Number(usageDoc(env, uid, DATE)?.tts_sec_success)).toBeCloseTo(365, 0);
+  }, 30_000);
+
+  it('a lost-file re-synthesis that pushes failed seconds to 600 stops with failed(TTS_FAILED_CAP)', async () => {
+    const drive = new FlakyUploadDrive();
+    drive.uploadFailures = 1;
+    const uid = await prepare({ drive });
+    expect((await runLectureJob(env.lectureDeps(), uid, DATE)).outcome).toBe('retry_later');
+    await seedUsage(env, uid, DATE, 'real', { tts_sec_failed: 590 });
+    const dir = env.lectureDeps().audioStore.dir;
+    for (const name of readdirSync(dir)) rmSync(`${dir}/${name}`);
+    env.clock.advanceBy(10 * 60_000);
+    expect((await runLectureJob(env.lectureDeps(), uid, DATE)).outcome).toBe('failed');
+    expect(jobDoc(env, uid, DATE)).toMatchObject({ status: 'failed', last_error: 'TTS_FAILED_CAP' });
+    expect(Number(usageDoc(env, uid, DATE)?.tts_sec_failed)).toBeGreaterThanOrEqual(600);
+    expect(lectureDoc(env, uid, DATE)).toBeNull();
+    expect(drive.getStoredFileCount()).toBe(0);
+    expect(opsAlertDocs(env, 'LECTURE_FAILED')).toHaveLength(1);
   }, 30_000);
 
   it('an upload retry with the local file intact re-uploads without synthesizing again', async () => {
@@ -183,5 +209,51 @@ describe('S4-1 runner: upload retries (edges)', () => {
     expect(lecture.audio_sample_rate_hz).toBe(44100);
     expect(lecture.audio_duration_sec).toBeGreaterThanOrEqual(360);
     expect(lecture.audio_duration_sec).toBeLessThanOrEqual(370);
+  }, 30_000);
+});
+
+describe('S4-1 runner: LLM 429 and timeouts in script/quiz are transient', () => {
+  it.each([
+    ['script', 'HTTP 429', () => Object.assign(new Error('quota'), { status: 429 }), 'RATE_LIMITED'],
+    ['script', 'timeout', () => Object.assign(new Error('slow'), { name: 'TimeoutError' }), 'STEP_TIMEOUT'],
+    ['quiz', 'HTTP 429', () => Object.assign(new Error('quota'), { status: 429 }), 'RATE_LIMITED'],
+    ['quiz', 'abort', () => Object.assign(new Error('aborted'), { name: 'AbortError' }), 'STEP_TIMEOUT'],
+    // 어댑터가 감싼 오류도 cause를 따라가 가려낸다.
+    ['quiz', 'wrapped 429', () => new Error('generateJson request failed', { cause: Object.assign(new Error('q'), { status: 429 }) }), 'RATE_LIMITED'],
+  ] as const)('%s %s → 10 min cooldown, no attempt counted, no inner retry', async (stage, _label, makeError, code) => {
+    const uid = await prepare();
+    const role = stage === 'script' ? 'lecture_script' : 'lecture_quiz';
+    let thrown = 0;
+    env.lectureLlm.setGenerateJson((request) => {
+      if (request.role === role && thrown === 0) {
+        thrown += 1;
+        throw makeError();
+      }
+      return defaultLectureGenerate(request);
+    });
+    expect((await runLectureJob(env.lectureDeps(), uid, DATE)).outcome).toBe('retry_later');
+    const job = jobDoc(env, uid, DATE);
+    expect(job).toMatchObject({ status: 'generating', stage, stage_attempts: 0, last_error: code, lease_until: null });
+    expect(job.next_retry_at?.toMillis()).toBe(env.clock.now().getTime() + 10 * 60_000);
+    // 안쪽 재시도 없이 바로 멈췄다.
+    expect(env.lectureLlm.generateJsonCalls.filter((call) => call.role === role)).toHaveLength(1);
+    expect(env.tts.calls).toHaveLength(0);
+    env.clock.advanceBy(10 * 60_000);
+    expect((await runLectureJob(env.lectureDeps(), uid, DATE)).outcome).toBe('ready');
+    expect(jobDoc(env, uid, DATE).stage_attempts).toBe(1);
+  }, 30_000);
+
+  it('a schema rejection is still a stage failure (counted, retried in the same run)', async () => {
+    const uid = await prepare();
+    let calls = 0;
+    env.lectureLlm.setGenerateJson((request) => {
+      if (request.role === 'lecture_quiz') {
+        calls += 1;
+        if (calls <= 2) return { data: { nope: true }, cost_usd: 0 };
+      }
+      return defaultLectureGenerate(request);
+    });
+    expect((await runLectureJob(env.lectureDeps(), uid, DATE)).outcome).toBe('ready');
+    expect(calls).toBe(3);
   }, 30_000);
 });

@@ -26,6 +26,14 @@ function findPromptsDir(startDir: string, name: LecturePromptName): string {
   }
 }
 
+/** 대본·퀴즈 LLM의 일시 실패(429·타임아웃). 안쪽 재시도 없이 실행기로 올려 10분 쿨다운한다(시도 수에 넣지 않는다). */
+export class LectureLlmTransientError extends Error {
+  constructor(readonly code: 'STEP_TIMEOUT' | 'RATE_LIMITED') {
+    super(`lecture llm transient failure: ${code}`);
+    this.name = 'LectureLlmTransientError';
+  }
+}
+
 const cache = new Map<LecturePromptName, string>();
 
 /** 프롬프트 본문(HTML 주석 블록은 지운다). 처음 읽을 때만 파일을 연다. */

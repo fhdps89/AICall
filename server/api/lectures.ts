@@ -30,7 +30,8 @@ function mapRegenError(error: LectureRegenError): ApiHttpError {
 /**
  * 강의 API(S4-1). 세션·CSRF·계정 로더 뒤에 /api 아래로 마운트한다. uid는 세션에서만 얻는다.
  *  - API-24 `POST /lectures/:date/regenerate` `{confirm:true}` → 잡 예산(240초) 안에 ready면 `200 {status:'ready'}`,
- *    아니면 `202 {status:'generating'}`(실패로 끝나면 `202 {status:'failed'}`). 409 `NOT_TODAY`·`NOT_READY`, 404, 429 `CAP_LECTURE`·`CAP_TTS`, 503.
+ *    아니면 `202 {status:'generating'}`(쿨다운·양보·리스 상실 포함). 동기 실행이 failed로 끝나면 503 `INTERNAL`.
+ *    409 `NOT_TODAY`·`NOT_READY`, 404, 429 `CAP_LECTURE`·`CAP_TTS`, 503 `MAINTENANCE`(엔진 미설정).
  * GET은 생성을 시작하지 않는다(강의 조회·재생은 S4-3).
  */
 export function createLecturesRouter(deps: AppDeps): Router {
@@ -58,8 +59,9 @@ export function createLecturesRouter(deps: AppDeps): Router {
         res.status(200).json({ status: 'ready' } satisfies LectureRegenerateResponse);
         return;
       }
-      const status = result.outcome === 'failed' ? 'failed' : 'generating';
-      res.status(202).json({ status } satisfies LectureRegenerateResponse);
+      // 응답 상태는 200 ready·202 generating 둘뿐이다. 동기 실행이 failed로 끝나면 표준 오류 본문 503 INTERNAL.
+      if (result.outcome === 'failed') throw new ApiHttpError(503, 'INTERNAL', '강의를 만들지 못했어요. 잠시 뒤에 다시 시도해 주세요.');
+      res.status(202).json({ status: 'generating' } satisfies LectureRegenerateResponse);
     }),
   );
 
