@@ -36,7 +36,7 @@ import type { Account } from '../../shared/types/entities.js';
 
 /**
  * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
- * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의), stt(S3-1), tts·강의 llm(S4-1), push(S5-1, 모의 PushSender. 실제 푸시 서비스로 보내지 않는다).
+ * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의. S5b-1 코치 chatWithTools도 같은 모의), stt(S3-1), tts·강의 llm(S4-1), push(S5-1, 모의 PushSender. 실제 푸시 서비스로 보내지 않는다).
  */
 export interface AuthedRequest {
   baseUrl: string;
@@ -44,6 +44,8 @@ export interface AuthedRequest {
   post(path: string, body?: unknown, init?: RequestInit): Promise<Response>;
   /** PATCH(S3-2 실수 수정). 쓰기 요청이라 Origin·CSRF 헤더가 POST와 같게 붙는다. */
   patch(path: string, body?: unknown, init?: RequestInit): Promise<Response>;
+  /** DELETE(S5b-1 코치 기억 삭제). 쓰기 요청이라 Origin·CSRF 헤더가 붙는다. */
+  delete(path: string, init?: RequestInit): Promise<Response>;
   close(): Promise<void>;
 }
 
@@ -137,6 +139,8 @@ export interface TestEnvOptions {
   lecture?: Partial<Omit<LectureEngineDeps, 'llm' | 'tts' | 'audioDir'>>;
   /** `POST /internal/jobs/deliveries/run` 시간 예산(ms, S5-1). */
   deliveriesRunBudgetMs?: number;
+  /** true면 코치 LLM 의존성을 넣지 않는다(S5b-1, 미설정 503 시험). */
+  noCoach?: boolean;
   /** true면 푸시 의존성을 넣지 않는다(미설정 503 시험). */
   noPush?: boolean;
 }
@@ -185,6 +189,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     ...(options.endTuning ? { endTuning: options.endTuning } : {}),
     ...(options.metricsAdminEmails ? { metricsAdminEmails: options.metricsAdminEmails } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
+    ...(options.noCoach ? {} : { coach: { llm } }),
     ...(options.noPush ? {} : { push: { sender: push, vapidPublicKey: TEST_VAPID_PUBLIC_KEY } }),
     ...(options.deliveriesRunBudgetMs !== undefined ? { deliveriesRunBudgetMs: options.deliveriesRunBudgetMs } : {}),
     call: {
@@ -291,6 +296,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         });
       },
+      delete: (path, init) => fetch(`${baseUrl}${path}`, { ...init, method: 'DELETE', headers: headers(init?.headers, true) }),
       close: () =>
         new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));

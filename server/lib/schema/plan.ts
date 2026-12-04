@@ -38,6 +38,20 @@ export const CustomTopicSchema = z
   })
   .strict();
 
+export const DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+// S5b-1 확정: 요일 → 수업 여부(일곱 키 모두 필수). 현행 planValidation.ts의 요일 키를 그대로 쓴다.
+export const WeeklyPatternSchema = z
+  .object({
+    mon: z.boolean(),
+    tue: z.boolean(),
+    wed: z.boolean(),
+    thu: z.boolean(),
+    fri: z.boolean(),
+    sat: z.boolean(),
+    sun: z.boolean(),
+  })
+  .strict();
+
 export const LessonsPerCallSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 export const MinutesPerDaySchema = z.number().int().min(MINUTES_PER_DAY_MIN).max(MINUTES_PER_DAY_MAX);
 export const LessonTimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'lesson_time must be HH:mm');
@@ -49,8 +63,7 @@ export const PlanSchema = z
     anchor_lesson_index: NonNegativeInt,
     anchor_completed_calls: NonNegativeInt,
     lessons_per_call: LessonsPerCallSchema,
-    // 형식은 S5b-1에서 확정한다. 지금은 undefined만 거부하고 그대로 통과시킨다.
-    weekly_pattern: z.custom<NonNullable<unknown> | null>((value) => value !== undefined),
+    weekly_pattern: WeeklyPatternSchema.nullable(),
     minutes_per_day: MinutesPerDaySchema.nullable(),
     lesson_time: LessonTimeSchema.nullable(),
     custom_topics: z.array(CustomTopicSchema).max(MAX_CUSTOM_TOPICS),

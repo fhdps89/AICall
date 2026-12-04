@@ -1,6 +1,7 @@
 import express, { type Express } from 'express';
 import { createAccountRouter } from './api/account.js';
 import { createCallsRouter } from './api/calls.js';
+import { createCoachRouter } from './api/coach.js';
 import { endProcessorFor } from './api/endProcessor.js';
 import type { AppDeps } from './api/deps.js';
 import { createErrorHandler } from './api/errors.js';
@@ -77,6 +78,7 @@ export function createApp({ version, requestMeter, deps, callService }: CreateAp
       createLecturesRouter(deps),
       createMetricsRouter(deps),
       createPushRouter(deps),
+      createCoachRouter(deps),
     );
     app.use('/internal', logBaseUrl, createInternalRouter(deps));
     app.use(createErrorHandler(deps.clock, deps.sink));

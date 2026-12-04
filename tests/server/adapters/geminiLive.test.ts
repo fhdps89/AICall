@@ -128,7 +128,7 @@ describe('reconnectBackoffMs', () => {
   });
 });
 
-describe('GeminiLlm (countTokens only in S2-1)', () => {
+describe('GeminiLlm (countTokens S2-1, generateJson S3-2, chatWithTools S5b-1)', () => {
   it('counts tokens with the countTokens-capable text model and rejects unusable answers', async () => {
     const calls: unknown[] = [];
     const llm = new GeminiLlm({
@@ -146,9 +146,41 @@ describe('GeminiLlm (countTokens only in S2-1)', () => {
     await expect(broken.countTokens({ role: 'live', text: 'x' })).rejects.toThrow(/totalTokens/);
   });
 
-  it('chatWithTools is not implemented yet', async () => {
-    const llm = new GeminiLlm({} as never);
-    await expect(llm.chatWithTools({ role: 'coach', messages: [], tools: [] })).rejects.toThrow('not implemented in S2-1');
+  it('chatWithTools (S5b-1) declares only the requested tools, replays read-tool results, filters unknown calls and prices tokens', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const llm = new GeminiLlm({
+      models: {
+        generateContent: async (req: Record<string, unknown>) => {
+          requests.push(req);
+          return {
+            text: '',
+            functionCalls: [
+              { name: 'propose_progress_adjust', args: { intent: 'pull_forward', days: 2 } },
+              { name: 'write_plan', args: {} },
+            ],
+            usageMetadata: { promptTokenCount: 1_000_000, candidatesTokenCount: 0 },
+          };
+        },
+      },
+    } as never);
+    const out = await llm.chatWithTools({
+      role: 'coach',
+      system: 'SYS',
+      messages: [{ role: 'user', text: '2과 당겨줘' }],
+      tools: ['propose_plan_change', 'propose_progress_adjust', 'get_progress', 'get_mistake_stats'],
+      toolResults: [{ name: 'get_progress', args: {}, result: { next_lesson_number: 1 } }],
+    });
+    expect(out.toolCalls).toEqual([{ name: 'propose_progress_adjust', args: { intent: 'pull_forward', days: 2 } }]);
+    expect(out.cost_usd).toBeGreaterThan(0);
+    const req = requests[0] as { config: { systemInstruction: string; tools: Array<{ functionDeclarations: Array<{ name: string }> }> }; contents: unknown[] };
+    expect(req.config.systemInstruction).toBe('SYS');
+    expect(req.config.tools[0]?.functionDeclarations.map((d) => d.name)).toEqual([
+      'propose_plan_change', 'propose_progress_adjust', 'get_progress', 'get_mistake_stats',
+    ]);
+    expect(req.contents).toHaveLength(3);
+
+    const failing = new GeminiLlm({ models: { generateContent: () => Promise.reject(new Error('secret prompt')) } } as never);
+    await expect(failing.chatWithTools({ role: 'coach', messages: [], tools: [] })).rejects.toThrow(/chatWithTools request failed: Error$/);
   });
 
   it('generateJson (S3-2) asks the role model for JSON, prices text tokens, and rejects non-JSON', async () => {

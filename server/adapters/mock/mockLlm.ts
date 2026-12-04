@@ -1,6 +1,8 @@
 import type { Llm } from '../llm.js';
 
 export type GenerateJsonRequest = Parameters<Llm['generateJson']>[0];
+export type ChatWithToolsRequest = Parameters<Llm['chatWithTools']>[0];
+export type ChatWithToolsResult = Awaited<ReturnType<Llm['chatWithTools']>>;
 
 export interface MockLlmOptions {
   /** 기본: 글자 수를 4로 나눠 올림(결정론적). 시험이 임의 토큰 수를 주입할 때 바꾼다. */
@@ -10,6 +12,8 @@ export interface MockLlmOptions {
    * 다른 역할은 거부한다.
    */
   generateJson?: (req: GenerateJsonRequest) => { data: unknown; cost_usd: number } | Promise<{ data: unknown; cost_usd: number }>;
+  /** chatWithTools 대본(S5b-1). 기본은 도구 호출 없는 짧은 답(원가 0). 던지면 LLM 실패. */
+  chatWithTools?: (req: ChatWithToolsRequest) => ChatWithToolsResult | Promise<ChatWithToolsResult>;
 }
 
 const defaultGenerateJson: NonNullable<MockLlmOptions['generateJson']> = (req) => {
@@ -26,10 +30,19 @@ export class MockLlm implements Llm {
   readonly generateJsonCalls: GenerateJsonRequest[] = [];
   private countTokensImpl: NonNullable<MockLlmOptions['countTokens']>;
   private generateJsonImpl: NonNullable<MockLlmOptions['generateJson']>;
+  /** chatWithTools 호출(시스템 지시·메시지·도구 목록 포함). 시험이 모델 입력을 확인한다. */
+  readonly chatCalls: ChatWithToolsRequest[] = [];
+  private chatImpl: NonNullable<MockLlmOptions['chatWithTools']>;
 
   constructor(options: MockLlmOptions = {}) {
     this.countTokensImpl = options.countTokens ?? ((req) => Math.max(1, Math.ceil(req.text.length / 4)));
     this.generateJsonImpl = options.generateJson ?? defaultGenerateJson;
+    this.chatImpl = options.chatWithTools ?? (() => ({ text: '네, 도와드릴게요.', toolCalls: [], cost_usd: 0 }));
+  }
+
+  /** 이후 chatWithTools 결과를 바꾼다. */
+  setChatWithTools(impl: NonNullable<MockLlmOptions['chatWithTools']>): void {
+    this.chatImpl = impl;
   }
 
   /** 이후 generateJson 결과를 바꾼다. */
@@ -48,8 +61,9 @@ export class MockLlm implements Llm {
     return { data: result.data as T, cost_usd: result.cost_usd };
   }
 
-  chatWithTools(_req: Parameters<Llm['chatWithTools']>[0]): ReturnType<Llm['chatWithTools']> {
-    return Promise.reject(new Error('MockLlm.chatWithTools is not scripted in S2-1'));
+  async chatWithTools(req: ChatWithToolsRequest): Promise<ChatWithToolsResult> {
+    this.chatCalls.push({ ...req, messages: req.messages.map((m) => ({ ...m })), tools: [...req.tools] });
+    return this.chatImpl(req);
   }
 
   async countTokens(req: { role: 'live'; text: string }): Promise<number> {

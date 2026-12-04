@@ -1,5 +1,5 @@
 import type { AccountKind, CurriculumId, KstDate } from './common.js';
-import type { CoachMemory, PlanChange } from './entities.js';
+import type { CoachMemory, PlanChange, PlanIntent } from './entities.js';
 
 /** §3.3 공통 오류 코드. 위에 없는 `INTERNAL`은 처리하지 못한 서버 오류(500)용이다. */
 export const API_ERROR_CODES = [
@@ -64,10 +64,64 @@ export interface MetricsResponse {
   rows: Array<{ metric: string; value: number | null; numerator: number; denominator: number }>;
 }
 
+/** 응답에 싣는 PlanChange(E-06). 시각은 ISO 8601, 내부 식별자(uid)는 싣지 않는다. */
+export interface PlanChangeView {
+  change_id: string;
+  curriculum_id: CurriculumId;
+  intent: PlanIntent;
+  status: PlanChange['status'];
+  before: Partial<Pick<PlanChange['before'], 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call'>>;
+  after: Partial<Pick<PlanChange['after'], 'anchor_lesson_index' | 'anchor_completed_calls' | 'lessons_per_call'>>;
+  summary_ko: string;
+  coach_session_id: string;
+  proposed_at: string;
+  decided_at: string | null;
+  reverted_at: string | null;
+}
+
+/** 응답에 싣는 CoachMemory(E-07). */
+export interface CoachMemoryView {
+  memory_id: string;
+  kind: CoachMemory['kind'];
+  content: string;
+  created_at: string;
+}
+
+/** 응답에 싣는 Plan 요약(API-32·34). 다음 수업 위치는 저장하지 않고 계산한 값이다(0부터, 화면은 +1). */
+export interface CoachPlanView {
+  curriculum_id: CurriculumId;
+  next_lesson_index: number;
+  lessons_per_call: 1 | 2 | 3;
+  curriculum_done: boolean;
+}
+
+/**
+ * API-36 응답(§3.4 CoachState). 카드·기억은 응답용 뷰(ISO 시각)로 싣는다.
+ * `greeting`은 S5b-1이 더한 필드다: 2일 결석 배너(`absent_2d`)와 일요일 주간 리뷰 톤(`sunday_review`)으로 코치가 먼저 말을 건다.
+ */
 export interface CoachState {
-  open_cards: PlanChange[];
-  memories: CoachMemory[];
+  open_cards: PlanChangeView[];
+  memories: CoachMemoryView[];
   banner: { kind: 'none' | 'list_completed' | 'pending_card'; text_ko: string };
+  greeting: { kind: 'none' | 'absent_2d' | 'sunday_review'; text_ko: string };
+}
+
+/** API-31 응답의 카드. 제안 카드는 승인·거절 버튼, 안내 카드는 데이터 변경 없음, 되돌리기 카드는 API-34 버튼. */
+export type CoachCard =
+  | { kind: 'proposal'; change: PlanChangeView }
+  | { kind: 'info'; title_ko: string; lines_ko: string[] }
+  | { kind: 'undo'; change_id: string; text_ko: string };
+
+/** API-31 응답. */
+export interface CoachChatResponse {
+  coach_session_id: string;
+  reply: string;
+  card?: CoachCard;
+}
+
+/** API-32·34 응답. */
+export interface CoachPlanResponse {
+  plan: CoachPlanView;
 }
 
 export interface InternalStatus {
