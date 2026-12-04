@@ -207,3 +207,16 @@ npm run typecheck && npm run lint && npm test
 ```bash
 npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 ```
+
+## S5-3 비용 가드: 하루 상한·원가·일일 요약
+
+real·test 계정을 따로 세는 하루 상한과 원가 경보입니다. 구조는 `docs/ARCHITECTURE.md` §18입니다.
+
+- 하루 상한(§6.3): 통화 10분(real)·30분(test), 통화 시작 8회, 강의 생성 2회(real)·5회(test), TTS 성공 1,200초(real)·3,000초(test), TTS 실패 합성 600초, 코치 40건. 넘으면 `429` `CAP_CALL_SEC`·`CAP_CALL_STARTS`·`CAP_LECTURE`·`CAP_TTS`·`CAP_COACH`. 서버 쪽 이상으로 끊긴 통화 시간은 10분에서 빠집니다.
+- 개인 상한 429는 운영 경보를 만들지 않고 그날 `usage_daily.cap_429_count`에 건수만 남깁니다.
+- real 전체 하루 원가가 $25를 넘으면 `reviews/run`이 `ops_alerts/{date}_COST_CAP`를 하루 한 건 만듭니다. 막지는 않습니다.
+- 내부 API: `GET /internal/summary?date=&kind=`(`X-Internal-Secret`, 쓰기 0) → `{date, kind, calls, cap_429_count, no_subscription_count, retrieval_missed_count, cost_usd}`. 기본은 real입니다. 요약을 언제 어디로 보낼지는 아직 정하지 않았습니다(§3.6 #15).
+
+```bash
+npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
+```

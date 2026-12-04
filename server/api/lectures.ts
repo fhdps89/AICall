@@ -5,6 +5,9 @@ import type { KstDate } from '../../shared/types/common.js';
 import { log } from '../logger.js';
 import { LECTURE_RUN_BUDGET_MS } from '../config/caps.js';
 import { KstDateSchema } from '../lib/schema/index.js';
+import { kstDate } from '../lib/kstDate.js';
+import { noteCap429 } from '../modules/caps/cap429.js';
+import { capMessageKo } from '../modules/caps/errors.js';
 import { isLectureEventKind, recordLectureEvent } from '../modules/lecture/events.js';
 import { LectureRegenError, startRegeneration } from '../modules/lecture/regenerate.js';
 import { runLectureJob } from '../modules/lecture/runner.js';
@@ -38,9 +41,8 @@ function mapRegenError(error: LectureRegenError): ApiHttpError {
     case 'NOT_READY':
       return new ApiHttpError(409, 'NOT_READY', '강의를 만드는 중이에요. 잠시 뒤에 다시 시도해 주세요.');
     case 'CAP_LECTURE':
-      return new ApiHttpError(429, 'CAP_LECTURE', '오늘은 강의를 더 만들 수 없어요. 내일 다시 시도해 주세요.');
     case 'CAP_TTS':
-      return new ApiHttpError(429, 'CAP_TTS', '오늘 음성 생성 한도에 이르렀어요. 내일 다시 시도해 주세요.');
+      return new ApiHttpError(429, error.code, capMessageKo(error.code));
     case 'NOT_FOUND':
       return notFound('오늘 강의가 없어요.');
   }
@@ -143,7 +145,14 @@ export function createLecturesRouter(deps: AppDeps): Router {
       try {
         await startRegeneration(runner, uid, date.data, accountOf(res).kind);
       } catch (error) {
-        if (error instanceof LectureRegenError) throw mapRegenError(error);
+        if (error instanceof LectureRegenError) {
+          if (error.code === 'CAP_LECTURE' || error.code === 'CAP_TTS') {
+            // 개인 상한 429는 경보 없이 일일 요약 건수(`cap_429_count`)만 남긴다(S5-3).
+            const account = accountOf(res);
+            await noteCap429(db, deps.clock, { uid, accountKind: account.kind, date: kstDate(deps.clock.now()), code: error.code }, deps.sink);
+          }
+          throw mapRegenError(error);
+        }
         throw error;
       }
       const budgetMs = runner.engine.regenSyncBudgetMs ?? LECTURE_RUN_BUDGET_MS;

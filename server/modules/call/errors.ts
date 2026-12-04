@@ -1,12 +1,14 @@
 import type { ApiErrorCode } from '../../../shared/types/api.js';
+import { capMessageKo } from '../caps/errors.js';
 
 export type CallErrorCode = Extract<
   ApiErrorCode,
-  'CAP_CALL_SEC' | 'MAINTENANCE' | 'CONSENT_REQUIRED' | 'NOT_FOUND' | 'CHUNK_TOO_LARGE' | 'VALIDATION_FAILED' | 'DRIVE_UNAVAILABLE'
+  'CAP_CALL_SEC' | 'CAP_CALL_STARTS' | 'MAINTENANCE' | 'CONSENT_REQUIRED' | 'NOT_FOUND' | 'CHUNK_TOO_LARGE' | 'VALIDATION_FAILED' | 'DRIVE_UNAVAILABLE'
 >;
 
 const CALL_ERROR_STATUS: Record<CallErrorCode, number> = {
   CAP_CALL_SEC: 429,
+  CAP_CALL_STARTS: 429,
   MAINTENANCE: 503,
   CONSENT_REQUIRED: 403,
   NOT_FOUND: 404,
@@ -28,8 +30,9 @@ export class CallError extends Error {
   }
 }
 
-export const callSecCapReached = (): CallError =>
-  new CallError('CAP_CALL_SEC', '오늘 통화할 수 있는 시간이 1분도 남지 않았어요. 내일 다시 걸어 주세요.');
+export const callSecCapReached = (): CallError => new CallError('CAP_CALL_SEC', capMessageKo('CAP_CALL_SEC'));
+/** 하루 통화 시작 8회([제안치])를 다 썼다(S5-3). */
+export const callStartsCapReached = (): CallError => new CallError('CAP_CALL_STARTS', capMessageKo('CAP_CALL_STARTS'));
 export const maintenanceMode = (): CallError => new CallError('MAINTENANCE', '지금은 점검 중이에요. 잠시 뒤 다시 걸어 주세요.');
 export const callEngineUnavailable = (): CallError => new CallError('MAINTENANCE', '통화 연결을 준비하지 못했어요. 잠시 뒤 다시 걸어 주세요.');
 

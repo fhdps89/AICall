@@ -80,6 +80,22 @@ export interface InternalStatus {
   reviews: { unreviewed: number; stuck_live: number };
 }
 
+/**
+ * API-51 `GET /internal/summary?date=&kind=` 응답(S5-3). 기본은 real 계정만이다.
+ * `calls`: 그날 시작해 연결까지 간 통화 수(`live`·`ended`·`ended_interrupted`·`reviewed`, 시작일 귀속).
+ * `cap_429_count`: 그날 개인 상한 429 건수 합(경보 문서는 만들지 않는다). `no_subscription_count`: 구독이 없어 발송을 건너뛴 강의 수.
+ * `retrieval_missed_count`: 유도되지 않은 인출 대상이 있었던 통화 수. `cost_usd`: 그날 원가(통화 + 강의 + 코치).
+ */
+export interface InternalSummary {
+  date: KstDate;
+  kind: AccountKind;
+  calls: number;
+  cap_429_count: number;
+  no_subscription_count: number;
+  retrieval_missed_count: number;
+  cost_usd: number;
+}
+
 /** API-12 응답. 120초 안에 복기까지 끝나면 `reviewed`, 아니면 `pending`(`reviews/run`이 마무리). */
 export interface EndCallResponse {
   review: 'reviewed' | 'pending';

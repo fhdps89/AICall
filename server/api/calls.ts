@@ -43,7 +43,7 @@ const chunkBody: RequestHandler = (req: Request, res: Response, next: NextFuncti
 
 /**
  * 통화 API. 세션·CSRF·계정 로더 뒤에 /api 아래로 마운트한다.
- *  - API-10 `POST /calls` `{}` → `201 {call_id}`: 403(동의 없음), 429 `CAP_CALL_SEC`, 503 `MAINTENANCE`. 시작 8회 429는 S5-3.
+ *  - API-10 `POST /calls` `{}` → `201 {call_id}`: 403(동의 없음), 429 `CAP_CALL_SEC`(남은 60초 미만)·`CAP_CALL_STARTS`(9번째 시작, S5-3), 503 `MAINTENANCE`.
  *  - API-12 `POST /calls/:callId/end` `{reason:'user_hangup'}` → `200 {review:'reviewed'|'pending'}`: 404, 409.
  *  - API-13 `POST /calls/:callId/chunks`(바이너리 ≤1MB, `X-Chunk-Seq`) → 204: 404, 409(이미 복기됨), 413 `CHUNK_TOO_LARGE`. Firestore 쓰기 0.
  *  - API-14 `GET /calls/:callId` → `{session, transcript, recording}`: 404. 쓰기 0.

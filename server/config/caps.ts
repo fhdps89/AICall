@@ -90,3 +90,31 @@ export const LATE_DELIVERY_UNTIL_KST = '12:00';
 export const DELIVERY_ALERT_FROM_KST = '07:15';
 /** `deliveries/run` 시간 예산(ms, [제안치]). */
 export const DELIVERIES_RUN_BUDGET_MS = 240_000;
+
+// --- 상한 마무리(S5-3). 값은 업무지시서 Part3 §6.3 상수표. [제안치]는 설계서 표기 그대로다. ---
+
+/** 하루 통화 시작 횟수 상한([제안치]). §6.3은 real·test를 나누지 않아 두 버킷 모두 8회다. 9번째 시작이 429 `CAP_CALL_STARTS`. */
+export const DAILY_CALL_STARTS_LIMIT = { real: 8, test: 8 } as const;
+/** 하루 코치 메시지 상한([제안치]). §6.3은 real·test를 나누지 않아 두 버킷 모두 40건이다. 41번째가 429 `CAP_COACH`. */
+export const DAILY_COACH_MSG_LIMIT = { real: 40, test: 40 } as const;
+/** `real` 전체 하루 원가가 이 값(USD)을 넘으면(초과, 같으면 아님) `ops_alerts/{date}_COST_CAP` 1건. 차단은 하지 않는다(TG 4512 7-3). */
+export const GLOBAL_DAILY_COST_ALERT_USD = 25;
+
+/**
+ * §6.3 하루 상한 표(버킷 = 계정 종류 real·test). 상한 판정(`server/modules/caps`)은 이 표만 읽는다.
+ * 카운터 필드는 `usage_daily`의 각 소유 모듈 필드다. TTS 성공분과 실패 합성분은 따로 센다(TG 4512 2-3).
+ */
+export const DAILY_CAP_TABLE = {
+  /** 통화 순사용 초(`call_sec_used − call_sec_refunded`). 서버 이상 끊김 보상분은 빠진다. */
+  call_sec: DAILY_CALL_SEC_LIMIT,
+  /** 통화 시작 횟수(`call_starts`). */
+  call_starts: DAILY_CALL_STARTS_LIMIT,
+  /** 강의 생성 성공(`lecture_success`, 자동 1 + 수동 1). */
+  lecture_success: DAILY_LECTURE_SUCCESS_LIMIT,
+  /** TTS 성공 합성 초(`tts_sec_success`). */
+  tts_sec_success: DAILY_TTS_SUCCESS_SEC_LIMIT,
+  /** TTS 실패·폐기·재합성 초(`tts_sec_failed`). 성공분과 따로 센다. */
+  tts_sec_failed: DAILY_TTS_FAILED_SEC_LIMIT,
+  /** 코치 메시지 수(`coach_msgs`). */
+  coach_msgs: DAILY_COACH_MSG_LIMIT,
+} as const;
