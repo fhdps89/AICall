@@ -27,22 +27,36 @@ export interface MicPermissionOptions {
   onSettled?: () => void;
   timeoutMs?: number;
   timers?: MicTimers;
+  /** 통화를 접거나 화면을 떠나면 끊는다. 끊은 뒤에는 `onSlow`·`onSettled`를 부르지 않고 타이머를 지운다(권한 창 자체는 브라우저가 닫는다). */
+  signal?: AbortSignal;
 }
 
 /**
  * `request`(보통 `navigator.mediaDevices.getUserMedia`)를 부르고, `timeoutMs` 안에 끝나지 않으면 `onSlow`를 부른다.
- * 결과·오류는 그대로 돌려준다(거부 처리는 부르는 쪽). 끝나면 타이머를 지운다.
+ * 결과·오류는 그대로 돌려준다(거부 처리·받은 스트림 정리는 부르는 쪽). 끝나거나 `signal`로 끊으면 타이머를 지운다.
  */
 export function requestMicWithNotice<T>(request: () => Promise<T>, options: MicPermissionOptions): Promise<T> {
   const timers = options.timers ?? browserTimers;
-  let settled = false;
+  const { signal } = options;
+  let done = false;
+  const quiet = (): boolean => done || signal?.aborted === true;
   const handle = timers.setTimeout(() => {
-    if (!settled) options.onSlow();
+    if (!quiet()) options.onSlow();
   }, options.timeoutMs ?? MIC_PERMISSION_NOTICE_MS);
-  const finish = (): void => {
-    settled = true;
+  const onAbort = (): void => {
     timers.clearTimeout(handle);
-    options.onSettled?.();
+  };
+  if (signal?.aborted) {
+    onAbort();
+  } else {
+    signal?.addEventListener('abort', onAbort, { once: true });
+  }
+  const finish = (): void => {
+    const wasQuiet = quiet();
+    done = true;
+    timers.clearTimeout(handle);
+    signal?.removeEventListener('abort', onAbort);
+    if (!wasQuiet) options.onSettled?.();
   };
   let pending: Promise<T>;
   try {

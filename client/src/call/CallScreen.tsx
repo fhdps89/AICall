@@ -81,9 +81,12 @@ export function CallScreen() {
   const backupRef = useRef<FrameStore | null>(null);
   const callIdRef = useRef<string | null>(null);
   const micRef = useRef<Promise<MediaStream> | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
 
-  /** 받아 둔 마이크 스트림을 닫는다(캡처가 시작됐으면 캡처도 같은 트랙을 닫는다. 두 번 닫아도 된다). */
+  /** 마이크 요청을 끊고(8초 안내 타이머 해제) 받아 둔 스트림을 닫는다. 늦게 허용돼도 그 트랙을 닫는다. 두 번 불러도 된다. */
   const releaseMic = (): void => {
+    micAbortRef.current?.abort();
+    micAbortRef.current = null;
     const pending = micRef.current;
     micRef.current = null;
     void pending?.then((stream) => stream.getTracks().forEach((track) => track.stop())).catch(() => undefined);
@@ -109,9 +112,16 @@ export function CallScreen() {
   );
 
   const startMic = async (ws: WebSocket): Promise<void> => {
+    const pending = micRef.current;
+    // 권한을 기다리는 사이 통화가 끝났거나(소켓 닫힘·화면 떠남) 새 통화가 시작됐으면 캡처를 열지 않는다.
+    const stale = (): boolean => wsRef.current !== ws || ws.readyState !== WebSocket.OPEN || micRef.current !== pending;
     try {
-      const stream = await (micRef.current ?? Promise.reject(new Error('mic_not_requested')));
-      captureRef.current = await startAudioCapture({
+      const stream = await (pending ?? Promise.reject(new Error('mic_not_requested')));
+      if (stale()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      const capture = await startAudioCapture({
         stream,
         isGateOpen: () => shouldSendMic(gateRef.current, performance.now(), ws.readyState === WebSocket.OPEN),
         onFrame: (pcm16) => {
@@ -121,7 +131,13 @@ export function CallScreen() {
           seqRef.current = (seqRef.current + 1) >>> 0;
         },
       });
+      if (stale()) {
+        void capture.stop();
+        return;
+      }
+      captureRef.current = capture;
     } catch {
+      if (stale()) return;
       setMessage(MIC_PERMISSION_DENIED_KO);
       ws.close(CALL_WS_CLOSE.NORMAL, 'mic_unavailable');
     }
@@ -159,9 +175,13 @@ export function CallScreen() {
     playbackRef.current = createAudioPlayback();
     // S5-2: 마이크 권한 요청을 서버 연결과 겹친다. 8초 안에 허용·거부가 없으면 안내를 띄운다.
     setMicNotice(false);
+    releaseMic();
+    const abort = new AbortController();
+    micAbortRef.current = abort;
     const mic = requestMicWithNotice(() => navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS), {
       onSlow: () => setMicNotice(true),
       onSettled: () => setMicNotice(false),
+      signal: abort.signal,
     });
     mic.catch(() => undefined);
     micRef.current = mic;

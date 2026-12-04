@@ -109,6 +109,48 @@ describe('acceptance 3: mic permission notice after 8 seconds', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  test('aborted at 7.9 s (call request failed or the screen was left): no late notice and no onSettled, timer cleared', async () => {
+    const pending = pendingRequest<string>();
+    const onSlow = vi.fn();
+    const onSettled = vi.fn();
+    const abort = new AbortController();
+    const result = requestMicWithNotice(pending.request, { onSlow, onSettled, signal: abort.signal });
+    await vi.advanceTimersByTimeAsync(7_900);
+    abort.abort();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onSlow).not.toHaveBeenCalled();
+    // 늦게 허용돼도 스트림은 돌려준다(부르는 쪽이 트랙을 닫는다). 안내를 다시 건드리지 않는다.
+    pending.resolve('late-stream');
+    await expect(result).resolves.toBe('late-stream');
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  test('aborted after the notice: the notice already shown is not re-triggered and onSettled is not called on a late answer', async () => {
+    const pending = pendingRequest<string>();
+    const onSlow = vi.fn();
+    const onSettled = vi.fn();
+    const abort = new AbortController();
+    const result = requestMicWithNotice(pending.request, { onSlow, onSettled, signal: abort.signal });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(onSlow).toHaveBeenCalledTimes(1);
+    abort.abort();
+    pending.reject(new Error('NotAllowedError'));
+    await expect(result).rejects.toThrow('NotAllowedError');
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(onSlow).toHaveBeenCalledTimes(1);
+  });
+
+  test('an already-aborted signal never starts the notice timer', async () => {
+    const abort = new AbortController();
+    abort.abort();
+    const onSlow = vi.fn();
+    void requestMicWithNotice(() => new Promise<never>(() => undefined), { onSlow, signal: abort.signal });
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(onSlow).not.toHaveBeenCalled();
+  });
+
   test('injected timers are used with the 8 s value', () => {
     const calls: number[] = [];
     const timers: MicTimers = {

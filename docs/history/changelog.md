@@ -108,3 +108,4 @@
 - 2026-12-04 S5-2: `t_first_audio_ms` 계측 훅(`call_first_audio` 로그). 값은 기존처럼 종료 트랜잭션이 모든 통화에 쓴다(첫 음성 전 종료는 null, 쓰기 수 그대로).
 - 2026-12-04 S5-2: 클라이언트 `client/src/call/prewarm.ts`(홈 통화 버튼 상태: 홈·prepare 확인 전 비활성, 403·429 비활성+문구), `client/src/call/micPermission.ts`(마이크 권한 8초 안내), `Home.tsx`가 홈 응답 뒤 prepare를 부르고, `CallScreen.tsx`가 버튼 순간 마이크 권한 요청을 시작해 받아 둔 스트림을 `audioCapture.ts`에 넘긴다.
 - 2026-12-04 S5-2: 시험 `tests/server/call/prepareCache.test.ts`(수용 1·엣지), `tests/server/call/wsProxy.test.ts`에 수용 2(종료 사유 6종·실제 소켓·첫 음성 전 null), `tests/client/call/micPermission.test.ts`(수용 3·4). 문서 `docs/ARCHITECTURE.md` §19, README S5-2 절, `PROJECT_CONTEXT.md`. 게시 진입점(루트 `server.ts`·`index.html`)은 바꾸지 않았다.
+- 2026-12-04 S5-2 심사 반영: `requestMicWithNotice`에 `signal`(취소) 추가, `CallScreen`이 통화를 접으면 마이크 요청을 끊고 권한 대기 중 통화가 끝나면 늦은 트랙·캡처를 닫는다(뒤늦은 8초 안내·AudioContext 누수 방지). API-09 `CAP_CALL_SEC` 429 경계 시험 추가.

@@ -190,6 +190,20 @@ describe('API-09 POST /api/calls/prepare', () => {
     expect(env.llm.countTokensCalls).toHaveLength(0);
   });
 
+  it('429 CAP_CALL_SEC when less than 60 s of the daily limit is left (59 s left → 429, 60 s left → 200), zero writes and no countTokens on 429', async () => {
+    const env = createTestEnv({ now: NOW });
+    const { account, client } = await setup(env);
+    await seedUsage(env, account.uid, TODAY, { used: 1800 - 59 }); // test 계정 하루 1800초
+    const writesBefore = env.store.writes.length;
+    const rejected = await client.post('/api/calls/prepare', {});
+    expect(rejected.status).toBe(429);
+    expect(((await rejected.json()) as { error: string }).error).toBe('CAP_CALL_SEC');
+    expect(env.store.writes.length).toBe(writesBefore);
+    expect(env.llm.countTokensCalls).toHaveLength(0);
+    await seedUsage(env, account.uid, TODAY, { used: 1800 - 60 });
+    expect((await client.post('/api/calls/prepare', {})).status).toBe(200);
+  });
+
   it('rejects a non-empty body (400)', async () => {
     const { client } = await setup();
     expect((await client.post('/api/calls/prepare', { lesson: 3 })).status).toBe(400);
