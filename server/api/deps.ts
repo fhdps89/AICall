@@ -2,6 +2,7 @@ import type { AuthAdapter } from '../adapters/auth.js';
 import type { Clock } from '../adapters/clock.js';
 import type { DriveStore } from '../adapters/drive/types.js';
 import type { Llm } from '../adapters/llm.js';
+import type { PushSender } from '../adapters/pushSender.js';
 import type { LiveEngine } from '../adapters/liveEngine.js';
 import type { Stt } from '../adapters/stt.js';
 import type { Tts } from '../adapters/tts.js';
@@ -54,6 +55,13 @@ export interface AppDeps {
    * 운영은 Gemini 텍스트(`lecture_script`·`lecture_quiz`) + Gemini TTS, 시험은 모의.
    */
   lecture?: LectureEngineDeps;
+  /**
+   * 웹 푸시(S5-1). 운영은 표준 Web Push(VAPID, `web-push`), 시험은 모의. 없으면 공개 키 조회(`GET /api/push/vapid-public-key`)와
+   * `deliveries/run`이 503 `MAINTENANCE`다(API-29·30 구독 저장·해지는 어댑터와 무관하게 동작한다). 새 서버 기동은 VAPID 3개가 없으면 이미 거부한다.
+   */
+  push?: PushDeps;
+  /** `deliveries/run` 시간 예산(ms). 없으면 240초. 시험이 짧게 줄일 때만 준다. */
+  deliveriesRunBudgetMs?: number;
   /** 종료 처리 시험용 조절값: 인코더 선택, 마감 대기, 동기 처리 예산(ms). */
   endTuning?: { encode?: EncodeOptions; graceWait?: (ms: number) => Promise<void>; syncBudgetMs?: number };
   /** 오류 로그를 가로채는 테스트용 출력. */
@@ -79,4 +87,10 @@ export interface LectureEngineDeps {
   runBudgetMs?: number;
   /** API-24 동기 대기 예산(ms). 없으면 240초. */
   regenSyncBudgetMs?: number;
+}
+
+export interface PushDeps {
+  sender: PushSender;
+  /** VAPID 공개 키(`ONCALL_V2_VAPID_PUBLIC_KEY`). 비밀이 아니고 브라우저 구독(`applicationServerKey`)에 쓴다. 개인 키는 여기 두지 않는다. */
+  vapidPublicKey: string;
 }

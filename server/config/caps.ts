@@ -79,3 +79,14 @@ export const DAILY_TTS_FAILED_SEC_LIMIT = { real: 600, test: 600 } as const;
  * test 계정 운영 경보(`ops_alerts/{date}_TEST_{code}`)를 만들지 여부. S4~S6은 켜 두고 감시가 「[TEST]」 머리말로 보낸다. S7 전환 때 false.
  */
 export const TEST_ALERTS_ENABLED: boolean = true;
+/** 웹 푸시 발송 창(S5-1, KST). 07:00부터 보내고, 늦게 재생 가능해진 강의·5xx 실패분은 `12:00` 점검까지 보낸다(TG 4512 4-2). */
+export const DELIVERIES_FROM_KST = '07:00';
+/**
+ * 늦은 발송 마감(KST). 「12:00까지」는 12:00 정각 점검을 포함한다: 12:00:00~12:00:59에 도는 실행은 보내고, 12:01:00부터는 보내지 않는다.
+ * (10분 틱이라 11:59에 재생 가능해진 강의는 12:00 점검이 보낸다. 12:01에 재생 가능해진 강의는 다음 틱 12:10이라 보내지 않는다.)
+ */
+export const LATE_DELIVERY_UNTIL_KST = '12:00';
+/** 07:15 이후 `deliveries/run`이 대상 가운데 미발송·재생 불가를 보면 `DELIVERY_MISSED`(날짜·종류당 1건). */
+export const DELIVERY_ALERT_FROM_KST = '07:15';
+/** `deliveries/run` 시간 예산(ms, [제안치]). */
+export const DELIVERIES_RUN_BUDGET_MS = 240_000;

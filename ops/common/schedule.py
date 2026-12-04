@@ -45,6 +45,15 @@ def before(now: datetime, hhmm: str) -> bool:
     return not at_or_after(now, hhmm)
 
 
+def not_after_minute(now: datetime, hhmm: str) -> bool:
+    """그날(KST) 'HH:MM' 분까지인가(정각 분 포함: HH:MM:00~HH:MM:59는 참, HH:MM+1분부터 거짓).
+
+    S5-1 발송 점검의 「12:00까지」를 이 규칙으로 읽는다. 10분 틱이라 11:59에 재생 가능해진 강의는 12:00 점검이 보내야 하고,
+    12:01에 재생 가능해진 강의는 다음 틱(12:10)이라 보내지 않는다. 서버 `deliveries/run`도 같은 마감(12:01:00 미만)을 쓴다.
+    """
+    return to_kst(now) < kst_at(kst_date(now), hhmm) + timedelta(minutes=1)
+
+
 def previous_date(date: str) -> str:
     return (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
 

@@ -10,6 +10,7 @@ import { MockAuth } from '../../server/adapters/mock/mockAuth.js';
 import { MockDriveStore } from '../../server/adapters/mock/mockDriveStore.js';
 import { MockLiveEngine, type MockLiveEngineOptions } from '../../server/adapters/mock/mockLiveEngine.js';
 import { MockLlm } from '../../server/adapters/mock/mockLlm.js';
+import { MockPushSender } from '../../server/adapters/mock/mockPushSender.js';
 import { MockStt } from '../../server/adapters/mock/mockStt.js';
 import { MockTts } from '../../server/adapters/mock/mockTts.js';
 import { lectureRunnerDeps } from '../../server/api/lectureDeps.js';
@@ -35,7 +36,7 @@ import type { Account } from '../../shared/types/entities.js';
 
 /**
  * 테스트 하네스(§2.3). 모의 인증이 실제 세션 메커니즘(세션 쿠키 + csrf_token 이중 제출)으로 쿠키를 발급한다.
- * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의), stt(S3-1), tts·강의 llm(S4-1). push는 도입 단계에서 더한다.
+ * 모의 어댑터: auth(S1-3), drive(S1-4, 메모리 Drive. 네트워크를 쓰지 않는다), live·llm(S2-1, 대본형 모의), stt(S3-1), tts·강의 llm(S4-1), push(S5-1, 모의 PushSender. 실제 푸시 서비스로 보내지 않는다).
  */
 export interface AuthedRequest {
   baseUrl: string;
@@ -84,6 +85,8 @@ export interface TestEnv {
   tts: MockTts;
   /** 강의 대본·퀴즈 모의 LLM(S4-1). 기본은 입력 항목마다 정상 형식 응답. */
   lectureLlm: MockLlm;
+  /** 모의 PushSender(S5-1). 기본 201, 구독 주소별 응답·순서 응답을 정한다. `calls`에 발송이 남는다. */
+  push: MockPushSender;
   /** 강의 실행기 의존성(같은 db·clock·tts·drive). 모듈 함수를 바로 부를 때 쓴다. */
   lectureDeps(): LectureRunnerDeps;
   /** 종료 처리기(S3-1). 앱·통화 서비스·`reviews/run`이 같은 인스턴스를 쓴다. */
@@ -132,7 +135,14 @@ export interface TestEnvOptions {
   metricsAdminEmails?: readonly string[];
   /** 강의 엔진 조절값(S4-1): 시간 예산·동기 예산·크기 상한·인코더. */
   lecture?: Partial<Omit<LectureEngineDeps, 'llm' | 'tts' | 'audioDir'>>;
+  /** `POST /internal/jobs/deliveries/run` 시간 예산(ms, S5-1). */
+  deliveriesRunBudgetMs?: number;
+  /** true면 푸시 의존성을 넣지 않는다(미설정 503 시험). */
+  noPush?: boolean;
 }
+
+/** 시험용 VAPID 공개 키(가짜 값, 실제 키 아님). */
+export const TEST_VAPID_PUBLIC_KEY = 'FAKE_VAPID_PUBLIC_KEY_FOR_TESTS';
 
 export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
   const clock = new FixedClock(options.now ?? DEFAULT_NOW);
@@ -157,6 +167,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
   const tts = new MockTts();
   const lectureLlm = makeLectureLlm();
   const lectureAudioDir = mkdtempSync(path.join(tmpdir(), 'onecall-test-lecture-'));
+  const push = new MockPushSender();
   const liveEngines: MockLiveEngine[] = [];
   const liveScripts: Array<Omit<MockLiveEngineOptions, 'clock'>> = [];
   const appDeps: AppDeps = {
@@ -174,6 +185,8 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     ...(options.endTuning ? { endTuning: options.endTuning } : {}),
     ...(options.metricsAdminEmails ? { metricsAdminEmails: options.metricsAdminEmails } : {}),
     ...(options.mediaRunBudgetMs !== undefined ? { mediaRunBudgetMs: options.mediaRunBudgetMs } : {}),
+    ...(options.noPush ? {} : { push: { sender: push, vapidPublicKey: TEST_VAPID_PUBLIC_KEY } }),
+    ...(options.deliveriesRunBudgetMs !== undefined ? { deliveriesRunBudgetMs: options.deliveriesRunBudgetMs } : {}),
     call: {
       llm,
       createLiveEngine: () => {
@@ -339,6 +352,7 @@ export function createTestEnv(options: TestEnvOptions = {}): TestEnv {
     endProcessor: endProcessorFor(appDeps) as EndProcessor,
     tts,
     lectureLlm,
+    push,
     lectureDeps: () => lectureRunnerDeps(appDeps, store) as LectureRunnerDeps,
     dispose: () => {
       rmSync(audioDir, { recursive: true, force: true });

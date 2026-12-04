@@ -46,7 +46,7 @@ function resolvePort(env: EnvMap, port: number | undefined): number {
 
 /**
  * 필수 비밀이 없으면 listen 전에 exit(1)하고 undefined를 돌려준다(fail-closed).
- * 드라이브 비밀 3개(S1-4)는 이 새 서버 경로에서만 필수다. 게시 진입점(루트 server.ts)과 공용 `server/config/env.ts`의 S0-1 목록은 바꾸지 않는다.
+ * 드라이브 비밀 3개(S1-4)와 VAPID 3개(S5-1)는 이 새 서버 경로에서만 필수다. 게시 진입점(루트 server.ts)과 공용 `server/config/env.ts`의 S0-1 목록은 바꾸지 않는다.
  * 비밀이 있어도 갱신 토큰이 거부되면(`about.get` 확인) 기동을 거부한다. 일시 장애는 기동을 막지 않는다.
  */
 export async function startServer(options: StartServerOptions): Promise<Server | undefined> {

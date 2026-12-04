@@ -164,7 +164,12 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(h.server.posts(PREFLIGHT), 4)
         h.close()
 
-    def test_deliveries_are_off_until_enabled_and_only_between_0700_and_1200(self) -> None:
+    def test_deliveries_are_off_until_enabled_and_only_from_0700_through_the_1200_check(self) -> None:
+        """S5-1에서 바뀐 기대: 「12:00까지」는 12:00 정각 점검을 포함한다(예전 시험은 12:00 정각 호출 없음이었다).
+
+        10분 틱이라 11:59에 재생 가능해진 강의(수용 5 「11:59 재생 가능은 발송」)를 보낼 수 있는 점검은 12:00 틱뿐이다.
+        12:01부터는 부르지 않는다(「12:00 뒤에는 보내지 않음」, 서버도 12:01:00부터 보내지 않는다).
+        """
         h = Harness()
         h.tick()
         h.tick(hhmm="07:00")
@@ -179,7 +184,34 @@ class ScheduleTest(unittest.TestCase):
         h.tick(hhmm="11:50")
         self.assertEqual(h.server.posts(DELIVERIES_RUN), 2)
         h.tick(hhmm="12:00")
+        self.assertEqual(h.server.posts(DELIVERIES_RUN), 3)
+        h.tick(hhmm="12:01")
+        h.tick(hhmm="12:10")
+        self.assertEqual(h.server.posts(DELIVERIES_RUN), 3)
+        h.close()
+
+    def test_late_playable_lectures_are_still_checked_every_tick_until_1200(self) -> None:
+        """미발송 0·생성 점검 끝이어도 당일 종료하지 않는다. 07:05에 재생 가능해진 강의는 07:10 틱이, 11:59는 12:00 틱이 보낸다(수용 5)."""
+        h = Harness(config={"deliveries_enabled": True})
+        h.tick(hhmm="04:00")
+        self.assertIn("lectures_day_done", h.events())
+        for hhmm in ("07:00", "07:10", "07:20", "11:50", "12:00"):
+            h.tick(hhmm=hhmm)
+        calls = [call[0] for call in h.server.calls if call[2] == DELIVERIES_RUN]
+        self.assertEqual(calls, ["07:00", "07:10", "07:20", "11:50", "12:00"])
+        self.assertNotIn("deliveries_day_done", h.events())
+        h.close()
+
+    def test_deliveries_remaining_is_drained_in_the_same_tick_but_errors_wait_for_the_next(self) -> None:
+        h = Harness(hhmm="07:00", config={"deliveries_enabled": True})
+        h.server.force(DELIVERIES_RUN, fakes.ok({"remaining": 2, "processed": 1, "sent": 1, "skipped": 0}), fakes.ok({"remaining": 0, "processed": 2, "sent": 2, "skipped": 0}))
+        h.tick()
         self.assertEqual(h.server.posts(DELIVERIES_RUN), 2)
+        h.server.force(DELIVERIES_RUN, http_error(500))
+        h.tick(hhmm="07:10")
+        self.assertEqual(h.server.posts(DELIVERIES_RUN), 3)
+        h.tick(hhmm="07:20")
+        self.assertEqual(h.server.posts(DELIVERIES_RUN), 4)
         h.close()
 
     def test_a_new_kst_day_resets_the_daily_flags(self) -> None:
