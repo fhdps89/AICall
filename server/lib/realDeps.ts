@@ -4,6 +4,7 @@ import { createGoogleDriveStore } from '../adapters/drive/createDriveStore.js';
 import { createGeminiLiveEngine } from '../adapters/live/geminiLive.js';
 import { GeminiLlm } from '../adapters/llm/gemini.js';
 import { modelIdForRole } from '../adapters/models.js';
+import { createWebPushSender } from '../adapters/push/webPush.js';
 import { GeminiStt } from '../adapters/stt/geminiTranscribe.js';
 import { GeminiTts } from '../adapters/tts/geminiTts.js';
 import type { DriveStore } from '../adapters/drive/types.js';
@@ -75,6 +76,15 @@ export function createRealDeps(env: EnvMap, clock: Clock, sink?: LogOptions['sin
     lecture: {
       llm: { generateJson: (req) => new GeminiLlm(getAi()).generateJson(req) },
       tts: { synthesize: (req, opts) => new GeminiTts(getAi()).synthesize(req, opts) },
+    },
+    // S5-1 웹 푸시: 표준 Web Push(VAPID). 키 3개의 존재는 새 서버 기동이 검사했다. 키 값은 로그에 쓰지 않는다.
+    push: {
+      sender: createWebPushSender({
+        publicKey: env.ONCALL_V2_VAPID_PUBLIC_KEY?.trim() ?? '',
+        privateKey: env.ONCALL_V2_VAPID_PRIVATE_KEY?.trim() ?? '',
+        subject: env.ONCALL_V2_VAPID_SUBJECT?.trim() ?? '',
+      }),
+      vapidPublicKey: env.ONCALL_V2_VAPID_PUBLIC_KEY?.trim() ?? '',
     },
     call: {
       llm: { countTokens: (req) => new GeminiLlm(getAi()).countTokens(req) },

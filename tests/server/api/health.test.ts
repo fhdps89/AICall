@@ -19,6 +19,13 @@ const FAKE_DRIVE_VALUES = {
   ONCALL_V2_DRIVE_REFRESH_TOKEN: 'FAKE_DRIVE_REFRESH_TOKEN_VALUE',
 };
 
+// S5-1부터 새 서버 기동 필수(가짜 값, 실제 키 아님).
+const FAKE_VAPID_VALUES = {
+  ONCALL_V2_VAPID_PUBLIC_KEY: 'FAKE_VAPID_PUBLIC_KEY_VALUE',
+  ONCALL_V2_VAPID_PRIVATE_KEY: 'FAKE_VAPID_PRIVATE_KEY_VALUE',
+  ONCALL_V2_VAPID_SUBJECT: 'mailto:fake-ops@example.test',
+};
+
 let tmpDir: string;
 const servers: Server[] = [];
 
@@ -130,6 +137,7 @@ describe('server/index startServer', () => {
     FIREBASE_SERVICE_ACCOUNT_JSON: FAKE_SA_VALUE,
     ONCALL_V2_INTERNAL_SECRET: FAKE_INTERNAL_VALUE,
     ...FAKE_DRIVE_VALUES,
+    ...FAKE_VAPID_VALUES,
   };
 
   it('exits 1 without listening when required secrets are missing and logs only names', async () => {

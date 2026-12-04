@@ -6,7 +6,9 @@
      당일 점검을 끝낸 뒤에도 낮 동안 `pending + generating > 0`(수동 재생성 등)이 보이면 다시 부른다.
   3. `media/run`: 04:00부터 하루 내내.
   4. `lectures/preflight`: 06:30부터. 대기열이 비고 그날 생성 점검도 끝났으면 당일 종료.
-  5. `deliveries/run`: 07:00~12:00(S5-1에서 서버 경로가 생긴다. 설정 `deliveries_enabled`가 true일 때만).
+  5. `deliveries/run`: 07:00부터 12:00 정각 점검까지(12:00:59까지 포함, 12:01부터 안 부름). 설정 `deliveries_enabled`가 true일 때만.
+     당일 종료 플래그 없이 창 안의 틱마다 부른다: 07:00 뒤 늦게 재생 가능해진 강의와 5xx 실패분을 12:00까지 다음 점검에서 보내야 하는데,
+     아직 재생 가능하지 않은 강의는 상태의 `not_delivered`에 잡히지 않아 「미발송 0」으로 일찍 끝내면 놓치기 때문이다(S5-1 수용 5).
   6. `reviews/run`: 하루 내내.
 각 잡은 `remaining > 0`이면 곧바로 다시 부르되 연속 30회가 상한이다(31번째 호출 없음). HTTP 오류·타임아웃은 같은 틱에서 다시 부르지 않는다.
 유지보수(503)면 그 잡은 이번 틱에서 멈춘다. 프로세스 안에는 무한 루프·재귀가 없고, 겹친 실행은 잠금으로 건너뛴다.
@@ -25,7 +27,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from ops.common.client import ConfigError, HttpResult, client_from_config, load_config  # noqa: E402
-from ops.common.schedule import DayState, JsonLog, RunLock, at_or_after, before, kst_date, parse_iso  # noqa: E402
+from ops.common.schedule import DayState, JsonLog, RunLock, at_or_after, kst_date, not_after_minute, parse_iso  # noqa: E402
 
 MAX_CONSECUTIVE_CALLS = 30
 
@@ -77,11 +79,6 @@ def _active(status: HttpResult) -> int:
     return int(lectures.get("pending", 0)) + int(lectures.get("generating", 0))
 
 
-def _not_delivered(status: HttpResult) -> int:
-    deliveries = (status.body or {}).get("deliveries") or {}
-    return int(deliveries.get("not_delivered", 0))
-
-
 def tick(now: datetime, client: Client, state: DayState, log: JsonLog, config: Dict[str, Any]) -> None:
     """한 틱. 같은 날 한 번만 할 일은 `state` 플래그로 기억한다(호출 쪽이 저장)."""
     date = kst_date(now)
@@ -118,14 +115,11 @@ def tick(now: datetime, client: Client, state: DayState, log: JsonLog, config: D
             state.set_flag("preflight_done")
             log.emit("preflight_day_done", date=date)
 
-    # 5. deliveries/run (S5-1 이후)
-    if config.get("deliveries_enabled") is True and at_or_after(now, DELIVERIES_FROM) and before(now, DELIVERIES_UNTIL) and not state.flag("deliveries_done"):
+    # 5. deliveries/run (S5-1). 07:00~12:00 정각 점검까지 틱마다(당일 종료 플래그 없음, 늦은 재생 가능·5xx 재시도).
+    if config.get("deliveries_enabled") is True and at_or_after(now, DELIVERIES_FROM) and not_after_minute(now, DELIVERIES_UNTIL):
         result = drain(client, DELIVERIES_RUN, log)
-        if result.reason == "drained" and state.flag("lectures_done"):
-            after = client.get_status(date)
-            if after.ok and _not_delivered(after) == 0:
-                state.set_flag("deliveries_done")
-                log.emit("deliveries_day_done", date=date)
+        if result.reason == "drained":
+            log.emit("deliveries_checked", date=date, sent=result.last.number("sent") if result.last else 0)
 
     # 6. reviews/run
     drain(client, REVIEWS_RUN, log)

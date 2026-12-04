@@ -4,6 +4,7 @@ import type { HomeResponse } from '../../../shared/types/api';
 import type { CurriculumId } from '../../../shared/types/common';
 import { ApiRequestError, api } from '../lib/api';
 import { navigate } from '../lib/router';
+import { PushSetup } from '../push/PushSetup';
 
 export const CURRICULUM_LABELS: Record<CurriculumId, string> = {
   us_travel: '미국 여행',
@@ -79,6 +80,8 @@ export function Onboarding() {
         {busy ? '처리 중…' : '시작하기'}
       </button>
       {message !== null && <p role="alert">{message}</p>}
+      {/* S5-1: 웹 푸시 안내(아이폰은 iOS 16.4 이상 + 홈 화면에 추가). 켜기는 가입 뒤 설정에서 한다. */}
+      <PushSetup guideOnly />
     </main>
   );
 }

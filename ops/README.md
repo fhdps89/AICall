@@ -4,7 +4,7 @@
 
 | 프로그램 | 하는 일 |
 | :--- | :--- |
-| `ops/poller/run.py` | §5.2 계약대로 `POST /internal/jobs/*`를 부른다. `lectures/run` 04:00부터(그날 `pending+generating=0`이면 당일 종료, 낮에도 `pending+generating>0`이면 다시), `media/run` 04:00부터 하루 내내, `lectures/preflight` 06:30부터(생성 점검이 끝나고 대기열이 비면 당일 종료), `deliveries/run` 07:00~12:00(S5-1 뒤 `deliveries_enabled=true`일 때만), `reviews/run` 하루 내내. `remaining>0`이면 바로 다시 부르되 연속 30회 상한, HTTP 오류·타임아웃은 다음 틱, 503(유지보수)이면 그 잡을 멈춘다. |
+| `ops/poller/run.py` | §5.2 계약대로 `POST /internal/jobs/*`를 부른다. `lectures/run` 04:00부터(그날 `pending+generating=0`이면 당일 종료, 낮에도 `pending+generating>0`이면 다시), `media/run` 04:00부터 하루 내내, `lectures/preflight` 06:30부터(생성 점검이 끝나고 대기열이 비면 당일 종료), `deliveries/run` 07:00부터 12:00 정각 점검까지(12:00:59까지 포함, 12:01부터 안 부름. `deliveries_enabled=true`일 때만, 당일 종료 없이 창 안 틱마다: 늦게 재생 가능해진 강의·5xx 실패분을 12:00까지 보낸다), `reviews/run` 하루 내내. `remaining>0`이면 바로 다시 부르되 연속 30회 상한, HTTP 오류·타임아웃은 다음 틱, 503(유지보수)이면 그 잡을 멈춘다. |
 | `ops/watcher/run.py` | EL 소유 독립 감시. `GET /internal/alerts`의 새 경보를 1회씩 알린다(test 계정은 「[TEST]」). `last_internal_run_at`이 30분 넘게 멈추면, 06:45 이후 프리플라이트 실패가 있으면, 07:15에 재생 불가(발송이 생긴 뒤에는 미발송도)가 있으면 날짜당 1회 알린다(real·test 따로). 06:45·07:15 알림 전송이 실패하면 당일 점검 플래그를 남기지 않아 다음 틱에서 다시 시도한다. 서버 조회가 3번의 실행 연속 실패하면 1회 알린다. |
 
 공통: `ops/common/client.py`(헤더 `X-Internal-Secret`, 요청당 1회, 타임아웃 270초), `ops/common/schedule.py`(KST 시각, 날짜별 상태 파일, 겹침 잠금, 한 줄 JSON 로그), `ops/common/notify.py`(알림 인터페이스).
@@ -20,7 +20,7 @@
 | `notify_command_env` | 알림 전송 명령이 든 환경 변수 이름. 그 명령은 표준 입력으로 본문을 받는다. 텔레그램 토큰·웹훅 주소는 그 명령 쪽(박스)에만 있고 저장소에는 없다. 비어 있으면 표준 출력에만 찍는다. |
 | `state_dir` | 상태 파일·잠금 파일 폴더 |
 | `request_timeout_sec` | 요청 타임아웃(기본 270초, 서버 예산 240초보다 길게) |
-| `deliveries_enabled` | S5-1 발송 잡이 생기기 전에는 `false` |
+| `deliveries_enabled` | S5-1 서버 경로(`POST /internal/jobs/deliveries/run`)는 들어왔다. AIS Secrets에 VAPID 3개가 들어가고 배포된 뒤에만 `true`로 바꾼다(그 전에는 `false`, 감시의 07:15 미발송 수도 이 값이 true일 때만 센다). |
 
 ## 실행
 

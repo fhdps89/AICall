@@ -145,6 +145,40 @@ class DeliveryCheckTest(unittest.TestCase):
         self.assertIn("미발송 2명", h.notifier.sent[0])
         h.close()
 
+    def test_not_delivered_at_0715_alerts_once_per_kind_with_TEST_prefix_and_later_changes_do_not_alert(self) -> None:
+        """S5-1 수용 3·5: 07:15 시점 상태만 본다. 미발송(no_subscription 제외 값)이 있으면 종류별 날짜당 1회, test는 「[TEST]」."""
+        h = Harness(config={"deliveries_enabled": True})
+        h.with_lectures()
+        h.server.not_delivered_by_kind["test"] = 1
+        h.run()
+        self.assertEqual(len(h.notifier.sent), 1)
+        self.assertTrue(h.notifier.sent[0].startswith("[TEST] "))
+        self.assertIn("미발송 1명", h.notifier.sent[0])
+        # 그 뒤 늦게 보내졌든 새 미발송이 생겼든 07:15 점검은 다시 돌지 않는다.
+        h.server.not_delivered_by_kind["test"] = 0
+        h.server.not_delivered_by_kind["real"] = 3
+        h.run(hhmm="07:25")
+        h.run(hhmm="11:00")
+        self.assertEqual(len(h.notifier.sent), 1)
+        h.close()
+
+    def test_skipped_no_subscription_is_not_a_0715_miss(self) -> None:
+        """구독이 없어 건너뛴 사용자는 상태의 `not_delivered`가 아니라 `skipped_no_subscription`에만 든다 → 07:15 알림 없음."""
+        h = Harness(config={"deliveries_enabled": True})
+        h.with_lectures()
+        original = h.server.get_status
+
+        def with_skipped(date: str, kind: Any = None) -> Any:
+            result = original(date, kind)
+            result.body["deliveries"]["skipped_no_subscription"] = 2
+            return result
+
+        h.server.get_status = with_skipped  # type: ignore[method-assign]
+        h.run()
+        self.assertEqual(h.notifier.sent, [])
+        self.assertEqual([(c["kind"], c["result"]) for c in h.events("check_0715")], [("real", "ok"), ("test", "ok")])
+        h.close()
+
     def test_no_lecture_jobs_means_nothing_to_check(self) -> None:
         h = Harness()
         h.server.not_playable_by_kind["real"] = 0

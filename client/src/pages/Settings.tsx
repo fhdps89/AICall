@@ -4,6 +4,7 @@ import type { HomeResponse } from '../../../shared/types/api';
 import type { CurriculumId } from '../../../shared/types/common';
 import { ApiRequestError, api } from '../lib/api';
 import { navigate } from '../lib/router';
+import { PushSetup } from '../push/PushSetup';
 import { CURRICULUM_LABELS } from './Onboarding';
 
 export function Settings() {
@@ -82,6 +83,7 @@ export function Settings() {
           동의 철회
         </button>
       )}
+      <PushSetup />
       {message !== null && <p role="alert">{message}</p>}
       <p>
         <a href="/" onClick={(event) => { event.preventDefault(); navigate('/'); }}>홈으로</a>

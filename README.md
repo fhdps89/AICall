@@ -167,7 +167,7 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 새 API: `POST /internal/jobs/lectures/run` `{}`(`X-Internal-Secret`, 04:00 KST 이후 그날 잡 생성 + 240초 안 실행 → `{remaining, processed}`), `POST /api/lectures/:date/regenerate` `{confirm:true}`(오늘만, 240초 안 끝나면 `200 {status:'ready'}`, 아니면 `202 {status:'generating'}`, 동기 실행이 실패로 끝나면 `503 INTERNAL`).
 - 로컬 mp3는 업로드 전까지 `/tmp/onecall-lecture/`에 둡니다. mp3 인코딩은 통화 녹음과 같은 ffmpeg → lamejs 순서이고, 둘 다 없으면 서버가 기동하지 않습니다.
 - `npm test`는 모의 TTS·모의 LLM만 씁니다(네트워크 없음). ffprobe가 있어야 44.1kHz·192k 확인 시험이 돕니다.
-- `lectures/run`을 부르는 박스 폴러 코드는 S4-2에서 `ops/`에 들어왔지만 루틴은 아직 등록하지 않았습니다. 웹 푸시는 S5-1, 강의 페이지·재생은 S4-3(아래)입니다.
+- `lectures/run`을 부르는 박스 폴러 코드는 S4-2에서 `ops/`에 들어왔지만 루틴은 아직 등록하지 않았습니다. 웹 푸시는 S5-1(아래), 강의 페이지·재생은 S4-3(아래)입니다.
 
 ## S4-2 내부 잡·폴러·감시
 
@@ -192,4 +192,18 @@ npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 
 ```bash
 npm run typecheck && npm run lint && npm test
+```
+
+## S5-1 웹 푸시 발송·07:15 경보·열람률
+
+강의가 준비된 날 아침에 표준 Web Push(VAPID)로 알림을 한 번 보냅니다. 구조는 `docs/ARCHITECTURE.md` §17입니다.
+
+- 새 서버(`npm run serve:v2`)는 `ONCALL_V2_VAPID_PUBLIC_KEY`·`ONCALL_V2_VAPID_PRIVATE_KEY`·`ONCALL_V2_VAPID_SUBJECT`가 하나라도 없으면 기동하지 않습니다(이름만 로그). 게시 진입점(`npm start`, 루트 `server.ts`)은 영향이 없습니다. 키는 AIS Secrets에 찬식님이 넣습니다.
+- 새 API(세션 쿠키, 쓰기 요청은 CSRF): `POST /api/push/subscribe` `{endpoint, keys:{p256dh, auth}, ua}` → 204, `POST /api/push/unsubscribe` `{endpoint}` → 204, `GET /api/push/vapid-public-key` → `{public_key}`.
+- 내부 API: `POST /internal/jobs/deliveries/run` `{}`(`X-Internal-Secret`) → `{remaining, processed, sent, skipped}`. 07:00부터 12:00 정각 점검까지만 보냅니다. 폴러는 설정 `deliveries_enabled=true`일 때만 부릅니다(VAPID 입력·배포 뒤에 켭니다).
+- 아이폰은 iOS 16.4 이상에서 사파리 「홈 화면에 추가」로 연 앱에서만 알림을 받습니다. 온보딩에 안내가 있고, 알림 켜기·끄기는 설정 화면에 있습니다.
+- `npm test`는 모의 PushSender만 씁니다(실제 푸시 서비스로 보내지 않음).
+
+```bash
+npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 ```

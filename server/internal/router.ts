@@ -5,6 +5,7 @@ import { safeSecretEqual } from '../lib/crypto.js';
 import { log } from '../logger.js';
 import { INTERNAL_AUTH_FAILURE_LIMIT, InternalAuthFailureTracker } from './authFailures.js';
 import { betaInvitesHandler } from './betaInvites.js';
+import { deliveriesRunHandler } from './jobs/deliveriesRun.js';
 import { mediaRunHandler } from './jobs/mediaRun.js';
 import { lecturesRunHandler } from './jobs/lecturesRun.js';
 import { preflightHandler } from './jobs/preflight.js';
@@ -81,6 +82,8 @@ export function createInternalRouter(deps: AppDeps): Router {
   router.post('/jobs/lectures/run', wrap(internalJob(deps, lecturesRunHandler(deps))));
   // API-41(S4-2): 06:30경 그날 발송 대상 재확인.
   router.post('/jobs/lectures/preflight', wrap(internalJob(deps, preflightHandler(deps))));
+  // API-44(S5-1): 07:00~12:00 웹 푸시 발송, 07:15 이후 DELIVERY_MISSED.
+  router.post('/jobs/deliveries/run', wrap(internalJob(deps, deliveriesRunHandler(deps))));
   // API-45·46(S4-2): 폴러·독립 감시용 읽기 전용 조회(쓰기 0건).
   router.get('/status', wrap(statusHandler(deps)));
   router.get('/alerts', wrap(alertsHandler(deps)));

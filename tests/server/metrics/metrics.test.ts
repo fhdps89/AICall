@@ -438,7 +438,7 @@ describe('read-only, no collection-group query, admin only (acceptance 3)', () =
   it('the admin env var is optional: not in any startup fail-closed list; empty or missing parses to []', () => {
     expect(REQUIRED_SECRETS_S0_1 as readonly string[]).not.toContain('ONCALL_V2_METRICS_ADMIN_EMAILS');
     expect(REQUIRED_SECRETS_V2_STARTUP as readonly string[]).not.toContain('ONCALL_V2_METRICS_ADMIN_EMAILS');
-    const env = { FIREBASE_SERVICE_ACCOUNT_JSON: '{}', ONCALL_V2_INTERNAL_SECRET: 's', ONCALL_V2_DRIVE_CLIENT_ID: 'a', ONCALL_V2_DRIVE_CLIENT_SECRET: 'b', ONCALL_V2_DRIVE_REFRESH_TOKEN: 'c' };
+    const env = { FIREBASE_SERVICE_ACCOUNT_JSON: '{}', ONCALL_V2_INTERNAL_SECRET: 's', ONCALL_V2_DRIVE_CLIENT_ID: 'a', ONCALL_V2_DRIVE_CLIENT_SECRET: 'b', ONCALL_V2_DRIVE_REFRESH_TOKEN: 'c', ONCALL_V2_VAPID_PUBLIC_KEY: 'd', ONCALL_V2_VAPID_PRIVATE_KEY: 'e', ONCALL_V2_VAPID_SUBJECT: 'f' };
     expect(checkRequiredSecrets(env, REQUIRED_SECRETS_V2_STARTUP)).toEqual([]);
     expect(parseMetricsAdminEmails({})).toEqual([]);
     expect(parseMetricsAdminEmails({ ONCALL_V2_METRICS_ADMIN_EMAILS: ' , ' })).toEqual([]);

@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>원콜 V2</title>
+    <!-- S5-1: 홈 화면 추가(아이폰 웹 푸시 iOS 16.4+)용 manifest. 서비스 워커는 알림 켜기 때 /sw.js로 등록한다. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="원콜" />
   </head>
   <body>
     <div id="root"></div>
