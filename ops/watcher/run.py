@@ -46,16 +46,18 @@ def _section(result: HttpResult, name: str) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _notify_once(state: DayState, notifier: Notifier, log: JsonLog, key: str, text: str) -> None:
-    """날짜당 1회. 키는 상태 파일의 `sent`에 남아 같은 날 다시 보내지 않는다."""
+def _notify_once(state: DayState, notifier: Notifier, log: JsonLog, key: str, text: str) -> bool:
+    """날짜당 1회. 키는 상태 파일의 `sent`에 남아 같은 날 다시 보내지 않는다.
+    이미 보냈거나 이번 전송이 성공하면 True. 전송이 실패하면 False(다음 실행이 다시 시도한다)."""
     full_key = f"{state.date}:{key}"
     if full_key in state.sent:
-        return
+        return True
     if notifier.send(text):
         state.sent[full_key] = state.date
         log.emit("notified", key=key)
-    else:
-        log.emit("notify_failed", key=key)
+        return True
+    log.emit("notify_failed", key=key)
+    return False
 
 
 def _server_reachable(state: DayState, notifier: Notifier, log: JsonLog, result: HttpResult) -> bool:
@@ -114,14 +116,16 @@ def check(now: datetime, client: Client, state: DayState, notifier: Notifier, lo
             log.emit("poller_stale", last_internal_run_at=last.isoformat() if last else None)
             _notify_once(state, notifier, log, "poller_stale", with_prefix(f"폴러 멈춤 의심: 마지막 내부 잡 호출이 30분 넘게 없음 ({date})", "real"))
 
-    # 06:45 프리플라이트 결과
+    # 06:45 프리플라이트 결과. 알림이 필요한데 전송이 실패하면 당일 점검 플래그를 남기지 않아 다음 틱에서 다시 시도한다.
     if at_or_after(now, PREFLIGHT_CHECK_FROM) and not state.flag("preflight_checked"):
         preflight = _section(status, "preflight")
         failed = int(preflight.get("fail", 0))
+        delivered = True
         if failed > 0:
-            _notify_once(state, notifier, log, "preflight_fail", with_prefix(f"06:30 프리플라이트 실패 {failed}건 → 재생 불가 처리 ({date})", "real"))
-        state.set_flag("preflight_checked")
-        log.emit("preflight_checked", ok=int(preflight.get("ok", 0)), fail=failed)
+            delivered = _notify_once(state, notifier, log, "preflight_fail", with_prefix(f"06:30 프리플라이트 실패 {failed}건 → 재생 불가 처리 ({date})", "real"))
+        if delivered:
+            state.set_flag("preflight_checked")
+            log.emit("preflight_checked", ok=int(preflight.get("ok", 0)), fail=failed)
 
     # 07:15 미발송·재생 불가(종류별)
     if at_or_after(now, DELIVERY_CHECK_AT):
@@ -136,13 +140,15 @@ def check(now: datetime, client: Client, state: DayState, notifier: Notifier, lo
             deliveries = _section(by_kind, "deliveries")
             not_playable = int(deliveries.get("not_playable", 0))
             not_delivered = int(deliveries.get("not_delivered", 0)) if config.get("deliveries_enabled") is True else 0
+            delivered = True
             if int(lectures.get("targets", 0)) > 0 and not_playable + not_delivered > 0:
                 text = f"07:15 점검: 재생 불가 {not_playable}명, 미발송 {not_delivered}명 ({date})"
-                _notify_once(state, notifier, log, f"delivery_0715_{kind}", with_prefix(text, kind))
+                delivered = _notify_once(state, notifier, log, f"delivery_0715_{kind}", with_prefix(text, kind))
                 log.emit("check_0715", kind=kind, result="alert", not_playable=not_playable, not_delivered=not_delivered)
             else:
                 log.emit("check_0715", kind=kind, result="ok")
-            state.set_flag(flag)
+            if delivered:
+                state.set_flag(flag)
 
 
 def main(argv: Optional[List[str]] = None, environ: Optional[Dict[str, str]] = None, clock: Optional[Callable[[], datetime]] = None) -> int:

@@ -208,6 +208,38 @@ class LivenessAndBoundaryTest(unittest.TestCase):
         self.assertIn(day_two, h.notifier.sent[2])
         h.close()
 
+    def test_failed_0715_send_is_retried_on_the_next_run(self) -> None:
+        h = Harness()
+        h.with_lectures()
+        h.server.not_playable_by_kind["real"] = 1
+        h.notifier.fail_next = 1
+        h.run()
+        self.assertEqual(h.notifier.sent, [])
+        state = DayState.load(h.state_path)
+        self.assertFalse(state.flag("delivery_checked_real"))
+        h.run(hhmm="07:25")
+        self.assertEqual(len([text for text in h.notifier.sent if "재생 불가 1명" in text]), 1)
+        state = DayState.load(h.state_path)
+        self.assertTrue(state.flag("delivery_checked_real"))
+        h.run(hhmm="07:35")
+        self.assertEqual(len([text for text in h.notifier.sent if "재생 불가 1명" in text]), 1)
+        h.close()
+
+    def test_failed_0645_preflight_send_is_retried_on_the_next_run(self) -> None:
+        h = Harness(hhmm="06:45")
+        h.server.preflight[DATE] = {"ok": 0, "fail": 1}
+        h.notifier.fail_next = 1
+        h.run()
+        self.assertEqual(h.notifier.sent, [])
+        state = DayState.load(h.state_path)
+        self.assertFalse(state.flag("preflight_checked"))
+        h.run(hhmm="06:55")
+        self.assertEqual(len([text for text in h.notifier.sent if "프리플라이트 실패 1건" in text]), 1)
+        state = DayState.load(h.state_path)
+        self.assertTrue(state.flag("preflight_checked"))
+        h.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()
