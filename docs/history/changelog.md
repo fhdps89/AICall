@@ -102,3 +102,4 @@
 - 2026-12-04 S5-3: `remainingCallSec`의 순사용을 0 아래로 내려가지 않게 고쳤다(보상분 > 사용분이면 남은 상한이 상한을 넘던 문제, 엣지 케이스).
 - 2026-12-04 S5-3: 원가 집계·`COST_CAP` 경보 `server/modules/cost/costAlert.ts`(real 활성 계정, 통화·강의 잡·코치 원가, $25 초과 날짜당 1건, `reviews/run` 끝에서 호출, 차단 없음). API-51 `GET /internal/summary?date=&kind=`(`server/internal/summary.ts`, `InternalSummary` 타입, 쓰기 0).
 - 2026-12-04 S5-3: 시험 `tests/server/caps/{buckets, limits, summary, costAlert}.test.ts`(+`tests/helpers/capFixtures.ts`), `tests/server/domain/liveCost.test.ts`에 구 앱 원본 `liveUsage.test.ts` 벡터 일치 시험. 문서 `docs/ARCHITECTURE.md` §18, README S5-3 절, `PROJECT_CONTEXT.md`. 게시 진입점(루트 `server.ts`·`index.html`)은 바꾸지 않았다.
+- 2026-12-04 S5-3: 끊긴 통화 녹음을 만들 때 버퍼 쓰기 대기열을 먼저 비우게 했다(`server/modules/call/endCall.ts` `buildRecordingFile`). 폴더가 아직 안 생긴 순간을 「소리 없음」으로 잘못 판정해 `endCall.test.ts` network drop이 가끔 실패하던 경쟁 상태(S5-3 전부터 존재)의 근본 수정.
