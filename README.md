@@ -220,3 +220,16 @@ real·test 계정을 따로 세는 하루 상한과 원가 경보입니다. 구�
 ```bash
 npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
 ```
+
+## S5-2 빠른 시작: prepare 지시서 캐시·마이크 8초 안내·첫 음성 계측
+
+통화 버튼부터 첫 AI 음성까지를 줄이는 단계입니다. 구조는 `docs/ARCHITECTURE.md` §19입니다.
+
+- `POST /api/calls/prepare`(API-09, 본문 `{}`) → `{instruction_tokens, cache_key}`. 홈이 서버 확인 뒤 부르고, 지시서를 서버 메모리에 10분 둡니다(Firestore 쓰기 0). 동의가 없으면 403, 하루 상한이면 429입니다.
+- 통화 시작(`POST /api/calls`) 때 계획 기준점·과 속도·완료 통화 수·인출 대상·목록이 prepare 뒤 바뀌었으면 캐시를 버리고 새로 조립합니다.
+- 홈 통화 버튼은 홈 응답과 prepare 결과가 오기 전에는 눌리지 않습니다. 마이크 권한이 8초 안에 허용되지 않으면 통화 화면에 안내가 뜹니다.
+- 통화 문서의 `t_first_audio_ms`(통화 발급부터 첫 AI 음성까지 ms)는 모든 통화에 기록됩니다. 3초 목표 대조는 실기기 실측으로 따로 합니다.
+
+```bash
+npm run typecheck && npm test
+```

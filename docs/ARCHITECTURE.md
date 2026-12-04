@@ -41,7 +41,7 @@ S1-1에서 만든 것은 굵게 표시했다. 나머지는 이후 단계에서 �
 | 모듈 | 소유하는 것 |
 | :--- | :--- |
 | `AccountModule` (`modules/account`) | Account, BetaInvite, PushSubscription |
-| `CallModule` (`modules/call`) | CallSession 통화 중 필드, WS 프록시, InstructionBuilder |
+| `CallModule` (`modules/call`) | CallSession 통화 중 필드, WS 프록시, InstructionBuilder, prepare 지시서 캐시(S5-2, 메모리) |
 | `ReviewModule` (`modules/review`) | 복기, Transcript, Progress, AskedPhrase, Mistake 편집 |
 | `LectureModule` (`modules/lecture`) | LectureJob, DailyLecture(`drive_*` 제외), `last_internal_run_at` |
 | `PlanModule` (`modules/plan`) | Plan, PlanChange, CoachMemory, CoachMessage, 코치 채팅 |
@@ -326,3 +326,17 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **`COST_CAP`**(E-20, TG 4512 7-3): `reviews/run`(API-42) 끝에서 `checkDailyCostCap`이 오늘 real 합계가 `GLOBAL_DAILY_COST_ALERT_USD=25`를 **넘으면**(25.00은 아님, 25.01은 경보) `ops_alerts/{date}_COST_CAP` 1건(이미 있으면 쓰기 0). test 계정 원가는 넣지 않는다. 차단·플래그는 없어서 새 통화·강의 생성은 계속 된다. 확인이 실패해도 잡 응답은 그대로다.
 - **API-51 `GET /internal/summary?date=&kind=`**(`server/internal/summary.ts`, 쓰기 0): `{date, kind, calls, cap_429_count, no_subscription_count, retrieval_missed_count, cost_usd}`. 기본 real, 날짜가 없으면 오늘(KST), 잘못된 질의 400, 비밀이 없거나 틀리면 404. `calls`는 그날 시작해 연결까지 간 통화(`live`·`ended`·`ended_interrupted`·`reviewed`), `no_subscription_count`는 그날 `delivery_skipped='no_subscription'` 강의 수, `cost_usd`는 위 원가 합계. 전송 시각·경로는 §3.6 #15 확인 대기라 조회 API만 있다(폴러·감시는 아직 부르지 않는다).
 - **시험**: `tests/server/caps/buckets.test.ts`(수용 1), `limits.test.ts`(수용 2·3·7, 동시 시작·동시 코치), `summary.test.ts`(수용 4, API-51), `costAlert.test.ts`(수용 6), `tests/server/domain/liveCost.test.ts`(수용 5, 원본 벡터).
+
+## 19. 빠른 시작: prepare 지시서 캐시·마이크 8초 안내·첫 음성 계측 (S5-2)
+
+- **흐름**: 홈 진입 → `GET /api/home`(14일 세션 쿠키를 서버가 미리 검증, 401이면 로그인) → 동의가 있으면 `POST /api/calls/prepare`(API-09) → 결과가 오면 통화 버튼을 연다. 통화 화면 버튼 → 마이크 권한 요청과 `POST /api/calls`(API-10)를 함께 시작 → WS init → `ready` 뒤 받아 둔 스트림으로 캡처.
+- **API-09 `POST /api/calls/prepare`**(`server/api/calls.ts`, `CallService.prepareCall`): 본문 `{}`(다른 키 400) → `200 {instruction_tokens, cache_key}`. 403 동의 없음, 429 `CAP_CALL_SEC`·`CAP_CALL_STARTS`(API-10과 같은 `callStartCap` 판정). Firestore 쓰기 0이라 429 건수(`cap_429_count`)는 여기서 세지 않고 API-10에서만 센다. 읽기: 계획·진도 각 1, 인출 대상 질의(`loadRetrievalTargets`)와 강의 날짜별 1.
+- **prepare 캐시**(`server/modules/call/prepareCache.ts`, 서버 메모리만, Firestore에 쓰지 않음):
+  - 키 = sha256(`curriculum_id`, 계산된 `next_lesson_index`, 마침 여부, 유효 과 수, Plan 기준점 `anchor_lesson_index`·`anchor_completed_calls`, `lessons_per_call`, `completed_calls`, 인출 대상 해시). 대상 해시 = sha256(대상 순서대로 `[mistake_id, natural_phrase]`).
+  - 사용자(uid)마다 마지막 prepare 한 건. 유지 10분(`PREPARE_CACHE_TTL_MS`, §6.3 [제안치]). 만료는 **조회할 때 시각 비교**(나이 ≥ 10분이면 만료, 9분 59.999초는 사용)로 판정하고 타이머로 지우지 않는다. 다른 사용자의 만료 항목은 `put` 때 시각 비교로 지운다.
+  - 같은 키가 10분 안에 다시 오면 `Llm.countTokens`를 다시 부르지 않는다.
+- **폐기 규칙**(API-10 통화 시작): 최신 계획·진도·대상으로 키를 다시 계산한다. 같으면 캐시 지시서(해시·토큰 그대로)를 쓰고, 다르면(`stale`: 기준점·속도·완료 수·목록 전환·대상만 바뀜) 또는 만료면(`expired`) 그 자리에서 버리고 새 과 지시서를 조립한다(`countTokens` 1회). prepare 없이 시작해도(`miss`) 예전처럼 조립한다. 결과는 `call_created` 로그의 `prepare_cache`(`hit`·`miss`·`expired`·`stale`). 그 뒤 init까지의 통화별 지시서 보관(`PREPARED_TTL_MS`)과 상태 전이·상한 판정은 S2-2 그대로다.
+- **통화 버튼**(`client/src/call/prewarm.ts` `callButtonState`, `Home.tsx`): 홈 응답 전, 동의 없음, prepare 진행 중이면 비활성(「서버 확인 중…」). prepare 403·429면 비활성 + 서버 문구. prepare가 그 밖의 이유(네트워크·5xx)로 실패하면 세션은 이미 확인됐으므로 버튼을 연다(API-10이 지시서를 직접 만든다). 401이면 로그인으로.
+- **마이크 8초 안내**(`client/src/call/micPermission.ts` `requestMicWithNotice`): `getUserMedia`가 8초(`MIC_PERMISSION_NOTICE_MS`, §6.3) 안에 허용·거부되지 않으면 정각 8초에 안내를 띄운다(7.9초까지 없음). 끝나면 안내를 내리고 타이머를 지운다. 브라우저 타이머다(서버 타이머 금지 규칙과 무관). 통화 화면은 버튼을 누른 순간 권한 요청을 시작해 서버 연결 대기와 겹친다(`audioCapture.ts`가 받아 둔 스트림을 쓴다).
+- **`t_first_audio_ms`**(E-09, `callService.ts` `CallRuntime`): 통화 발급(API-10 `started_at`, 버튼을 누른 직후 서버가 받은 시각)부터 첫 AI 음성을 클라이언트로 보낸 서버 시각까지(ms). 종료 트랜잭션(쓰기 수 그대로)이 모든 통화에 이 필드를 쓰고, 첫 음성 전에 끝난 통화는 `null`. 계측 훅으로 첫 음성 때 `call_first_audio` 로그(값 포함)를 남긴다. 버튼 클릭부터의 체감 3초 대조는 EL·찬식님 실측이다(이 단계에서 측정하지 않음).
+- **시험**: `tests/server/call/prepareCache.test.ts`(수용 1, 키·만료 경계·목록 전환·대상 해시만 바뀜·쓰기 0·403/429), `tests/server/call/wsProxy.test.ts`(수용 2, 실제 소켓과 종료 사유 6종·첫 음성 전 null), `tests/client/call/micPermission.test.ts`(수용 3·4).

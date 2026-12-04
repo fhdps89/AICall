@@ -43,6 +43,7 @@ const chunkBody: RequestHandler = (req: Request, res: Response, next: NextFuncti
 
 /**
  * 통화 API. 세션·CSRF·계정 로더 뒤에 /api 아래로 마운트한다.
+ *  - API-09 `POST /calls/prepare` `{}` → `200 {instruction_tokens, cache_key}`(S5-2): 403(동의 없음), 429 `CAP_*`(API-10과 같은 판정). 지시서를 미리 조립해 서버 메모리에 10분 둔다. Firestore 쓰기 0.
  *  - API-10 `POST /calls` `{}` → `201 {call_id}`: 403(동의 없음), 429 `CAP_CALL_SEC`(남은 60초 미만)·`CAP_CALL_STARTS`(9번째 시작, S5-3), 503 `MAINTENANCE`.
  *  - API-12 `POST /calls/:callId/end` `{reason:'user_hangup'}` → `200 {review:'reviewed'|'pending'}`: 404, 409.
  *  - API-13 `POST /calls/:callId/chunks`(바이너리 ≤1MB, `X-Chunk-Seq`) → 204: 404, 409(이미 복기됨), 413 `CHUNK_TOO_LARGE`. Firestore 쓰기 0.
@@ -52,6 +53,21 @@ const chunkBody: RequestHandler = (req: Request, res: Response, next: NextFuncti
 export function createCallsRouter(deps: AppDeps, calls: CallService | undefined): Router {
   const router = Router();
   const logOptions = { clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) };
+
+  router.post(
+    '/calls/prepare',
+    requireConsent,
+    wrap(async (req, res) => {
+      if (!EmptyBody.safeParse(req.body ?? {}).success) {
+        throw validationFailed();
+      }
+      if (!calls) {
+        throw callEngineUnavailable();
+      }
+      const result = await calls.prepareCall(requestDb(res, deps.db), accountOf(res));
+      res.status(200).json(result);
+    }),
+  );
 
   router.post(
     '/calls',

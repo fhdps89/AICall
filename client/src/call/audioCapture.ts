@@ -10,7 +10,14 @@ import { downsampleTo16kHz } from './downsample';
  */
 export const SILENCE_GATE_ENABLED = false;
 
+/** 마이크 요청 조건. 통화 화면이 버튼을 누른 순간 먼저 요청할 때도 같은 값을 쓴다(S5-2). */
+export const MIC_CONSTRAINTS: MediaStreamConstraints = {
+  audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+};
+
 export interface AudioCaptureOptions {
+  /** 이미 받아 둔 마이크 스트림(S5-2: 연결 대기와 권한 요청을 겹친다). 없으면 여기서 요청한다. */
+  stream?: MediaStream;
   /** 캡처 콜백마다 부른다. false면 이 프레임을 버린다(에코 게이트·연결 상태). */
   isGateOpen: () => boolean;
   /** 16kHz Int16 프레임 하나. */
@@ -26,9 +33,7 @@ export interface AudioCapture {
 }
 
 export async function startAudioCapture(options: AudioCaptureOptions): Promise<AudioCapture> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+  const stream = options.stream ?? (await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS));
   // 샘플레이트를 강제하지 않는다(기기 기본값). 16kHz 변환은 downsampleTo16kHz가 한다.
   const ctx = new AudioContext();
   const source = ctx.createMediaStreamSource(stream);

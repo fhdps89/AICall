@@ -5,7 +5,7 @@ import { SESSION_COOKIE_NAME, SESSION_MAX_AGE_SEC } from '../../../server/config
 import { newUlid } from '../../../server/lib/ulid.js';
 import { CALL_WS_CLOSE, CALL_WS_PATH, type ClientWsEvent } from '../../../shared/types/ws.js';
 import { createTestEnv, TEST_ALLOWED_ORIGIN, type TestEnv } from '../../helpers/createTestEnv.js';
-import { readCall, seedCall, seedCallReadyAccount } from '../../helpers/callFixtures.js';
+import { readCall, seedCall, seedCallReadyAccount, seedUsage, startLiveCall } from '../../helpers/callFixtures.js';
 
 const NOW = '2026-12-03T01:00:00.000Z';
 
@@ -231,5 +231,112 @@ describe('client closes while the engine is still connecting', () => {
     expect(session.end_reason).toBe('user_hangup');
     deps.createLiveEngine = original;
     await request.close();
+  });
+});
+
+describe('S5-2 acceptance 2: t_first_audio_ms is recorded on every call', () => {
+  it('over the real socket: POST at t0, first AI audio at t0+1500ms → t_first_audio_ms = 1500 after hangup, and a call_first_audio log line', async () => {
+    const env = createTestEnv({ now: NOW });
+    const account = await seedCallReadyAccount(env);
+    const server = await boot(env);
+    const request = await env.authedRequest(account.uid);
+    const t0 = env.clock.now().getTime();
+    const { call_id: callId } = (await (await request.post('/api/calls', {})).json()) as { call_id: string };
+    env.clock.set(t0 + 700);
+    const client = connect(`${server.wsUrl}${CALL_WS_PATH}`, { Origin: TEST_ALLOWED_ORIGIN, Cookie: cookieFor(env, account.uid) });
+    let binaryFrames = 0;
+    client.ws.on('message', (_data, isBinary) => {
+      if (isBinary) binaryFrames += 1;
+    });
+    await client.opened;
+    client.ws.send(JSON.stringify({ type: 'init', call_id: callId }));
+    await until(() => client.events.some((event) => event.type === 'ready'));
+    env.clock.set(t0 + 1500);
+    await env.liveEngines[0]?.playTurn({ prompt_token_count: 1_000_000, audio_bytes: 4800 });
+    await until(() => binaryFrames > 0);
+    env.clock.set(t0 + 20_000);
+    client.ws.close(CALL_WS_CLOSE.NORMAL);
+    await client.closed;
+    await until(() => env.calls.runtimeFor(account.uid) === undefined);
+    const session = await readCall(env, account.uid, callId);
+    expect(session).toMatchObject({ status: 'ended', end_reason: 'user_hangup', t_first_audio_ms: 1500 });
+    const hook = env.logs.map((line) => JSON.parse(line) as Record<string, unknown>).find((line) => line.stage === 'call_first_audio');
+    expect(hook).toMatchObject({ call_id: callId, t_first_audio_ms: 1500 });
+    await request.close();
+  });
+
+  type Ending = 'user_hangup' | 'network_drop' | 'limit_reached' | 'engine_error' | 'reconnect_exhausted' | 'instruction_missing';
+  const endings: Ending[] = ['user_hangup', 'network_drop', 'limit_reached', 'engine_error', 'reconnect_exhausted', 'instruction_missing'];
+
+  for (const ending of endings) {
+    it(`${ending}: the end transaction writes the measured value (audio at +1200ms)`, async () => {
+      const env = createTestEnv({ now: NOW });
+      const account = await seedCallReadyAccount(env);
+      if (ending === 'limit_reached') await seedUsage(env, account.uid, '2026-12-03', { used: 1800 - 90 });
+      if (ending === 'reconnect_exhausted') env.queueLiveScripts({ connections: [{}, ...Array.from({ length: 5 }, () => ({ fail: true }))] });
+      if (ending === 'instruction_missing') env.queueLiveScripts({ connections: [{ turns: [{ prompt_token_count: 1, audio_bytes: 4800 }] }] });
+      const t0 = env.clock.now().getTime();
+      const call = await startLiveCall(env, account);
+      env.clock.set(t0 + 1200);
+      if (ending === 'instruction_missing') {
+        await call.engine.playTurn();
+      } else {
+        await call.engine.playTurn({ prompt_token_count: 1_000_000, audio_bytes: 4800, ...(ending === 'engine_error' ? { resume_handle: null } : {}) });
+      }
+      await call.runtime.settled();
+      expect(call.channel.audio.length).toBeGreaterThan(0);
+      switch (ending) {
+        case 'user_hangup':
+          await call.frameAt(30);
+          call.runtime.onClientClose(CALL_WS_CLOSE.NORMAL);
+          break;
+        case 'network_drop':
+          await call.frameAt(30);
+          call.runtime.onClientClose(1006);
+          break;
+        case 'limit_reached':
+          await call.frameAt(95);
+          break;
+        case 'engine_error':
+        case 'reconnect_exhausted':
+          await call.frameAt(30);
+          await call.engine.dropConnection();
+          break;
+        case 'instruction_missing':
+          break;
+      }
+      await call.runtime.settled();
+      const session = await readCall(env, account.uid, call.callId);
+      expect(session.end_reason).toBe(ending);
+      expect(session.t_first_audio_ms).toBe(1200);
+    });
+  }
+
+  it('a call that ends before any AI audio still gets the field written (null), not left out', async () => {
+    const env = createTestEnv({ now: NOW });
+    const account = await seedCallReadyAccount(env);
+    const call = await startLiveCall(env, account);
+    await call.frameAt(5);
+    call.runtime.onClientClose(CALL_WS_CLOSE.NORMAL);
+    await call.runtime.settled();
+    const session = await readCall(env, account.uid, call.callId);
+    expect(session.status).toBe('ended');
+    expect(session).toHaveProperty('t_first_audio_ms', null);
+    expect(session.ended_at).not.toBeNull();
+  });
+
+  it('the value is the server clock of the first forwarded AI audio minus started_at (2999 ms here), later audio does not move it', async () => {
+    const env = createTestEnv({ now: NOW });
+    const account = await seedCallReadyAccount(env);
+    const t0 = env.clock.now().getTime();
+    const call = await startLiveCall(env, account);
+    env.clock.set(t0 + 2999);
+    await call.engine.playTurn({ prompt_token_count: 1_000_000 });
+    env.clock.set(t0 + 4000);
+    await call.engine.playTurn({ prompt_token_count: 1_000_000 });
+    env.clock.set(t0 + 5000);
+    call.runtime.onClientClose(CALL_WS_CLOSE.NORMAL);
+    await call.runtime.settled();
+    expect((await readCall(env, account.uid, call.callId)).t_first_audio_ms).toBe(2999);
   });
 });

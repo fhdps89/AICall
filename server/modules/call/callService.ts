@@ -1,5 +1,6 @@
 import { Timestamp } from 'firebase-admin/firestore';
 import type { AccountKind, CurriculumId, KstDate } from '../../../shared/types/common.js';
+import type { PrepareCallResponse } from '../../../shared/types/api.js';
 import type { Account, CallSession, CallStatus, EndReason, Mistake } from '../../../shared/types/entities.js';
 import { CALL_WS_CLOSE, type ClientWsEvent } from '../../../shared/types/ws.js';
 import type { Clock } from '../../adapters/clock.js';
@@ -7,6 +8,7 @@ import type { Llm } from '../../adapters/llm.js';
 import type { BuiltInstruction, LiveEngine, LiveEvent, LiveStreamHandle } from '../../adapters/liveEngine.js';
 import { CALL_REMAINING_NOTICE_SEC } from '../../config/caps.js';
 import { loadCurriculum } from '../../domain/curricula.js';
+import { nextLessonIndex } from '../../domain/lessonPace.js';
 import { assertTransition, InvalidTransitionError } from '../../domain/stateMachines.js';
 import { raiseOpsAlert } from '../../internal/opsAlerts.js';
 import { assertOwnedKeys, txCreateValidated, txUpdateValidated, type Db, type DbTransaction } from '../../lib/firestore.js';
@@ -34,13 +36,15 @@ import { noteCap429 } from '../caps/cap429.js';
 import { callStartCap, type CapCode } from '../caps/limits.js';
 import type { AudioBufferStore, CallAudioBuffer } from './audioBuffer.js';
 import { HeartbeatTracker, writeHeartbeat } from './heartbeat.js';
-import { buildInstruction } from './instructionBuilder.js';
+import { buildInstruction, type InstructionLesson } from './instructionBuilder.js';
 import { buildNudgeText, buildWrapUpText, NudgeSchedule } from './nudgeSchedule.js';
 import { callDocPath, SYSTEM_STATE_MAIN_PATH } from './paths.js';
+import { PrepareCache, prepareCacheKey, retrievalTargetsHash, type PrepareKeyParts, type PrepareLookup } from './prepareCache.js';
 import { loadRetrievalTargets, loadTargetsByIds } from './retrievalTargets.js';
 
 /**
  * CallModule 본체(S2-2). 통화 한 건의 수명:
+ *   POST /api/calls/prepare(API-09, S5-2): 동의 → 하루 상한(429, 쓰기 0) → 지시서 사전 조립(countTokens) → 메모리 캐시(10분, `prepareCache.ts`)
  *   POST /api/calls(API-10): 동의 → 유지보수(503) → 하루 상한(429 `CAP_CALL_SEC`·`CAP_CALL_STARTS`, 건수는 `cap_429_count`) → 대상 선택 → 지시서 → `created` 문서 + `call_starts` +1 (쓰기 2)
  *   WS init(API-11): 소유·상태·동의·상한 재확인 → `connecting`(쓰기 1) → 엔진 연결 → `live`(쓰기 1, 첫 하트비트 포함)
  *   통화 중: 받은 프레임·이벤트 시각으로 하트비트·인출 유도·마무리 유도·상한 종료를 판정(타이머 없음)
@@ -90,6 +94,20 @@ export interface InjectedTurn {
   offset_ms: number;
 }
 
+/** 지시서 입력(계획·진도·목록·대상)과 그것으로 계산한 prepare 캐시 키. */
+interface CallInputs {
+  curriculumId: CurriculumId;
+  lessons: readonly InstructionLesson[];
+  plan: ReturnType<typeof PlanSchema.parse>;
+  progress: ReturnType<typeof ProgressSchema.parse>;
+  targets: Mistake[];
+  parts: PrepareKeyParts;
+  key: string;
+}
+
+/** API-09 응답(`{instruction_tokens, cache_key}`). */
+export type PrepareResult = PrepareCallResponse;
+
 interface PreparedCall {
   uid: string;
   instruction: BuiltInstruction;
@@ -118,15 +136,59 @@ async function txReadStatus(tx: DbTransaction, path: string): Promise<CallStatus
 
 export class CallService {
   private readonly prepared = new Map<string, PreparedCall>();
+  /** API-09 prepare 지시서 캐시(S5-2). uid당 한 건, 10분, 조회 때 시각 비교. */
+  readonly prepareCache: PrepareCache;
   /** uid → 진행 중인 통화(이 프로세스). 같은 사용자의 동시 통화를 막아 하루 상한을 지킨다. */
   private readonly active = new Map<string, CallRuntime | 'starting'>();
 
-  constructor(readonly deps: CallDeps) {}
+  constructor(readonly deps: CallDeps) {
+    this.prepareCache = new PrepareCache(deps.clock);
+  }
 
   /** 진행 중인 통화(시험용). */
   runtimeFor(uid: string): CallRuntime | undefined {
     const entry = this.active.get(uid);
     return entry instanceof CallRuntime ? entry : undefined;
+  }
+
+  /**
+   * API-09(S5-2). 홈이 서버 확인(세션·홈)을 마친 뒤 부른다. 지시서를 미리 조립해 메모리 캐시에 둔다. Firestore 쓰기 0.
+   * 403(동의 없음)·429(하루 상한, API-10과 같은 판정). 429 건수(`cap_429_count`)는 쓰기 0 계약이라 여기서 세지 않고 API-10에서만 센다.
+   * 같은 키가 10분 안에 있으면 `countTokens`를 다시 부르지 않는다.
+   */
+  async prepareCall(db: Db, account: Account): Promise<PrepareResult> {
+    assertConsent(account);
+    const now = this.deps.clock.now();
+    const cap = callStartCap(capBucketOf(account.kind), await readUsage(db, account.uid, kstDate(now)));
+    if (cap !== null) {
+      throw callCapError(cap);
+    }
+    const inputs = await this.loadInputs(db, account.uid, account.active_curriculum, now);
+    const found = this.prepareCache.lookup(account.uid, inputs.key);
+    let tokens: number;
+    if (found.status === 'hit') {
+      tokens = found.entry.instruction.tokens;
+    } else {
+      const instruction = await this.buildFromInputs(inputs);
+      this.prepareCache.put(account.uid, {
+        key: inputs.key,
+        parts: inputs.parts,
+        instruction,
+        targets: inputs.targets,
+        preparedMs: now.getTime(),
+      });
+      tokens = instruction.tokens;
+    }
+    log(
+      {
+        stage: 'call_prepare',
+        status: 'ok',
+        account_kind: account.kind,
+        extra: { cache: found.status, instruction_tok: tokens, next_lesson_index: inputs.parts.next_lesson_index },
+      },
+      logOptions(this.deps),
+    );
+    return { instruction_tokens: tokens, cache_key: inputs.key };
   }
 
   /**
@@ -150,8 +212,11 @@ export class CallService {
       throw callCapError(precheck);
     }
 
-    const targets = await loadRetrievalTargets(db, account.uid, now);
-    const instruction = await this.buildFor(db, account.uid, account.active_curriculum, targets);
+    // S5-2: 최신 계획·진도·대상으로 prepare 키를 다시 계산한다. 같으면 캐시 지시서를 쓰고, 다르거나 만료면 버리고 새로 조립한다.
+    const inputs = await this.loadInputs(db, account.uid, account.active_curriculum, now);
+    const cached: PrepareLookup = this.prepareCache.lookup(account.uid, inputs.key);
+    const targets = inputs.targets;
+    const instruction = cached.status === 'hit' ? cached.entry.instruction : await this.buildFromInputs(inputs);
     const callId = newUlid(this.deps.clock);
     const ts = Timestamp.fromDate(now);
     assertTransition('SM-1', null, 'created');
@@ -201,7 +266,7 @@ export class CallService {
         status: 'ok',
         call_id: callId,
         account_kind: account.kind,
-        extra: { retrieval_targets: targets.length, instruction_tokens: instruction.tokens },
+        extra: { retrieval_targets: targets.length, instruction_tokens: instruction.tokens, prepare_cache: cached.status },
       },
       logOptions(this.deps),
     );
@@ -312,21 +377,48 @@ export class CallService {
     });
   }
 
-  private async buildFor(db: Pick<Db, 'get'>, uid: string, curriculumId: CurriculumId, targets: readonly Mistake[]): Promise<BuiltInstruction> {
-    const [planDoc, progressDoc] = await Promise.all([db.get(planDocPath(uid, curriculumId)), db.get(progressDocPath(uid, curriculumId))]);
+  /** 통화 지시서 입력을 읽고(계획·진도 각 1, 대상 질의) prepare 캐시 키를 계산한다. 쓰기 0. */
+  private async loadInputs(db: Pick<Db, 'get' | 'list'>, uid: string, curriculumId: CurriculumId, now: Date): Promise<CallInputs> {
+    const [planDoc, progressDoc, targets] = await Promise.all([
+      db.get(planDocPath(uid, curriculumId)),
+      db.get(progressDocPath(uid, curriculumId)),
+      loadRetrievalTargets(db, uid, now),
+    ]);
     const plan = PlanSchema.parse(planDoc);
     const progress = ProgressSchema.parse(progressDoc);
     // TODO(S5b-1): 끼워 넣은 사용자 주제(custom_topics)를 합친 유효 목록. 그 전에는 custom_topics가 항상 비어 있어 기본 목록과 같다.
     const lessons = loadCurriculum(curriculumId);
+    const pace = nextLessonIndex(plan, progress, Math.max(1, lessons.length));
+    const parts: PrepareKeyParts = {
+      curriculum_id: curriculumId,
+      next_lesson_index: pace.index,
+      lesson_completed: pace.completed,
+      lesson_count: lessons.length,
+      anchor_lesson_index: plan.anchor_lesson_index,
+      anchor_completed_calls: plan.anchor_completed_calls,
+      lessons_per_call: plan.lessons_per_call,
+      completed_calls: progress.completed_calls,
+      targets_hash: retrievalTargetsHash(targets),
+    };
+    return { curriculumId, lessons, plan, progress, targets, parts, key: prepareCacheKey(parts) };
+  }
+
+  private buildFromInputs(inputs: Pick<CallInputs, 'lessons' | 'plan' | 'progress' | 'targets'>): Promise<BuiltInstruction> {
     return buildInstruction(
       {
-        lessons,
-        plan,
-        progress,
-        retrieval_goals: targets.map((target) => ({ mistake_id: target.mistake_id, target_phrase_en: target.natural_phrase })),
+        lessons: inputs.lessons,
+        plan: inputs.plan,
+        progress: inputs.progress,
+        retrieval_goals: inputs.targets.map((target) => ({ mistake_id: target.mistake_id, target_phrase_en: target.natural_phrase })),
       },
       { llm: this.deps.llm },
     );
+  }
+
+  private async buildFor(db: Pick<Db, 'get'>, uid: string, curriculumId: CurriculumId, targets: Mistake[]): Promise<BuiltInstruction> {
+    const [planDoc, progressDoc] = await Promise.all([db.get(planDocPath(uid, curriculumId)), db.get(progressDocPath(uid, curriculumId))]);
+    // TODO(S5b-1): 유효 목록(custom_topics 포함). 위 loadInputs와 같다.
+    return this.buildFromInputs({ lessons: loadCurriculum(curriculumId), plan: PlanSchema.parse(planDoc), progress: ProgressSchema.parse(progressDoc), targets });
   }
 
   private rememberPrepared(callId: string, prepared: PreparedCall): void {
@@ -418,6 +510,14 @@ export class CallRuntime {
     this.callId = init.callId;
     this.limit = new CallLimitTracker(init.remainingAtStartSec);
     this.schedule = new NudgeSchedule(init.targets.length);
+  }
+
+  /**
+   * `t_first_audio_ms`(E-09): 통화 발급(API-10 `started_at`, 버튼을 누른 직후 서버가 받은 시각)부터 첫 AI 음성을 클라이언트로 보낸 시각까지.
+   * 첫 음성 전에 끝난 통화는 null을 쓴다(종료 트랜잭션이 늘 이 필드를 쓴다).
+   */
+  private firstAudioMsValue(): number | null {
+    return this.firstAudioMs === null ? null : Math.max(0, this.firstAudioMs - this.init.startedAt.getTime());
   }
 
   get status(): 'connecting' | 'live' | 'ended' {
@@ -585,6 +685,17 @@ export class CallRuntime {
   private forwardAudio(pcm24k: Uint8Array, now: Date): void {
     if (this.firstAudioMs === null) {
       this.firstAudioMs = now.getTime();
+      // S5-2 계측 훅: 통화 문서는 종료 트랜잭션에서 한 번만 쓴다(쓰기 추가 없음). 값은 로그로도 바로 남긴다.
+      log(
+        {
+          stage: 'call_first_audio',
+          status: 'ok',
+          call_id: this.callId,
+          account_kind: this.init.accountKind,
+          extra: { t_first_audio_ms: this.firstAudioMsValue() },
+        },
+        logOptions(this.deps),
+      );
     }
     this.buffer?.appendAi(pcm24k, now.getTime());
     this.init.channel.sendAudio(pcm24k);
@@ -690,7 +801,7 @@ export class CallRuntime {
           end_reason: finalReason,
           ended_at: Timestamp.fromDate(now),
           duration_sec: durationSec,
-          t_first_audio_ms: this.firstAudioMs === null ? null : Math.max(0, this.firstAudioMs - this.init.startedAt.getTime()),
+          t_first_audio_ms: this.firstAudioMsValue(),
           live_cost_usd: costUsd,
         };
         assertOwnedKeys(patch, CALL_OWNED_FIELDS);
