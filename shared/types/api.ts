@@ -96,6 +96,12 @@ export interface InternalSummary {
   cost_usd: number;
 }
 
+/** API-09 응답(S5-2). `cache_key`는 계산된 과 위치·Plan 기준점·속도·완료 수·인출 대상 해시로 만든 sha256 hex다. */
+export interface PrepareCallResponse {
+  instruction_tokens: number;
+  cache_key: string;
+}
+
 /** API-12 응답. 120초 안에 복기까지 끝나면 `reviewed`, 아니면 `pending`(`reviews/run`이 마무리). */
 export interface EndCallResponse {
   review: 'reviewed' | 'pending';

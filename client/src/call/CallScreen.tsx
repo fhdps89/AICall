@@ -6,13 +6,14 @@ import { ApiRequestError, api, readCsrfToken } from '../lib/api';
 import { navigate } from '../lib/router';
 import { finalizeCall, type FrameStore } from './chunkBackup';
 import { createIndexedDbFrameStore } from './chunkBackupIdb';
-import { startAudioCapture, type AudioCapture } from './audioCapture';
+import { MIC_CONSTRAINTS, startAudioCapture, type AudioCapture } from './audioCapture';
 import { createAudioPlayback, type AudioPlayback } from './audioPlayback';
 import { encodeAudioFrame } from './downsample';
 import { createEchoGate, onAiAudio, onTurnComplete, setMuted, shouldSendMic } from './echoGate';
+import { MIC_PERMISSION_DENIED_KO, MIC_PERMISSION_NOTICE_KO, requestMicWithNotice } from './micPermission';
 
 // 통화 화면(/call). 서버 프록시 WS 단일 경로만 쓴다(직접 연결·폴백 없음). 통화 중 WebSpeech는 쓰지 않는다.
-// 순서: POST /api/calls → WS /ws/call(쿼리 문자열 없음, 인증은 세션 쿠키) → init → ready 뒤 마이크 → 1000으로 닫으면 끊기.
+// 순서: 버튼(마이크 권한 요청을 함께 시작, 8초 안에 안 끝나면 안내) → POST /api/calls → WS /ws/call(쿼리 문자열 없음, 인증은 세션 쿠키) → init → ready 뒤 마이크 캡처 → 1000으로 닫으면 끊기.
 
 // 통화가 끝나면 브라우저 백업을 올리고(API-13) 종료 처리를 요청한다(API-12). 서버 상태를 확인한 뒤에만 백업을 지운다.
 const backupTransport = {
@@ -69,6 +70,7 @@ export function CallScreen() {
   const [message, setMessage] = useState<string | null>(null);
   const [remainingSec, setRemainingSec] = useState<number | null>(null);
   const [muted, setMutedState] = useState(false);
+  const [micNotice, setMicNotice] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captureRef = useRef<AudioCapture | null>(null);
@@ -78,6 +80,17 @@ export function CallScreen() {
   const endedRef = useRef(false);
   const backupRef = useRef<FrameStore | null>(null);
   const callIdRef = useRef<string | null>(null);
+  const micRef = useRef<Promise<MediaStream> | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
+
+  /** 마이크 요청을 끊고(8초 안내 타이머 해제) 받아 둔 스트림을 닫는다. 늦게 허용돼도 그 트랙을 닫는다. 두 번 불러도 된다. */
+  const releaseMic = (): void => {
+    micAbortRef.current?.abort();
+    micAbortRef.current = null;
+    const pending = micRef.current;
+    micRef.current = null;
+    void pending?.then((stream) => stream.getTracks().forEach((track) => track.stop())).catch(() => undefined);
+  };
 
   const cleanup = (): void => {
     const capture = captureRef.current;
@@ -86,6 +99,8 @@ export function CallScreen() {
     const playback = playbackRef.current;
     playbackRef.current = null;
     void playback?.close();
+    releaseMic();
+    setMicNotice(false);
   };
 
   useEffect(
@@ -97,8 +112,17 @@ export function CallScreen() {
   );
 
   const startMic = async (ws: WebSocket): Promise<void> => {
+    const pending = micRef.current;
+    // 권한을 기다리는 사이 통화가 끝났거나(소켓 닫힘·화면 떠남) 새 통화가 시작됐으면 캡처를 열지 않는다.
+    const stale = (): boolean => wsRef.current !== ws || ws.readyState !== WebSocket.OPEN || micRef.current !== pending;
     try {
-      captureRef.current = await startAudioCapture({
+      const stream = await (pending ?? Promise.reject(new Error('mic_not_requested')));
+      if (stale()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      const capture = await startAudioCapture({
+        stream,
         isGateOpen: () => shouldSendMic(gateRef.current, performance.now(), ws.readyState === WebSocket.OPEN),
         onFrame: (pcm16) => {
           ws.send(encodeAudioFrame(seqRef.current, pcm16));
@@ -107,8 +131,14 @@ export function CallScreen() {
           seqRef.current = (seqRef.current + 1) >>> 0;
         },
       });
+      if (stale()) {
+        void capture.stop();
+        return;
+      }
+      captureRef.current = capture;
     } catch {
-      setMessage('마이크를 쓸 수 없어요. 브라우저의 마이크 권한을 확인해 주세요.');
+      if (stale()) return;
+      setMessage(MIC_PERMISSION_DENIED_KO);
       ws.close(CALL_WS_CLOSE.NORMAL, 'mic_unavailable');
     }
   };
@@ -143,12 +173,26 @@ export function CallScreen() {
     gateRef.current = createEchoGate();
     // 사용자 동작 안에서, 네트워크 대기 전에 재생 컨텍스트를 만든다(자동 재생 정책).
     playbackRef.current = createAudioPlayback();
+    // S5-2: 마이크 권한 요청을 서버 연결과 겹친다. 8초 안에 허용·거부가 없으면 안내를 띄운다.
+    setMicNotice(false);
+    releaseMic();
+    const abort = new AbortController();
+    micAbortRef.current = abort;
+    const mic = requestMicWithNotice(() => navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS), {
+      onSlow: () => setMicNotice(true),
+      onSettled: () => setMicNotice(false),
+      signal: abort.signal,
+    });
+    mic.catch(() => undefined);
+    micRef.current = mic;
     let callId: string;
     try {
       callId = (await api<{ call_id: string }>('/api/calls', { method: 'POST', body: {} })).call_id;
     } catch (error) {
       void playbackRef.current.close();
       playbackRef.current = null;
+      releaseMic();
+      setMicNotice(false);
       setPhase('idle');
       if (error instanceof ApiRequestError && error.status === 401) {
         navigate('/login');
@@ -198,6 +242,7 @@ export function CallScreen() {
       <h1>통화</h1>
       {remainingSec !== null && <p>오늘 남은 통화 시간 {formatSec(remainingSec)}</p>}
       {message !== null && <p role="status">{message}</p>}
+      {micNotice && <p role="alert">{MIC_PERMISSION_NOTICE_KO}</p>}
       {phase === 'idle' || phase === 'ended' ? (
         <button type="button" onClick={() => void start()}>
           {phase === 'ended' ? '다시 걸기' : '통화 시작'}
