@@ -50,7 +50,7 @@ export function createHomeRouter(deps: Pick<AppDeps, 'db' | 'clock'>): Router {
         active_curriculum: curriculumId,
         next_lesson_index: pace.index,
         lesson_title_en: title,
-        // TODO(S4-3): 오늘 강의 요약. 강의 단계 전까지 null.
+        // 홈 lecture_today 연결은 S4-3 범위 밖이다. 연결하기 전까지 null.
         lecture_today: null,
         // S2-2 하루 통화 상한: 상한 - (사용분 - 보상분). 시작 횟수 상한은 S5-3.
         usage_remaining_sec: remainingCallSec(dailyCallLimitSec(account.kind), usage),

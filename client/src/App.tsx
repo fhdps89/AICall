@@ -19,7 +19,7 @@ export function App() {
   }
   const lectureMatch = /^\/lecture\/(\d{4}-\d{2}-\d{2})$/.exec(path);
   if (lectureMatch?.[1]) {
-    return <Lecture date={lectureMatch[1]} />;
+    return <Lecture key={lectureMatch[1]} date={lectureMatch[1]} />;
   }
   switch (path) {
     case '/':
