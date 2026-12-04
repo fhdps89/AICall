@@ -1,4 +1,5 @@
 import type { Server } from 'node:http';
+import type { Express } from 'express';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SystemClock, type Clock } from './adapters/clock.js';
@@ -6,6 +7,7 @@ import { createGoogleDriveStore, probeDriveAuth } from './adapters/drive/createD
 import type { DriveStore } from './adapters/drive/types.js';
 import type { AppDeps } from './api/deps.js';
 import { createApp, createCallService } from './app.js';
+import type { CallService } from './modules/call/callService.js';
 import {
   assertEncoderAvailableOrExit,
   assertRequiredSecretsOrExit,
@@ -49,7 +51,19 @@ function resolvePort(env: EnvMap, port: number | undefined): number {
  * 드라이브 비밀 3개(S1-4)와 VAPID 3개(S5-1)는 이 새 서버 경로에서만 필수다. 게시 진입점(루트 server.ts)과 공용 `server/config/env.ts`의 S0-1 목록은 바꾸지 않는다.
  * 비밀이 있어도 갱신 토큰이 거부되면(`about.get` 확인) 기동을 거부한다. 일시 장애는 기동을 막지 않는다.
  */
-export async function startServer(options: StartServerOptions): Promise<Server | undefined> {
+/** 기동 검사를 통과한 새 서버 구성(아직 listen 전). 게시 진입점(루트 `server.ts`)이 화면과 함께 묶을 때 쓴다. */
+export interface PreparedServer {
+  app: Express;
+  deps: AppDeps;
+  callService: CallService | undefined;
+  version: string;
+}
+
+/**
+ * 기동 검사(필수 비밀·인코더·드라이브 인증)를 하고 앱을 만든다. listen은 하지 않는다.
+ * 검사에 실패하면 `exit(1)`을 부르고 undefined를 돌려준다. 게시 진입점은 끝내지 않는 `exit`를 넘겨 실패를 받아 시험 안내로 남는다.
+ */
+export async function prepareServer(options: StartServerOptions): Promise<PreparedServer | undefined> {
   const { env, exit, clock, sink } = options;
   const logOptions = { clock, sink };
   // 비밀 검사 전에 읽는다. 실패 로그에도 어떤 빌드인지 남기기 위해서다(readVersion은 던지지 않는다).
@@ -93,7 +107,17 @@ export async function startServer(options: StartServerOptions): Promise<Server |
   // 통화 서비스는 HTTP(API-10)와 WS(API-11)가 같은 인스턴스를 쓴다.
   const callService = createCallService(deps);
   const app = createApp({ version, deps, ...(callService ? { callService } : {}) });
-  const port = resolvePort(env, options.port);
+  return { app, deps, callService, version };
+}
+
+export async function startServer(options: StartServerOptions): Promise<Server | undefined> {
+  const prepared = await prepareServer(options);
+  if (!prepared) {
+    return undefined;
+  }
+  const { app, deps, callService, version } = prepared;
+  const logOptions = { clock: options.clock, sink: options.sink };
+  const port = resolvePort(options.env, options.port);
 
   const server = await new Promise<Server>((resolve, reject) => {
     const listening = app.listen(port, () => {
