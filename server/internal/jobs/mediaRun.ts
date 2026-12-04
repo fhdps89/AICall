@@ -111,7 +111,7 @@ export async function runMediaJob(deps: MediaDeps, budgetMs: number, processor?:
 }
 
 /** 요청 하나의 Db(계측)와 경보 함수를 묶은 미디어 의존성. */
-export function createMediaDeps(deps: AppDeps, db: Db): MediaDeps {
+export function createMediaDeps(deps: Pick<AppDeps, 'drive' | 'clock' | 'driveGuard' | 'sink' | 'driveRootFolderId'>, db: Db): MediaDeps {
   return {
     db,
     drive: deps.drive,

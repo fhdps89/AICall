@@ -88,7 +88,7 @@ describe('acceptance 8: withdrawal and the call-API guard', () => {
 
   /** S2-2 전까지 통화 API가 없으므로, 같은 인증 체인 + requireConsent를 단 시험용 통화 시작 라우트를 둔다. */
   async function appWithCallStub(env: ReturnType<typeof createTestEnv>): Promise<string> {
-    const deps = { db: env.store, auth: env.auth, clock: env.clock };
+    const deps = { db: env.store, auth: env.auth, clock: env.clock, drive: env.drive, driveGuard: env.driveGuard };
     const app = express();
     app.use(express.json());
     app.use('/api', ...createAuthChain(deps), createAccountRouter(deps));
