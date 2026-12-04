@@ -8,3 +8,5 @@ spikes/golden/
 *.wav
 *.log
 .DS_Store
+__pycache__/
+ops/config.json

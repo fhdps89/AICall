@@ -1,4 +1,4 @@
-import express, { Router, type RequestHandler } from 'express';
+import express, { Router, type Request, type RequestHandler, type Response } from 'express';
 import type { AppDeps } from '../api/deps.js';
 import { ApiHttpError, notFound, wrap } from '../api/errors.js';
 import { safeSecretEqual } from '../lib/crypto.js';
@@ -7,11 +7,30 @@ import { INTERNAL_AUTH_FAILURE_LIMIT, InternalAuthFailureTracker } from './authF
 import { betaInvitesHandler } from './betaInvites.js';
 import { mediaRunHandler } from './jobs/mediaRun.js';
 import { lecturesRunHandler } from './jobs/lecturesRun.js';
+import { preflightHandler } from './jobs/preflight.js';
 import { reviewsRunHandler } from './jobs/reviewsRun.js';
 import { raiseOpsAlert } from './opsAlerts.js';
+import { alertsHandler } from './alerts.js';
+import { statusHandler } from './status.js';
+import { requestDb } from '../api/context.js';
+import { markInternalRun } from '../modules/lecture/systemState.js';
 import { testAccountsHandler } from './testAccounts.js';
 
 export const INTERNAL_SECRET_HEADER = 'x-internal-secret';
+
+type JobHandler = (req: Request, res: Response) => Promise<void>;
+
+/**
+ * `/internal/jobs/*` 공통(§5.2): 호출마다 `SystemState.last_internal_run_at`을 갱신하고(폴러 생존 신호), 유지보수 모드면 503 `MAINTENANCE`로 끝낸다.
+ * 갱신은 유지보수 중에도 한다(폴러가 살아 있다는 사실은 유지보수와 무관하다).
+ */
+export function internalJob(deps: AppDeps, handler: JobHandler): JobHandler {
+  return async (req, res) => {
+    const mark = await markInternalRun(requestDb(res, deps.db), deps.clock);
+    if (mark.maintenance) throw new ApiHttpError(503, 'MAINTENANCE', '유지보수 중입니다.');
+    await handler(req, res);
+  };
+}
 
 /**
  * `X-Internal-Secret` 검사 공통 미들웨어(상수 시간 비교). 헤더가 없거나 틀리면 존재 자체를 숨기려고 404로 응답한다.
@@ -56,10 +75,15 @@ export function createInternalRouter(deps: AppDeps): Router {
   router.use(express.json({ limit: '16kb' }));
   router.post('/test-accounts', wrap(testAccountsHandler(deps)));
   router.post('/beta-invites', wrap(betaInvitesHandler(deps)));
-  router.post('/jobs/media/run', wrap(mediaRunHandler(deps)));
+  router.post('/jobs/media/run', wrap(internalJob(deps, mediaRunHandler(deps))));
   // API-42: S2-2는 고착 통화 정리만 한다(복기는 S3-1).
-  router.post('/jobs/reviews/run', wrap(reviewsRunHandler(deps)));
-  router.post('/jobs/lectures/run', wrap(lecturesRunHandler(deps)));
+  router.post('/jobs/reviews/run', wrap(internalJob(deps, reviewsRunHandler(deps))));
+  router.post('/jobs/lectures/run', wrap(internalJob(deps, lecturesRunHandler(deps))));
+  // API-41(S4-2): 06:30경 그날 발송 대상 재확인.
+  router.post('/jobs/lectures/preflight', wrap(internalJob(deps, preflightHandler(deps))));
+  // API-45·46(S4-2): 폴러·독립 감시용 읽기 전용 조회(쓰기 0건).
+  router.get('/status', wrap(statusHandler(deps)));
+  router.get('/alerts', wrap(alertsHandler(deps)));
   // 비밀이 맞아도 없는 경로는 같은 형식의 404.
   router.use((_req, _res, next) => next(notFound()));
   return router;

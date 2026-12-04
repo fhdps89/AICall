@@ -167,4 +167,18 @@ Live 연결은 setup이 끝나기 전에 소켓이 닫히거나 15초(`[제안�
 - 새 API: `POST /internal/jobs/lectures/run` `{}`(`X-Internal-Secret`, 04:00 KST 이후 그날 잡 생성 + 240초 안 실행 → `{remaining, processed}`), `POST /api/lectures/:date/regenerate` `{confirm:true}`(오늘만, 240초 안 끝나면 `200 {status:'ready'}`, 아니면 `202 {status:'generating'}`, 동기 실행이 실패로 끝나면 `503 INTERNAL`).
 - 로컬 mp3는 업로드 전까지 `/tmp/onecall-lecture/`에 둡니다. mp3 인코딩은 통화 녹음과 같은 ffmpeg → lamejs 순서이고, 둘 다 없으면 서버가 기동하지 않습니다.
 - `npm test`는 모의 TTS·모의 LLM만 씁니다(네트워크 없음). ffprobe가 있어야 44.1kHz·192k 확인 시험이 돕니다.
-- 박스 폴러(S4-2)가 아직 없어서 `lectures/run`을 부르는 루틴은 없습니다. 웹 푸시·강의 페이지·재생은 S4-2·S4-3입니다.
+- `lectures/run`을 부르는 박스 폴러 코드는 S4-2에서 `ops/`에 들어왔지만 루틴은 아직 등록하지 않았습니다. 웹 푸시는 S5-1, 강의 페이지·재생은 S4-3입니다.
+
+## S4-2 내부 잡·폴러·감시
+
+서버 내부 잡과 박스 운영 코드(`ops/`)입니다. 구조는 `docs/ARCHITECTURE.md` §15, 결정 이유는 ADR-004입니다.
+
+- 새 API(모두 `X-Internal-Secret`, 없거나 틀리면 404): `POST /internal/jobs/lectures/preflight` `{date?}` → `{remaining, processed, failed}`, `GET /internal/status?date=&kind=` → `InternalStatus`(쓰기 0건), `GET /internal/alerts?since=` → `{alerts}`(쓰기 0건).
+- `/internal/jobs/*`는 호출마다 `system_state/main.last_internal_run_at`을 갱신하고, 유지보수 모드면 `503 MAINTENANCE`입니다.
+- 박스 폴러 `ops/poller/run.py`와 독립 감시 `ops/watcher/run.py`는 박스 루틴이 10분마다 한 번씩 실행하는 프로그램입니다. 루틴은 이 저장소에서 등록하지 않습니다(S4 묶음 머지 뒤 EL이 병행 추가). 설정·실행법은 `ops/README.md`.
+- 시험 명령:
+
+```bash
+npm run typecheck && npm test && python3 -m unittest discover -s ops/tests
+```
+

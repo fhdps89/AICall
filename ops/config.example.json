@@ -1,0 +1,9 @@
+{
+  "_comment": "복사해서 박스에만 둔다(ops/config.json은 커밋하지 않는다). 주소·비밀·알림 명령은 값이 아니라 환경 변수 이름만 적는다.",
+  "base_url_env": "ONECALL_V2_BASE_URL",
+  "secret_env": "ONCALL_V2_INTERNAL_SECRET",
+  "notify_command_env": "ONECALL_V2_NOTIFY_COMMAND",
+  "state_dir": "/workspace/apps/onecall-v2/ops-state",
+  "request_timeout_sec": 270,
+  "deliveries_enabled": false
+}

@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S4-1 반영)
+# 원콜 V2 아키텍처 (S4-2 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -25,6 +25,7 @@ S1-1에서 만든 것은 굵게 표시했다. 나머지는 이후 단계에서 �
 │   └── (modules/ internal/ …) # 이후 단계
 ├── client/                    # Vite + React 빈 앱(`npm run build:client`, 결과는 dist/client). tsconfig.json은 src, tsconfig.node.json은 vite.config.ts를 typecheck
 ├── spikes/                    # S0 측정 스크립트. 본 서버에 붙이지 않는다
+├── ops/                       # (S4-2) 박스 폴러·독립 감시(Python, 한 번 실행 = 한 틱, §15). 루틴 등록은 저장소 밖
 ├── tests/                     # vitest. server/architecture.test.ts가 정적 가드 7종
 ├── docs/                      # ARCHITECTURE.md, adr/, design/, history/
 ├── version.txt                # CI가 main 머지 직후 머지 커밋 해시 7자리를 [skip ci]로 기록
@@ -254,3 +255,32 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **API**: API-40 `POST /internal/jobs/lectures/run` `{}` → `{remaining, processed}`(잡 생성 → 당일 실행 가능 잡을 예산 안에서 하나씩). API-24 `POST /api/lectures/:date/regenerate` `{confirm:true}` → 240초 안 ready면 `200 {status:'ready'}`, 아니면 `202 {status:'generating'}`(쿨다운·양보·건너뜀·리스 상실 포함). 동기 실행이 failed로 끝나면 `503 INTERNAL`(표준 오류 본문 `{error, message_ko}`, `status:'failed'` 응답 없음). `409 NOT_TODAY`·`NOT_READY`(생성 중), `404`, `429 CAP_LECTURE`·`CAP_TTS`, 엔진 없으면 `503 MAINTENANCE`. GET은 생성을 시작하지 않는다.
 - **알려진 한계**: 커밋과 옛 본 삭제 사이에 프로세스가 죽으면 옛 mp3가 고아로 남는다(만료·고아 점검이 잡는다). 낭독 속도 계수는 실측 전 [추정]이다. 실제 Gemini TTS로는 아직 돌려 보지 않았다.
 - **시험**: `tests/server/lecture/`(잡 생성 경계 03:59·04:00·04:01, 재시작 지점·일시 실패, 길이 경계 351·352·359·360·370·371·ffprobe, 길이 보정 1회(250초 두 번 → 보정 1·합성 2·failed, 보정 일시 실패 쿨다운·비일시 실패), 로컬 파일 손실 재합성의 실패 초·상한, 대본·퀴즈 LLM 429·타임아웃 쿨다운, API-24 failed → 503, 커밋 원자성·퀴즈 실패·검증 실패, 재생성, Flex 대체, 리스 인수·펜싱·이중 저장 0, 실패 합성 경계 599·600·601).
+
+## 15. 내부 잡·폴러·독립 감시 (S4-2, ADR-004)
+
+- **공통 계약**(§5.2): `/internal/*`는 `X-Internal-Secret`(없거나 틀리면 같은 404, 분당 10회 초과면 `INTERNAL_AUTH_FAILED`). `/internal/jobs/*`는 라우터의 `internalJob`(`server/internal/router.ts`)을 거친다: 호출마다 `markInternalRun`(`server/modules/lecture/systemState.ts`, LectureModule)이 `system_state/main.last_internal_run_at`을 갱신하고(문서가 없으면 `maintenance=false`로 생성, 있으면 `maintenance`는 그대로), 유지보수 중이면 `503 MAINTENANCE`. 각 run은 240초 예산 안에서 `{remaining, processed}`.
+- **API-40 `lectures/run`**(`jobs/lecturesRun.ts`·`modules/lecture/batch.ts`): 예산은 잡 사이와 단계 경계에서 본다. 진행 중이던 단계는 끝까지 하므로 한 호출의 넘김은 단계 하나까지다. `remaining`은 손대지 못한 실행 가능 잡 수(쿨다운 중인 잡은 세지 않는다).
+- **API-41 `lectures/preflight` `{date?}`**(`jobs/preflight.ts`·`modules/media/preflight.ts`, MediaModule): 쿼터 확인 → 그날 `playable=true`이고 오늘 아직 프리플라이트 감사가 없는 파일마다 휴지통·크기·SHA-256(강의 메타 `audio_bytes`·`audio_sha256`)·Range 0~16383이 206인지 확인. 실패하면 같은 요청에서 3회까지, 끝 결과 `MediaAudit(preflight)` 1건, 최종 실패면 `playable=false` + `DRIVE_VERIFY_FAILED`(파일은 지우지 않는다). 인증 거부는 감사·`playable` 없이 `DRIVE_AUTH_FAILED`만 올리고 멈춘다. 응답 `{remaining, processed, failed}`.
+- **API-45 `GET /internal/status?date=&kind=`**(`server/internal/status.ts`): 쓰기 0건. `lectures`는 그날 `lecture_jobs` 상태별 수(`targets`=잡 수)와 `playable` 강의 수, `preflight`는 그날(KST 00:00~24:00) 프리플라이트 감사의 파일별 마지막 결과, `deliveries`는 강의 문서의 `delivered_at`·`delivery_skipped`(S5-1 전에는 모두 미발송)와 `not_playable`(잡은 있는데 재생 가능 강의가 없는 수), `reviews`는 지금의 `ended`·`ended_interrupted` 수와 고착 통화 수(live 2분·준비 60초 초과). `kind=real|test`를 주면 그 종류 계정만 센다.
+- **API-46 `GET /internal/alerts?since=`**(`server/internal/alerts.ts`): `created_at >= since`인 `ops_alerts`를 만든 순서로(최대 200건). `since`는 KST 날짜(그날 00:00)나 ISO 시각, 없으면 오늘 00:00 KST. 한 건은 `{key, date, code, account_kind, detail, created_at(ISO)}`이고 `key`가 문서 ID(감시의 중복 전송 방지 키)다. 쓰기 0건(보냈음은 감시의 로컬 상태 파일만 안다).
+- **test 경보**: `server/config/caps.ts`의 `TEST_ALERTS_ENABLED=true`(S4~S6)일 때만 `raiseOpsAlert`가 test 계정 경보를 만든다. S7에서 끈다.
+- **`ops/` 박스 코드**(Python 표준 라이브러리, `ops/README.md`): `poller/run.py`와 `watcher/run.py`는 한 번 실행 = 한 틱. `while`·자기 호출이 없고(시험이 AST로 확인), 같은 날 한 번만 할 일은 `DayState` 플래그(날짜가 바뀌면 초기화, 보낸 경보 키는 3일 보관), 겹친 실행은 `RunLock`(flock)으로 건너뛴다. 주소·비밀·알림 명령은 설정에 환경 변수 이름만.
+
+| 잡 | 폴러 첫 호출(KST) | 반복 | 당일 종료 |
+| :--- | :--- | :--- | :--- |
+| `lectures/run` | 04:00 | `remaining>0` 즉시(30회 상한), 아니면 10분 틱. 끝난 뒤에도 `pending+generating>0`이면 다시 | 호출 뒤 `GET status`에서 `pending+generating=0` |
+| `media/run` | 04:00 | 10분 틱 | 없음 |
+| `lectures/preflight` | 06:30 | 10분 틱(이미 확인한 파일은 서버가 건너뜀) | 대기열이 비고 생성 점검도 끝남 |
+| `deliveries/run` | 07:00(S5-1 뒤) | 12:00까지 10분 틱 | 미발송 0 |
+| `reviews/run` | 하루 내내 | 10분 틱 | 없음 |
+
+| 감시 점검 | 시각 | 알림 |
+| :--- | :--- | :--- |
+| 새 경보 중계 | 매 실행 | 경보마다 1회(test는 「[TEST]」), 전송 실패면 다음 실행이 다시 |
+| 폴러 생존 | 04:30 이후 | `last_internal_run_at`이 30분 넘게 없으면 날짜당 1회 |
+| 프리플라이트 결과 | 06:45 이후 첫 실행 | real·test 따로. 실패가 있으면 그 종류에 날짜당 1회(test는 「[TEST]」). 전송이 실패하면 그 종류의 당일 종료를 남기지 않고 다음 실행이 다시 시도 |
+| 미발송·재생 불가 | 07:15 이후 첫 실행 | real·test 따로, 재생 불가(+발송 도입 뒤 미발송)가 있으면 날짜당 1회. 전송이 실패하면 그 종류의 당일 종료를 남기지 않고 다음 실행이 다시 시도 |
+| 서버 응답 | 매 실행 | 3번의 실행 연속 실패면 날짜당 1회 |
+
+- **시험**: `tests/server/internal/{lecturesRun,preflight,status,alerts,auth}.test.ts`(예산·`remaining`, `last_internal_run_at`·503, 재시도·감사·`playable=false`, GET 10회 쓰기 0, 새 경로의 404·분당 상한), `ops/tests/{test_poller,test_watcher}.py`(30회 상한·31번째 없음, 오류·타임아웃 비반복, 503, 당일 종료·낮 재구동, 잠금, 재귀 없음, 1회 전송·「[TEST]」·날짜 경계, 고정 시계 리허설 04:00 → 06:30 → 07:15).
+
