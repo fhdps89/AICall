@@ -178,8 +178,11 @@ export async function reportOrphans(deps: MediaDeps, orphans: readonly OrphanFil
 type LectureClearKeys = 'drive_file_id' | 'drive_path' | 'playable' | 'expires_at';
 type RecordingClearKeys = 'drive_file_id' | 'drive_path' | 'expires_at';
 
-/** 만료 삭제 뒤 메타데이터를 비운다. 그 사이 다른 파일로 바뀌었으면(재생성) 건드리지 않는다. 강의 `script_text`는 그대로 둔다. */
-async function clearExpiredMeta(deps: MediaDeps, target: ExpiryTarget): Promise<void> {
+/**
+ * 만료 삭제 뒤 메타데이터를 비운다. 그 사이 다른 파일로 바뀌었으면(재생성) 건드리지 않는다. 강의 `script_text`는 그대로 둔다.
+ * 계정 삭제(API-06, `deleteAll.ts`)도 같은 정리를 쓴다.
+ */
+export async function clearExpiredMeta(deps: MediaDeps, target: ExpiryTarget): Promise<void> {
   await deps.db.runTransaction(async (tx) => {
     const current = await tx.get(target.docPath);
     if (current === null || current.drive_file_id !== target.fileId) {

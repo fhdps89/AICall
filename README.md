@@ -260,3 +260,18 @@ npm run typecheck && npm test
 ```bash
 npm run typecheck && npm test && npm run lint && npm run build && npm run build:client && npm run smoke
 ```
+
+## S6 계정 삭제 API와 쓰기 예산 실측 도구
+
+구 통화·복습을 옮기지 않은 빈 상태로 새 앱을 검증하는 단계에서, 코드로 끝나는 두 가지를 담았습니다. 구조는 `docs/ARCHITECTURE.md` §22입니다.
+
+- `POST /api/account/delete`(`{confirm:true}`)는 계정을 먼저 `disabled`로 잠그고(녹음 동의도 비움) 그 사용자의 드라이브 파일(강의·녹음·고아 파일)을 모두 영구 삭제한 뒤 `202 {status, files_deleted, files_failed}`를 돌려줍니다. 이후 모든 API와 새 로그인은 `403 ACCOUNT_DISABLED`입니다. 드라이브가 실패하면 `DRIVE_DELETE_FAILED` 경보가 바로 올라가고 계정은 그대로 잠겨 있습니다.
+- `spikes/s6/write-budget-report.ts`는 서버 요청 로그를 1인 1일 쓰기·읽기 표로 모아 설계서 §3 예산(표준 60건·최악 64건, Spark 하루 한도)과 대조합니다.
+
+```bash
+npx tsx spikes/s6/write-budget-report.ts server-logs.jsonl   # 종료 코드 0 = 예산 안, 1 = 넘음, 2 = 입력 오류
+npm run typecheck && npm test && npm run lint && npm run build && npm run build:client && npm run smoke
+```
+
+빈 시작 실측·목록 분리 확인·쓰기 실측 표·동의 문구 승인(수용 3~6)은 EL·찬식님 실사용 확인 항목이라 이 코드에 들어 있지 않습니다.
+

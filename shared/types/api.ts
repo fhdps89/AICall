@@ -42,6 +42,16 @@ export interface CreateAccountResponse {
   account: AccountView;
 }
 
+/**
+ * API-06 응답(202). 계정은 이미 `disabled`로 잠겼다. `files_failed`가 0보다 크면 서버가 `DRIVE_DELETE_FAILED` 경보를 올렸고
+ * 남은 파일은 운영자가 정리한다(사용자는 다시 부를 수 없다).
+ */
+export interface DeleteAccountResponse {
+  status: 'disabled';
+  files_deleted: number;
+  files_failed: number;
+}
+
 /** API-07 응답. */
 export interface HomeResponse {
   account: AccountView;
