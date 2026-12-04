@@ -5,13 +5,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('firebase-admin/app', () => ({
+// server.ts가 새 서버 모듈도 불러오므로(Timestamp 등) 부분 모의로 둔다.
+vi.mock('firebase-admin/app', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('firebase-admin/app')>()),
   cert: vi.fn(() => ({})),
   getApps: vi.fn(() => []),
   initializeApp: vi.fn(() => ({ name: 'fake-oncall-v2-test-app' })),
 }));
 
-vi.mock('firebase-admin/firestore', () => ({
+vi.mock('firebase-admin/firestore', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('firebase-admin/firestore')>()),
   getFirestore: vi.fn(() => ({
     settings: vi.fn(),
     collection: vi.fn(),

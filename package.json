@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p client/tsconfig.json && tsc --noEmit -p client/tsconfig.node.json",
     "build": "tsc -p tsconfig.build.json",
     "build:client": "vite build --config client/vite.config.ts",
+    "build:client:publish": "vite build --config client/vite.config.ts --outDir ../publish/client --emptyOutDir",
     "smoke": "node dist/server/smoke.js",
     "lint": "eslint .",
     "spike:s0-1": "node dist/spikes/s0-1/main.js",

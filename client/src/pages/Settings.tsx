@@ -5,12 +5,23 @@ import type { CurriculumId } from '../../../shared/types/common';
 import { ApiRequestError, api } from '../lib/api';
 import { navigate } from '../lib/router';
 import { PushSetup } from '../push/PushSetup';
+import { DeleteAccountModal } from './DeleteAccountModal';
 import { CURRICULUM_LABELS } from './Onboarding';
+import {
+  DELETE_MODAL_CLOSED,
+  beginDelete,
+  cancelDeleteModal,
+  deleteAccount,
+  failDelete,
+  openDeleteModal,
+  type DeleteModalState,
+} from './accountDelete';
 
 export function Settings() {
   const [home, setHome] = useState<HomeResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [deleteModal, setDeleteModal] = useState<DeleteModalState>(DELETE_MODAL_CLOSED);
 
   const reload = useCallback(async (): Promise<void> => {
     try {
@@ -40,6 +51,19 @@ export function Settings() {
       setMessage(error instanceof ApiRequestError ? error.messageKo : '요청을 처리하지 못했습니다.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  const cancelDelete = useCallback(() => setDeleteModal(cancelDeleteModal), []);
+
+  async function confirmDelete(): Promise<void> {
+    if (deleteModal.phase !== 'confirm') {
+      return;
+    }
+    setDeleteModal(beginDelete);
+    const outcome = await deleteAccount({ post: (path, body) => api(path, { method: 'POST', body }), navigate });
+    if (!outcome.ok) {
+      setDeleteModal(failDelete(outcome.message));
     }
   }
 
@@ -85,6 +109,12 @@ export function Settings() {
         </button>
       )}
       <PushSetup />
+      <h2>계정 삭제</h2>
+      <p style={{ fontSize: 12 }}>계정을 삭제하면 통화 녹음과 강의 파일이 모두 영구 삭제돼요.</p>
+      <button type="button" disabled={busy} onClick={() => setDeleteModal(openDeleteModal)}>
+        계정 삭제
+      </button>
+      <DeleteAccountModal state={deleteModal} onCancel={cancelDelete} onConfirm={() => void confirmDelete()} />
       {message !== null && <p role="alert">{message}</p>}
       <p>
         <a href="/" onClick={(event) => { event.preventDefault(); navigate('/'); }}>홈으로</a>

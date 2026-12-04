@@ -15,7 +15,12 @@
 
 ## AIS 게시 진입점
 
-이 저장소의 게시 진입점은 루트 `server.ts`와 `npm start`(`tsx server.ts`)다. `tsx`는 dependencies에 둔다. AI Studio 게시 컨테이너가 실제로 `npm start`를 쓰는지는 Republish 후 실측 전이다. 공개 `GET /`과 `GET /index.html`은 내부 비밀 없이 시험 안내 페이지만 보여 줍니다. 스파이크 경로(`/internal/spike/*`)는 그대로 `X-Internal-Secret`이 필요합니다. 로컬에서 같은 진입점을 쓰려면:
+이 저장소의 게시 진입점은 루트 `server.ts`와 `npm start`(`tsx server.ts`)다. `tsx`는 dependencies에 둔다. 진입점은 기동 때 두 모드 가운데 하나를 고른다(`el/publish-v2-client`, Draft PR, 아직 게시 안 함).
+
+- **V2 모드**: 게시용 화면 빌드 `publish/client/`(저장소에 커밋)가 있고 새 서버 기동 검사(`REQUIRED_SECRETS_V2_STARTUP` 8개, 녹음 인코더, 드라이브 인증 `about.get`)를 통과하면, 한 포트에서 화면(`/`, `/login`, `/call`, `/lecture/:date` 등 SPA 경로는 화면 `index.html`, `/assets/*`·`/sw.js`·`/manifest.webmanifest`는 파일), 새 서버 `/api/*`·`/ws/call`·`/internal/*`(비밀 필요), 스파이크 `/internal/spike/*`(비밀 필요)를 함께 낸다.
+- **시험 안내 모드**: 화면 빌드가 없거나 새 서버 기동 검사에 실패하면(예: VAPID·드라이브 비밀 없음) 끝내지 않고 지금까지처럼 `GET /`·`GET /index.html`에 시험 안내 페이지만 내고 스파이크 경로만 비밀로 받는다. 이유는 `publish_boot` 로그의 `reason`(`client_build_missing`·`v2_startup_failed`)과 새 서버 `boot` 로그의 빠진 비밀 이름으로 남는다. `FIREBASE_SERVICE_ACCOUNT_JSON`·`ONCALL_V2_INTERNAL_SECRET`이 없으면 S0-1 때처럼 종료 코드 1이다.
+
+화면 빌드는 `dist/`가 gitignore이고 Vite가 devDependencies라서 게시본에서 만들 수 없다. 그래서 `npm run build:client:publish`로 `publish/client/`에 만들어 커밋한다(실행 시점에 빌드하지 않는다). Firebase 웹 설정(`VITE_FIREBASE_API_KEY`·`VITE_FIREBASE_AUTH_DOMAIN`·`VITE_FIREBASE_PROJECT_ID`·`VITE_FIREBASE_APP_ID`)은 빌드 때 번들에 들어가므로, 웹 앱을 만든 뒤 그 값을 환경에 두고 `npm run build:client:publish`를 다시 돌려 커밋해야 로그인 버튼이 켜진다. `client/` 코드를 바꾼 PR도 같은 명령으로 `publish/client/`를 갱신한다. 로컬에서 같은 진입점을 쓰려면:
 
 ```bash
 npm install
@@ -69,7 +74,7 @@ npm start
 
 ## S1-1 골격 실행·검증
 
-게시 진입점은 위 「AIS 게시 진입점」 그대로 루트 `server.ts`와 `npm start`입니다. 아래 새 서버 골격은 아직 게시 진입점이 아닙니다.
+게시 진입점은 위 「AIS 게시 진입점」 그대로 루트 `server.ts`와 `npm start`입니다. 아래 `npm run serve:v2`는 새 서버만 따로 띄우는 로컬 방법이고, 게시 진입점은 V2 모드에서 같은 새 서버 앱(`prepareServer`)을 화면과 함께 묶습니다.
 
 1. 검증 명령(타입 검사, 테스트, 서버·클라이언트 빌드, 빌드 결과 import 기동 스모크):
    ```bash
@@ -274,4 +279,8 @@ npm run typecheck && npm test && npm run lint && npm run build && npm run build:
 ```
 
 빈 시작 실측·목록 분리 확인·쓰기 실측 표·동의 문구 승인(수용 3~6)은 EL·찬식님 실사용 확인 항목이라 이 코드에 들어 있지 않습니다.
+
+### 설정 화면 계정 삭제(S6-2)
+
+설정 화면 맨 아래 「계정 삭제」 버튼을 누르면 확인 모달이 열립니다. 취소(또는 Esc)로 닫을 수 있고, 「계정 삭제」를 누르면 `POST /api/account/delete`에 `{confirm:true}`를 보내 성공하면 `/login`으로 이동합니다. 실패하면 이동하지 않고 오류 문구를 모달에 보여 줍니다. 삭제 요청 중에는 모달을 닫을 수 없습니다. 이 화면은 PR #117의 게시 진입점이 `publish/client/`를 낼 때 같이 나갑니다(로그인은 Firebase 웹 앱을 만든 뒤 `VITE_FIREBASE_*`로 다시 빌드해야 켜집니다).
 

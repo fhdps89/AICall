@@ -381,3 +381,18 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **같은 이메일 재가입**: 같은 Google 계정은 Firebase uid가 같아 닫힌 계정 문서에 걸리므로 세션·가입 모두 `403 ACCOUNT_DISABLED`다(닫힌 계정을 조용히 되살리지 않는다). 운영자가 Firebase Auth 사용자를 지워 새 uid가 생기면 같은 이메일로 새 빈 계정을 만들 수 있다(초대 문서는 남아 있다). 옛 계정 기록은 새 uid로 옮기지 않는다. 닫힌 `real` 계정도 `real` 상한(11)에 계속 센다.
 - **쓰기 예산 실측 도구**(`spikes/s6/write-budget-report.ts`, EL 실행 `npx tsx spikes/s6/write-budget-report.ts <로그...>`): 요청 로그(`stage=request`)의 `fs_writes`·`fs_reads`를 KST 날짜 × 사용자(uid 해시 8자)로 모은다. `/internal/*` 잡 몫은 그날 활성 사용자 수로 똑같이 나눈 추정치를 더하고, 성공(2xx)한 재생성 요청 쓰기와 코치 승인 성공 1건당 2건을 허용분으로 뺀 뒤(채팅 안 빠른 승인은 로그로 가릴 수 없어 허용분에 넣지 않는다) 60 이하 `ok`·64 이하 `worst`·그 밖 `over`로 판정한다. 날짜 합계는 Spark 하루 쓰기 2만·읽기 5만과 비교한다. 종료 코드 0/1/2. 통화 WebSocket 안의 쓰기(전이·하트비트·종료)는 요청 계측 밖이라 수에 없고 그날 끝난 통화 수만 `WS 통화(계측 밖)` 열에 남긴다.
 - **시험**: `tests/server/api/accountDelete.test.ts`(수용 1: 파일 0·`disabled`·이후 API 거부·세션 거부, 쓰기 8건, 400·401·403·404, 드라이브 실패·목록 실패·대상 수집 실패 경보와 잠금, 날짜 아닌 강의 문서 ID, 재가입 두 경우), `tests/spikes/s6/write-budget-report.test.ts`(수용 2: 고정 로그 `fixtures/request-log.jsonl` → 손계산 기대 표와 일치, 경계 60/61/64/65, 실패한 재생성·코치 승인 허용분 0, Spark 초과, 실제 앱 로그 형식).
+
+## 23. 게시 진입점의 V2 화면 연결 (`server.ts`, `startPublishEntry`)
+
+- **모드 선택**(기동 때 한 번): 화면 빌드 `publish/client/`(`index.html`과 `assets/`)가 있고 `prepareServer`(`server/index.ts`, 비밀 8개·인코더·드라이브 인증, listen 안 함)가 앱을 돌려주면 `v2`, 아니면 `notice`. `prepareServer`에는 끝내지 않는 `exit`를 넘기므로 드라이브·VAPID 비밀이 없어도 프로세스는 살아 있다. `notice`는 기존 `startSpikeServer({publicIndexPath})` 그대로다.
+- **V2 모드 HTTP**: 원시 `http.Server`가 경로를 먼저 가른다. `/internal/spike*`는 스파이크 서버(listen 안 함, 시험 안내 index 없음)에 `request` 이벤트로 넘겨 `X-Internal-Secret` 검사를 그대로 받는다. 나머지는 `createPublishApp`: ① `express.static(publish/client)`(`/assets/*`는 `immutable` 1년, `sw.js`·manifest는 `no-cache`) ② `GET`·`HEAD`이고 `/api`·`/internal`·`/ws`가 아니며 확장자가 없는 경로는 화면 `index.html`(`no-store`) ③ 새 서버 앱(`/api/health`, `/api/*`, `/internal/*`) ④ 404. 없는 번들 파일(`/assets/x.js`)은 index로 덮지 않고 404다.
+- **V2 모드 WS**: `/ws/call`은 새 서버 `attachCallWebSocket`(이벤트 중계용 `EventEmitter`에 붙임)으로, 그 밖의 업그레이드는 스파이크 서버로 넘긴다(echo·live relay는 비밀 필요, 모르는 경로 404).
+- **화면 빌드 위치**: `dist/`는 gitignore이고 Vite는 devDependencies라 게시본(`npm start`만 도는 경우)에서 만들 수 없다. 그래서 `npm run build:client:publish`(출력 `publish/client/`)로 만든 빌드를 커밋하고, 실행 시점 빌드는 하지 않는다. `VITE_FIREBASE_*`는 빌드 때 번들에 들어간다. ESLint는 `publish/client/**`를 무시한다.
+- **시험**: `tests/publish-entry.test.ts`(V2 모드 화면·SPA·assets·sw.js·manifest, `/api/health`·`/api/home` 401·`/ws/call` 403/401, 스파이크·`/internal/jobs` 비밀 없이 404, VAPID·드라이브 없음 → 시험 안내·`npm start` 무종료, 화면 빌드 없음 → 시험 안내, 커밋된 빌드의 참조 파일 존재).
+
+## 24. 설정 화면 계정 삭제 UI (S6-2)
+
+- **화면**: `client/src/pages/Settings.tsx`의 「계정 삭제」 버튼이 `DeleteAccountModal.tsx`(`role="dialog"`, `aria-modal`)를 연다. 상태는 `DeleteModalState`(`closed` → `confirm{error}` → `deleting`) 하나이고, 삭제 중에는 취소·Esc·확인이 모두 막힌다.
+- **로직**(`client/src/pages/accountDelete.ts`, 화면과 분리한 순수 함수): `openDeleteModal`·`cancelDeleteModal`·`beginDelete`·`failDelete`(상태 전이), `deleteAccount({post, navigate})`가 `POST /api/account/delete`에 `DELETE_ACCOUNT_BODY={confirm:true}`를 한 번 보내고, 성공하면 `navigate('/login')`, 실패(`ApiRequestError`의 `messageKo` 또는 기본 문구)면 이동 없이 오류를 돌려준다. 호출은 `client/src/lib/api.ts`의 `api()`(CSRF 헤더 자동)를 쓰고, 이동은 자체 라우터 `navigate`를 쓴다(react-router-dom 없음).
+- **서버**: 변경 없음(§22). 서버가 계정을 먼저 잠그므로, 삭제가 실패해도(`DRIVE_DELETE_FAILED`) 계정은 이미 닫혀 있고 이후 `/api`는 `403 ACCOUNT_DISABLED`다.
+- **시험**: `tests/client/settingsDelete.test.tsx`(상태 전이, `react-dom/server`로 그린 모달 마크업, API 본문·경로·성공 시 `/login`·실패 시 이동 없음). DOM 라이브러리 없이 돌리도록 `vitest.config.ts`에 `esbuild.jsx='automatic'`을, `client/tsconfig.json`에 `tests/client/**/*.tsx`를 포함시켰다.

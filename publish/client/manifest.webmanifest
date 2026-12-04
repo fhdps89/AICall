@@ -1,0 +1,11 @@
+{
+  "name": "원콜 V2",
+  "short_name": "원콜",
+  "description": "매일 영어 통화와 강의",
+  "lang": "ko",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff"
+}
