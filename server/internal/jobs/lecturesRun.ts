@@ -12,7 +12,9 @@ const EmptyBodySchema = z.object({}).strict();
 
 /**
  * API-40 POST /internal/jobs/lectures/run `{}` → `{remaining, processed}`. 비밀이 틀리면 라우터가 이미 404로 끊는다.
- * 04:00(KST) 이후면 그날 잡을 만들고, 240초 예산 안에서 실행 가능한 잡을 돌린다. 웹 푸시 발송·폴러 감시(`last_internal_run_at`)는 S4-2.
+ * 04:00(KST) 이후면 그날 잡을 만들고, 240초 예산 안에서 실행 가능한 잡을 돌린다. 예산이 끝나면 다음 단계 경계에서 멈추고
+ * 손대지 못한 실행 가능 잡 수를 `remaining`으로 돌려준다(폴러가 곧바로 다시 부른다, 연속 30회 상한은 `ops/poller`).
+ * `last_internal_run_at` 갱신과 유지보수 503은 라우터의 `internalJob`이 한다(S4-2). 웹 푸시 발송은 S5-1.
  */
 export function lecturesRunHandler(deps: AppDeps): (req: Request, res: Response) => Promise<void> {
   return async (req, res) => {

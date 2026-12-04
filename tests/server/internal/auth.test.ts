@@ -278,3 +278,44 @@ describe('acceptance 5: API-49 POST /internal/test-accounts', () => {
     expect(env.store.writes).toHaveLength(before);
   });
 });
+
+describe('S4-2 acceptance 3: the new internal routes share the secret check', () => {
+  const S42_ROUTES: Array<{ method: 'GET' | 'POST'; path: string }> = [
+    { method: 'POST', path: '/internal/jobs/lectures/run' },
+    { method: 'POST', path: '/internal/jobs/lectures/preflight' },
+    { method: 'GET', path: '/internal/status?date=2026-12-03' },
+    { method: 'GET', path: '/internal/alerts' },
+  ];
+
+  it('each route is 404 with the same body for a missing or wrong secret, writes nothing (not even last_internal_run_at)', async () => {
+    const env = createTestEnv();
+    const client = await env.anonymousRequest();
+    open.push(client);
+    const bodies = new Set<string>();
+    for (const route of S42_ROUTES) {
+      for (const secret of [null, 'wrong']) {
+        const headers: Record<string, string> = secret === null ? {} : { 'X-Internal-Secret': secret };
+        const response = route.method === 'GET' ? await client.get(route.path, { headers }) : await client.post(route.path, {}, { headers });
+        expect(response.status, `${route.method} ${route.path} ${String(secret)}`).toBe(404);
+        bodies.add(JSON.stringify(await response.json()));
+      }
+    }
+    expect([...bodies]).toEqual([JSON.stringify({ error: 'NOT_FOUND', message_ko: '찾을 수 없습니다.' })]);
+    expect(env.store.peek('system_state/main')).toBeNull();
+    expect(env.store.paths()).toEqual([]);
+  });
+
+  it('failures on these routes count toward the per-minute limit: the 11th raises INTERNAL_AUTH_FAILED once', async () => {
+    const env = createTestEnv();
+    const client = await env.anonymousRequest();
+    open.push(client);
+    for (let i = 1; i <= 11; i += 1) {
+      const route = S42_ROUTES[i % S42_ROUTES.length] as { method: 'GET' | 'POST'; path: string };
+      const headers = { 'X-Internal-Secret': `wrong-${i}` };
+      const response = route.method === 'GET' ? await client.get(route.path, { headers }) : await client.post(route.path, {}, { headers });
+      expect(response.status).toBe(404);
+      if (i === 10) expect(env.store.paths().filter((path) => path.startsWith('ops_alerts/'))).toEqual([]);
+    }
+    expect(env.store.paths().filter((path) => path.startsWith('ops_alerts/'))).toEqual(['ops_alerts/2026-12-03_INTERNAL_AUTH_FAILED']);
+  });
+});

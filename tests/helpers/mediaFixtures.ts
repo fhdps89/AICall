@@ -162,6 +162,8 @@ export function foreignWrites(env: TestEnv): string[] {
     /^ops_alerts\/[^/]+$/,
     /^accounts\/[^/]+\/lectures\/[^/]+$/,
     /^accounts\/[^/]+\/calls\/[^/]+\/recording\/main$/,
+    // S4-2: `/internal/jobs/*`는 호출마다 `last_internal_run_at`을 갱신한다(LectureModule, 라우터 `internalJob`).
+    /^system_state\/main$/,
   ];
   // 계정 문서 생성은 시딩(seedAccount)이다. 미디어 모듈이 계정 문서를 쓰면 create가 아닌 쓰기로 걸린다.
   const isSeed = (write: { op: string; path: string }): boolean => write.op === 'create' && /^accounts\/[^/]+$/.test(write.path);

@@ -4,6 +4,7 @@ import { OPS_ALERT_CODES, type AccountKind, type OpsAlertCode } from '../../shar
 import { DocumentAlreadyExistsError, createValidated, type Db } from '../lib/firestore.js';
 import { opsAlertKey } from '../lib/keys.js';
 import { kstDate } from '../lib/kstDate.js';
+import { TEST_ALERTS_ENABLED } from '../config/caps.js';
 import { OPS_ALERT_DETAIL_MAX, OpsAlertSchema } from '../lib/schema/index.js';
 
 const EMAIL_LIKE = /[^\s@"'<>]+@[^\s@"'<>]+\.[^\s@"'<>]+/g;
@@ -47,6 +48,10 @@ export async function raiseOpsAlert(
   const now = clock.now();
   const date = kstDate(now);
   const key = opsAlertKey(date, code, accountKind);
+  // test 계정 경보는 S4~S6만 만든다(S7에서 상수를 끈다).
+  if (accountKind === 'test' && !TEST_ALERTS_ENABLED) {
+    return { key, created: false };
+  }
   const doc = {
     date,
     code,

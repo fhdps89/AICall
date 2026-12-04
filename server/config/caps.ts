@@ -75,3 +75,7 @@ export const DAILY_LECTURE_SUCCESS_LIMIT = { real: 2, test: 5 } as const;
 export const DAILY_TTS_SUCCESS_SEC_LIMIT = { real: 1200, test: 3000 } as const;
 /** 실패·폐기·재합성 합성 하루 상한(초, TG 4512 2-3). test도 600초([제안치]). */
 export const DAILY_TTS_FAILED_SEC_LIMIT = { real: 600, test: 600 } as const;
+/**
+ * test 계정 운영 경보(`ops_alerts/{date}_TEST_{code}`)를 만들지 여부. S4~S6은 켜 두고 감시가 「[TEST]」 머리말로 보낸다. S7 전환 때 false.
+ */
+export const TEST_ALERTS_ENABLED: boolean = true;
