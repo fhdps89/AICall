@@ -389,3 +389,10 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 - **V2 모드 WS**: `/ws/call`은 새 서버 `attachCallWebSocket`(이벤트 중계용 `EventEmitter`에 붙임)으로, 그 밖의 업그레이드는 스파이크 서버로 넘긴다(echo·live relay는 비밀 필요, 모르는 경로 404).
 - **화면 빌드 위치**: `dist/`는 gitignore이고 Vite는 devDependencies라 게시본(`npm start`만 도는 경우)에서 만들 수 없다. 그래서 `npm run build:client:publish`(출력 `publish/client/`)로 만든 빌드를 커밋하고, 실행 시점 빌드는 하지 않는다. `VITE_FIREBASE_*`는 빌드 때 번들에 들어간다. ESLint는 `publish/client/**`를 무시한다.
 - **시험**: `tests/publish-entry.test.ts`(V2 모드 화면·SPA·assets·sw.js·manifest, `/api/health`·`/api/home` 401·`/ws/call` 403/401, 스파이크·`/internal/jobs` 비밀 없이 404, VAPID·드라이브 없음 → 시험 안내·`npm start` 무종료, 화면 빌드 없음 → 시험 안내, 커밋된 빌드의 참조 파일 존재).
+
+## 24. 설정 화면 계정 삭제 UI (S6-2)
+
+- **화면**: `client/src/pages/Settings.tsx`의 「계정 삭제」 버튼이 `DeleteAccountModal.tsx`(`role="dialog"`, `aria-modal`)를 연다. 상태는 `DeleteModalState`(`closed` → `confirm{error}` → `deleting`) 하나이고, 삭제 중에는 취소·Esc·확인이 모두 막힌다.
+- **로직**(`client/src/pages/accountDelete.ts`, 화면과 분리한 순수 함수): `openDeleteModal`·`cancelDeleteModal`·`beginDelete`·`failDelete`(상태 전이), `deleteAccount({post, navigate})`가 `POST /api/account/delete`에 `DELETE_ACCOUNT_BODY={confirm:true}`를 한 번 보내고, 성공하면 `navigate('/login')`, 실패(`ApiRequestError`의 `messageKo` 또는 기본 문구)면 이동 없이 오류를 돌려준다. 호출은 `client/src/lib/api.ts`의 `api()`(CSRF 헤더 자동)를 쓰고, 이동은 자체 라우터 `navigate`를 쓴다(react-router-dom 없음).
+- **서버**: 변경 없음(§22). 서버가 계정을 먼저 잠그므로, 삭제가 실패해도(`DRIVE_DELETE_FAILED`) 계정은 이미 닫혀 있고 이후 `/api`는 `403 ACCOUNT_DISABLED`다.
+- **시험**: `tests/client/settingsDelete.test.tsx`(상태 전이, `react-dom/server`로 그린 모달 마크업, API 본문·경로·성공 시 `/login`·실패 시 이동 없음). DOM 라이브러리 없이 돌리도록 `vitest.config.ts`에 `esbuild.jsx='automatic'`을, `client/tsconfig.json`에 `tests/client/**/*.tsx`를 포함시켰다.

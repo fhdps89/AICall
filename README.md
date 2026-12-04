@@ -280,3 +280,7 @@ npm run typecheck && npm test && npm run lint && npm run build && npm run build:
 
 빈 시작 실측·목록 분리 확인·쓰기 실측 표·동의 문구 승인(수용 3~6)은 EL·찬식님 실사용 확인 항목이라 이 코드에 들어 있지 않습니다.
 
+### 설정 화면 계정 삭제(S6-2)
+
+설정 화면 맨 아래 「계정 삭제」 버튼을 누르면 확인 모달이 열립니다. 취소(또는 Esc)로 닫을 수 있고, 「계정 삭제」를 누르면 `POST /api/account/delete`에 `{confirm:true}`를 보내 성공하면 `/login`으로 이동합니다. 실패하면 이동하지 않고 오류 문구를 모달에 보여 줍니다. 삭제 요청 중에는 모달을 닫을 수 없습니다. 이 화면은 PR #117의 게시 진입점이 `publish/client/`를 낼 때 같이 나갑니다(로그인은 Firebase 웹 앱을 만든 뒤 `VITE_FIREBASE_*`로 다시 빌드해야 켜집니다).
+
