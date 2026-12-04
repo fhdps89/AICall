@@ -79,6 +79,13 @@ describe('acceptance 2: the write/read aggregation script produces the expected 
     expect(report.users[0]?.allowance).toBe(0);
   });
 
+  it('a regeneration that did not succeed (4xx/5xx) earns no allowance', () => {
+    const report = aggregate(
+      parseLog(JSON.stringify({ ts: '2026-12-03T00:00:00.000Z', stage: 'request', status: '429', path: '/api/lectures/:date/regenerate', fs_reads: 3, fs_writes: 1, uid: 'aaaa1111' })),
+    );
+    expect(report.users[0]).toMatchObject({ api_writes: 1, allowance: 0 });
+  });
+
   it('a day over the Spark write limit fails even without any user', () => {
     const text = JSON.stringify({ ts: '2026-12-03T00:00:00.000Z', stage: 'request', status: '200', path: '/internal/jobs/lectures/run', fs_reads: 0, fs_writes: SPARK_DAILY_WRITES + 1 });
     const { exitCode } = runReport(text);

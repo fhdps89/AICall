@@ -29,9 +29,9 @@ export interface DeleteAllResult {
   deleted: number;
   /** 이미 없던 파일(404). 지운 것으로 본다. */
   alreadyGone: number;
-  /** 지우지 못한 파일 수(+ 읽지 못한 폴더 수). 0보다 크면 `DRIVE_DELETE_FAILED`를 올린다. */
+  /** 지우지 못한 파일 수(+ 읽지 못한 폴더 수, 대상 수집 자체가 실패하면 +1). 0보다 크면 `DRIVE_DELETE_FAILED`를 올린다. */
   failed: number;
-  /** 사용자 폴더 목록을 읽지 못했다(이때는 메타 문서에 남은 파일만 지웠다). */
+  /** 사용자 폴더 목록을 읽지 못했거나(이때는 메타 문서에 남은 파일만 지웠다) 대상 수집 자체가 실패했다. */
   listingFailed: boolean;
   /** 이번 호출이 `DRIVE_DELETE_FAILED` 경보 문서를 새로 만들었는가(같은 날짜·코드가 이미 있으면 false). */
   alerted: boolean;
@@ -105,13 +105,19 @@ async function collectTargets(deps: MediaDeps, account: AccountRef): Promise<{ t
     if (fileId === null) {
       continue;
     }
+    let docPath: string | null;
+    try {
+      docPath = lectureDocPath(uid, row.id);
+    } catch {
+      docPath = null; // 날짜가 아닌 문서 ID: 파일은 지우고 메타 정리는 하지 않는다.
+    }
     add({
       uid,
       accountKind,
       kind: 'lecture',
       fileId,
       path: stringField(row.data.drive_path) ?? folderPath('lecture', uid, row.id),
-      docPath: lectureDocPath(uid, row.id),
+      docPath,
     });
   }
 
@@ -138,21 +144,30 @@ async function collectTargets(deps: MediaDeps, account: AccountRef): Promise<{ t
  * API-06의 미디어 쪽: 그 사용자 드라이브 파일을 지금 모두 영구 삭제한다(휴지통에 남기지 않는다).
  * 파일마다 `deleteDriveFile`(성공 감사 `delete` 1건, 메타가 있으면 `drive_file_id`·`drive_path`·`expires_at`(강의는 `playable`도) 비우기 1건,
  * 실패면 감사 fail 1건)을 쓴다. 강의 `script_text`·전사 같은 텍스트 문서는 건드리지 않는다.
- * 파일 하나라도 못 지우거나 폴더를 읽지 못하면 그 자리에서 `DRIVE_DELETE_FAILED`를 올린다(계정 삭제는 사용자가 다시 부를 수 없으므로
+ * 파일 하나라도 못 지우거나 폴더를 읽지 못하거나 대상 수집이 실패하면 그 자리에서 `DRIVE_DELETE_FAILED`를 올린다(계정 삭제는 사용자가 다시 부를 수 없으므로
  * 3회 누적을 기다리지 않는다). 경보 detail에는 uid 해시 앞 8자·건수·사유만 쓴다. 계정 잠금은 호출자가 이 함수보다 먼저 한다.
  */
 export async function deleteAllUserMedia(deps: MediaDeps, account: AccountRef): Promise<DeleteAllResult> {
   assertSafeSegment(account.uid, 'uid');
-  const { targets, listingFailures } = await collectTargets(deps, account);
+  const logOptions = { clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) };
+  let targets: AccountMediaTarget[] = [];
+  let listingFailures = 0;
+  let collectFailed = false;
+  try {
+    ({ targets, listingFailures } = await collectTargets(deps, account));
+  } catch (error) {
+    // 대상 수집(Firestore 읽기 등)이 통째로 실패: 지울 파일을 모르므로 경보만 올리고 끝낸다(계정은 호출자가 이미 잠갔다).
+    collectFailed = true;
+    log({ stage: 'account_media_collect', status: 'error', extra: { error: error instanceof Error ? error.name : 'unknown_error' } }, logOptions);
+  }
   const result: DeleteAllResult = {
     total: targets.length,
     deleted: 0,
     alreadyGone: 0,
-    failed: listingFailures,
-    listingFailed: listingFailures > 0,
+    failed: listingFailures + (collectFailed ? 1 : 0),
+    listingFailed: listingFailures > 0 || collectFailed,
     alerted: false,
   };
-  const logOptions = { clock: deps.clock, ...(deps.sink ? { sink: deps.sink } : {}) };
 
   for (const target of targets) {
     const { docPath } = target;
@@ -177,7 +192,7 @@ export async function deleteAllUserMedia(deps: MediaDeps, account: AccountRef): 
   }
 
   if (result.failed > 0) {
-    const reason = result.listingFailed ? 'list_failed' : 'delete_failed';
+    const reason = collectFailed ? 'collect_failed' : result.listingFailed ? 'list_failed' : 'delete_failed';
     const alert = await deps.raiseAlert(
       'DRIVE_DELETE_FAILED',
       account.accountKind,

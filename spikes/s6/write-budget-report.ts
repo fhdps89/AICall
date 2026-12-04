@@ -9,7 +9,8 @@
  *  - `/api/*` 요청 중 uid가 실린 줄은 그 사용자 몫이다(세션·계정 로더가 uid를 남긴다. 로그에는 해시 8자만 있다).
  *  - `/internal/*` 요청(강의·복기·발송·미디어 잡)은 사용자를 남기지 않으므로 그날 활성 사용자(uid가 찍힌 사용자) 수로 똑같이 나눈 추정 몫을 더한다.
  *  - uid 없는 `/api/*` 줄(로그인 전 세션 등)은 날짜 합계에만 넣는다.
- *  - 허용분(설계서 §3 「재생성·코치 승인 시 추가」): 강의 재생성 요청(`/api/lectures/:date/regenerate`)의 쓰기 전부 + 코치 승인 성공 1건당 2건.
+ *  - 허용분(설계서 §3 「재생성·코치 승인 시 추가」): 성공(2xx)한 강의 재생성 요청(`/api/lectures/:date/regenerate`)의 쓰기 전부 + 코치 승인 성공
+ *    (`/api/coach/changes/:changeId/approve` 2xx) 1건당 2건. 채팅 안 빠른 승인(`/api/coach/chat`)은 로그로 가릴 수 없어 허용분에 넣지 않는다(보수적 판정).
  *  - 판정: (쓰기 − 허용분) ≤ 60 `ok`, ≤ 64 `worst`, 그 밖 `over`. 날짜 합계는 Spark 일일 한도(쓰기 2만·읽기 5만)와 비교한다.
  *  - 통화 WebSocket(`/ws/call`) 안의 쓰기(상태 전이·하트비트·종료)는 요청 계측 밖이라 로그에 수가 없다. 그날 끝난 통화 수(`stage=call_end`)를
  *    `ws_calls`로 따로 세어 「계측 밖 쓰기가 있다」는 사실만 표에 남긴다(추정치를 지어내지 않는다).
@@ -187,7 +188,7 @@ export function aggregate(parsed: ParsedLog): BudgetReport {
     user.requests += 1;
     user.writes += line.fs_writes;
     user.reads += line.fs_reads;
-    if (line.path === REGENERATE_PATH) user.allowance += line.fs_writes;
+    if (line.path === REGENERATE_PATH && is2xx(line.status)) user.allowance += line.fs_writes;
     if (line.path === COACH_APPROVE_PATH && is2xx(line.status)) user.allowance += COACH_APPROVAL_WRITES;
   }
   for (const date of parsed.wsCalls.keys()) dayOf(date);

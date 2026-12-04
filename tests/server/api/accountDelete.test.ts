@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONSENT_VERSION } from '../../../server/config/consent.js';
 import { MockDriveStore } from '../../../server/adapters/mock/mockDriveStore.js';
 import { DriveStoreError } from '../../../server/adapters/drive/types.js';
@@ -248,6 +248,29 @@ describe('edge: drive failure during deletion', () => {
     const alert = env.store.peek('ops_alerts/2026-12-03_DRIVE_DELETE_FAILED') as { detail: string };
     expect(alert.detail).toContain('reason=list_failed');
     expect((env.store.peek('accounts/u1') as { status: string }).status).toBe('disabled');
+  });
+
+  it('when collecting targets itself fails, the account is still locked and DRIVE_DELETE_FAILED says collect_failed', async () => {
+    const env = makeEnv();
+    const client = await seedRealUserWithMedia(env);
+    vi.spyOn(env.store, 'list').mockRejectedValueOnce(new Error('firestore down'));
+    const response = await client.post('/api/account/delete', { confirm: true });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ status: 'disabled', files_deleted: 0, files_failed: 1 });
+    expect((env.store.peek('accounts/u1') as { status: string }).status).toBe('disabled');
+    const alert = env.store.peek('ops_alerts/2026-12-03_DRIVE_DELETE_FAILED') as { detail: string };
+    expect(alert.detail).toMatch(/failed=1 total=0 reason=collect_failed$/);
+  });
+
+  it('a lecture document whose id is not a date still has its file deleted (metadata left as is)', async () => {
+    const env = makeEnv();
+    const client = await seedRealUserWithMedia(env);
+    const stray = await uploadOrphan(env, 'u1', 'stray.mp3');
+    await env.store.set('accounts/u1/lectures/not-a-date', { drive_file_id: stray, drive_path: null });
+    const response = await client.post('/api/account/delete', { confirm: true });
+    expect(await response.json()).toEqual({ status: 'disabled', files_deleted: 5, files_failed: 0 });
+    expect(env.drive.hasFile(stray)).toBe(false);
+    expect(env.store.peek('accounts/u1/lectures/not-a-date')).toMatchObject({ drive_file_id: stray });
   });
 });
 
