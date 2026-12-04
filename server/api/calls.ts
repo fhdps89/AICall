@@ -9,6 +9,7 @@ import { callEngineUnavailable, callNotFound, chunkInvalid, chunkTooLarge, recor
 import { callDocPath } from '../modules/call/paths.js';
 import { MediaError } from '../modules/media/errors.js';
 import { readPlaybackRange } from '../modules/media/proxy.js';
+import { parseRange } from '../modules/media/range.js';
 import { isUlid } from '../lib/ulid.js';
 import { accountOf, requestDb, sessionOf } from './context.js';
 import type { AppDeps } from './deps.js';
@@ -39,25 +40,6 @@ const chunkBody: RequestHandler = (req: Request, res: Response, next: NextFuncti
     }
   });
 };
-
-function parseRange(header: string | undefined, size: number): { start: number; end: number } | 'invalid' | null {
-  if (header === undefined) return null;
-  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
-  if (!match || (match[1] === '' && match[2] === '')) return 'invalid';
-  let start: number;
-  let end: number;
-  if (match[1] === '') {
-    const suffix = Number.parseInt(match[2] as string, 10);
-    if (suffix === 0) return 'invalid';
-    start = Math.max(0, size - suffix);
-    end = size - 1;
-  } else {
-    start = Number.parseInt(match[1] as string, 10);
-    end = match[2] === '' ? size - 1 : Math.min(Number.parseInt(match[2] as string, 10), size - 1);
-  }
-  if (start >= size || end < start) return 'invalid';
-  return { start, end };
-}
 
 /**
  * 통화 API. 세션·CSRF·계정 로더 뒤에 /api 아래로 마운트한다.

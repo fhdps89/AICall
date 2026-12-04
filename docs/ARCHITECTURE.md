@@ -1,4 +1,4 @@
-# 원콜 V2 아키텍처 (S4-2 반영)
+# 원콜 V2 아키텍처 (S4-3 반영)
 
 정본은 `docs/design/원콜V2_업무지시서_v2.0_Part1_§0-§3.md`(§1.4 금지 규칙·정적 가드, §2.2 디렉터리, §2.3 소유권)와 설계서 v1.8(§5 단일 쓰기 경로)이다. 이 문서는 S1-1 시점에 저장소에 실제로 있는 것과 앞으로 지킬 원칙을 요약한다. 충돌하면 정본이 이긴다.
 
@@ -284,3 +284,10 @@ MediaModule(`server/modules/media/`)은 드라이브 파일과 그 메타데이�
 
 - **시험**: `tests/server/internal/{lecturesRun,preflight,status,alerts,auth}.test.ts`(예산·`remaining`, `last_internal_run_at`·503, 재시도·감사·`playable=false`, GET 10회 쓰기 0, 새 경로의 404·분당 상한), `ops/tests/{test_poller,test_watcher}.py`(30회 상한·31번째 없음, 오류·타임아웃 비반복, 503, 당일 종료·낮 재구동, 잠금, 재귀 없음, 1회 전송·「[TEST]」·날짜 경계, 고정 시계 리허설 04:00 → 06:30 → 07:15).
 
+## 16. 강의 페이지·재생 프록시·열람 이벤트 (S4-3)
+
+- **재생 프록시**(`server/api/lectures.ts` API-23 `GET /api/lectures/:date/audio`): 세션 쿠키로만 열린다. 세션 uid 경로의 강의 문서에서 `playable=true`·`drive_file_id` 있음·만료 전(`expires_at`)일 때만 `modules/media/proxy.ts`의 `readPlaybackRange`(API-15와 같은 통로, 시그니처 그대로)로 드라이브 Range를 읽어 바이트를 그대로 `pipe`한다. 재인코딩 없음. `Range`가 있으면 206 + `Content-Range`, 없으면 200 전체(S0-2, 다운로드도 같은 경로). 끝이 파일 끝을 넘으면 파일 끝으로 자르고, 시작이 파일 끝 이상이면 416. 헤더는 `Content-Type: audio/mpeg`, `Cache-Control: private, no-store`, `Accept-Ranges: bytes`, `Content-Length`. 강의가 없거나 재생할 수 없거나 남의 날짜·잘못된 날짜면 404. 드라이브 5xx·타임아웃·206 아님·인증 거부면 `503 DRIVE_UNAVAILABLE`이고 Firestore에 쓰지 않는다(구조화 로그 `stage=lecture_audio` 코드만. `MediaAudit`·`ops_alerts`는 다음 `media/run`·프리플라이트가 기록). 응답 본문·헤더·로그에 드라이브 파일 ID·경로·주소·토큰을 싣지 않는다. `Range` 해석은 `modules/media/range.ts`의 `parseRange`로 API-15와 함께 쓴다.
+- **API-22 `GET /api/lectures/:date`**(`modules/lecture/view.ts`): 강의·잡 문서 읽기 2회, 쓰기 0, 잡 시작 0. `{status, playable, script_text?, quiz_items, version_no}`. 강의가 없으면 `none`(잡 없음·실패) 또는 `pending`(잡 대기·생성 중)만, 강의가 있으면 `ready`, 재생성 중이면 `generating`(옛 본은 그대로 재생). 퀴즈는 최대 3문항의 `prompt_ko`·`expected_phrase`만(실수 ID 없음). 파일이 만료돼도 대본은 보인다.
+- **열람 이벤트 4종 API-25~28 `POST /api/lectures/:date/{open,play,complete,download}` `{}`**(`modules/lecture/events.ts`, LectureModule 소유 필드 `opened_at`·`played_at`·`completed_at`·`downloaded_at`): 트랜잭션 안에서 읽고 그 필드가 비어 있을 때만 그 필드 하나를 쓴다(첫 시각만). 같은 필드를 다시 부르면 쓰기 0으로 204. 강의가 없으면 404(쓰기 0). CSRF·Origin 검사는 다른 쓰기 API와 같다.
+- **클라이언트**(`client/src/pages/Lecture.tsx`, 경로 `/lecture/:date`): `<audio preload="metadata" src="/api/lectures/:date/audio">`가 Range로 받아 바로 재생한다(통째로 받아 둔 뒤 재생하지 않는다). 다운로드는 같은 프록시 경로의 `<a download>`. 열람(화면 진입)·재생 시작(`play`)·끝까지 재생(`ended`)·다운로드 클릭 때 서버 API만 부르고 Firestore에 직접 쓰지 않는다. 인출 퀴즈 1~3문항은 화면 안에서 「정답 보기」로만 답을 연다. 「강의 다시 만들기」는 확인 문구 뒤 API-24를 부른다. `playable=false`면 재생 영역 대신 안내와 대본을 보여 준다.
+- **시험**: `tests/server/media/proxy.test.ts`(수용 1: 206·헤더·바이트 일치·다운로드 200·범위 초과·416·공개 링크 0·남의 날짜 404·쓰기 0, `parseRange`), `tests/server/api/lectures.test.ts`(수용 2·3·4: 4종 첫 시각·반복 쓰기 0·남의 계정 404·클라이언트 Firestore 쓰기 0, 업로드 미완·프리플라이트 실패·만료 → `playable=false`, GET 쓰기 0·잡 생성 0·재생성 중 열람), `tests/server/lecture/audioProxy.test.ts`(수용 5: 드라이브 500·타임아웃·206 아님·401 → 503·쓰기 0·감사·경보 0).
