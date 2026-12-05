@@ -207,6 +207,7 @@ npm run typecheck && npm run lint && npm test
 - 새 API(세션 쿠키, 쓰기 요청은 CSRF): `POST /api/push/subscribe` `{endpoint, keys:{p256dh, auth}, ua}` → 204, `POST /api/push/unsubscribe` `{endpoint}` → 204, `GET /api/push/vapid-public-key` → `{public_key}`.
 - 내부 API: `POST /internal/jobs/deliveries/run` `{}`(`X-Internal-Secret`) → `{remaining, processed, sent, skipped}`. 07:00부터 12:00 정각 점검까지만 보냅니다. 폴러는 설정 `deliveries_enabled=true`일 때만 부릅니다(VAPID 입력·배포 뒤에 켭니다).
 - 아이폰은 iOS 16.4 이상에서 사파리 「홈 화면에 추가」로 연 앱에서만 알림을 받습니다. 온보딩에 안내가 있고, 알림 켜기·끄기는 설정 화면에 있습니다.
+- 「알림 켜기」가 켜지지 않으면(허용 창을 닫음·차단·브라우저 알림 서비스 연결 실패·서버 오류·시간 초과) 설정 화면에 이유와 다시 시도하는 방법이 문구로 나옵니다.
 - `npm test`는 모의 PushSender만 씁니다(실제 푸시 서비스로 보내지 않음).
 
 ```bash
