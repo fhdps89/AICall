@@ -181,6 +181,19 @@ describe('API-09 POST /api/calls/prepare', () => {
     expect(env.llm.countTokensCalls).toHaveLength(1);
   });
 
+  it('QA 확인(비용): 홈을 5번 새로 열어도 Gemini는 countTokens 1회뿐이고(무료 API), 생성·코치 호출과 Firestore 쓰기는 0이다', async () => {
+    const { env, client } = await setup();
+    const writesBefore = env.store.writes.length;
+    for (let reload = 0; reload < 5; reload += 1) {
+      env.clock.advanceBy(30_000);
+      await prepare(client);
+    }
+    expect(env.llm.countTokensCalls).toHaveLength(1);
+    expect(env.llm.generateJsonCalls).toHaveLength(0);
+    expect(env.llm.chatCalls).toHaveLength(0);
+    expect(env.store.writes.length).toBe(writesBefore);
+  });
+
   it('403 without recording consent; 429 CAP_CALL_STARTS at the start cap, still with zero writes', async () => {
     const env = createTestEnv({ now: NOW });
     const noConsent = await env.seedAccount();
